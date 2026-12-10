@@ -66,9 +66,19 @@ jobs:
         qgis: ["3.40", "3.44", "latest"]
     container:
       image: qgis/qgis:${{ matrix.qgis }}
+    services:
+      # A real PostGIS for the db toolset tests (test_databases.py makes and drops its database).
+      postgis:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_PASSWORD: orogen-ci
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s
+          --health-retries 20
     env:
       QT_QPA_PLATFORM: offscreen
       XDG_RUNTIME_DIR: /tmp/runtime-root
+      OROGEN_TEST_PG: "host=postgis port=5432 dbname=postgres user=postgres password=orogen-ci"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7

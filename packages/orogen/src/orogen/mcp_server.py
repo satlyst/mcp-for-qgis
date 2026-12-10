@@ -80,7 +80,13 @@ How to work:
    every other step. Extend the DEM past the divides. Snap outlets with SNAP_MODE
    expected_area (known gauge area) or nearest_stream near confluences, and heed
    outlet_near_confluence and catchment_contaminated warnings. Thresholds are in km².
-13. If tools fail in ways that look environmental (missing algorithms, import errors, remote
+13. Databases (PostGIS, GeoPackage, SpatiaLite, SQL Server, Oracle, HANA): db_connect (prefer a
+   service, saved connection or ~/.pgpass over a password), db_tables / db_describe
+   (check_geometry before measuring), db_query for reads (enforced read-only, paged), db_execute
+   for changes (one transaction; dry_run first), db_add_layer to map a table or query,
+   db_import_layer to write a layer into a table. Measure geographic geometries with
+   ::geography or ST_Transform to a projected CRS.
+14. If tools fail in ways that look environmental (missing algorithms, import errors, remote
    reads failing), call system.diagnose (network=true for remote reads) and report its fixes.
 """
 

@@ -14,15 +14,23 @@ from typing import Any
 
 from orogen_protocol import Severity, ToolResult
 
-# Query-string keys whose values are secrets (SAS tokens, API keys, passwords).
+# Keys whose values are secrets (SAS tokens, API keys, passwords), in query strings and in
+# QGIS/libpq ``key=value`` URIs. Values may be quoted: ``password='s3cr et'`` (with ``\'``
+# escapes) was shown in clear before.
 _SECRET_KEYS = re.compile(
-    r"(?i)\b(sig|signature|token|access_token|api_key|apikey|key|password|passwd|pwd|secret"
-    r"|x-amz-signature|x-amz-credential|x-amz-security-token|authcfg)=([^&\s'\"|]+)"
+    r"(?i)((?<=[?&])key|\b(?:sig|signature|token|access_token|api_key|apikey|password|passwd|pwd"
+    r"|secret|x-amz-signature|x-amz-credential|x-amz-security-token))"
+    r"=('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^&\s'\"|]+)"
 )
 
 
 def redact(uri: str) -> str:
-    """Hide secrets in a data source URI before it is shown to an agent or logged."""
+    """Hide secrets in a data source URI before it is shown to an agent or logged.
+
+    An ``authcfg`` id is not a secret (it names an encrypted entry in the QGIS auth database),
+    and ``key=`` is redacted only in query strings: in a QGIS database URI it names the key
+    column.
+    """
     return _SECRET_KEYS.sub(lambda m: f"{m.group(1)}=REDACTED", uri)
 
 

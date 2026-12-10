@@ -650,12 +650,25 @@ def _portable_value(name: str, value: Any, reasons: list[str]) -> Any:
                 "QGIS process"
             )
             return value.id()
+        if _has_password(value.source()):
+            reasons.append(
+                f"{name} is the layer '{value.name()}', opened with a password held only in this "
+                "session (save the connection to use an encrypted auth config)"
+            )
+            return value.id()
         return QgsProcessingUtils.layerToStringIdentifier(value)
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, dict):
         return {str(k): _portable_value(name, v, reasons) for k, v in value.items()}
     return str(value)
+
+
+def _has_password(source: str) -> bool:
+    """A data source carrying a password: never put into a plan the agent can read."""
+    from qgis.core import QgsDataSourceUri
+
+    return "password=" in source and bool(QgsDataSourceUri(source).password())
 
 
 def _plan_outputs(

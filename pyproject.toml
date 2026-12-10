@@ -63,6 +63,9 @@ max-statements = 60
 # QGIS Processing algorithm overrides (name, displayName, define, compute...): each algorithm's
 # HELP text is its documentation.
 "packages/orogen-qgis/src/orogen_qgis/hydro/{provider,precip}.py" = ["D101", "D102"]
+# The database engine builds catalog SQL on purpose: identifiers go through quote_ident, literals
+# through _lit, and user SQL is the user's statement (run read-only or in one transaction).
+"packages/orogen-qgis/src/orogen_qgis/db.py" = ["S608"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
