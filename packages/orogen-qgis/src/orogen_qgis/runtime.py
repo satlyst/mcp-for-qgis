@@ -25,6 +25,54 @@ GDAL_DEFAULTS = {
     "GDAL_CACHEMAX": "512",
 }
 _PROCESSING_READY = False
+PROFILE_ENV = "OROGEN_QGIS_PROFILE"
+
+
+def profile_root() -> str | None:
+    """Where QGIS keeps settings, saved connections and ``qgis-auth.db`` for this host.
+
+    ``OROGEN_QGIS_PROFILE`` chooses: ``default`` (unset) is the user's QGIS Desktop profile,
+    as ``qgis_process`` uses, so connections and auth configurations made in QGIS Desktop work
+    here and connections saved by an agent appear in QGIS Desktop. ``isolated`` is a private
+    profile for Orogen; an absolute folder is used as the profiles root. Returns the root
+    folder (holding ``profiles/default``), or None for QGIS's own default.
+
+    Raises:
+        ValueError: For a value that is none of these.
+    """
+    choice = os.environ.get(PROFILE_ENV, "").strip()
+    if choice in ("", "default"):
+        return os.environ.get("QGIS_CUSTOM_CONFIG_PATH") or None
+    if choice == "isolated":
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(
+            os.path.expanduser("~"), ".local", "share"
+        )
+        return os.path.join(base, "orogen", "qgis")
+    if os.path.isabs(choice):
+        return choice
+    raise ValueError(
+        f"{PROFILE_ENV} must be 'default', 'isolated' or an absolute folder; got {choice!r}."
+    )
+
+
+def _select_profile() -> None:
+    """Point QGIS at the chosen profile before ``QgsApplication`` exists.
+
+    Without the application names, headless QGIS wrote its settings to
+    ``~/.local/share/profiles/default/Unknown Organization.ini``: it could not see any saved
+    database connection. ``QgsApplication``'s ``profileFolder`` argument is overridden by
+    ``initQgis()``; ``QGIS_CUSTOM_CONFIG_PATH`` moves settings and the auth database together.
+    """
+    from qgis.core import QgsApplication
+    from qgis.PyQt.QtCore import QCoreApplication
+
+    root = profile_root()
+    if root:
+        os.makedirs(root, exist_ok=True)
+        os.environ["QGIS_CUSTOM_CONFIG_PATH"] = root
+    QCoreApplication.setOrganizationName(QgsApplication.QGIS_ORGANIZATION_NAME)
+    QCoreApplication.setOrganizationDomain(QgsApplication.QGIS_ORGANIZATION_DOMAIN)
+    QCoreApplication.setApplicationName(QgsApplication.QGIS_APPLICATION_NAME)
 
 
 def start_qgis() -> Any:
@@ -44,6 +92,7 @@ def start_qgis() -> Any:
     prefix = os.environ.get("QGIS_PREFIX_PATH")
     if prefix:
         QgsApplication.setPrefixPath(prefix, True)
+    _select_profile()
     app = QgsApplication([], False)
     app.initQgis()
     _APP = app
@@ -102,4 +151,11 @@ def host_info(mode: str) -> dict[str, Any]:
         "python_version": platform.python_version(),
         "platform": sys.platform,
         "pid": os.getpid(),
+        "qgis_profile": _profile_dir(),
     }
+
+
+def _profile_dir() -> str:
+    from qgis.core import QgsApplication
+
+    return str(QgsApplication.qgisSettingsDirPath())

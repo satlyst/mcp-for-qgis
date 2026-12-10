@@ -23,5 +23,6 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0016](0016-build-order-v2.md) | Build order v2: correctness and robustness before breadth | Accepted |
 | [0017](0017-job-engine.md) | Job engine: plan on the interactive host, run on killable workers | Accepted |
 | [0018](0018-hydrology-provider.md) | Hydrology as an Orogen Processing provider built on one D8 flow model | Accepted |
+| [0019](0019-database-toolset.md) | A database toolset on QGIS's connection API, with guards enforced by the database | Accepted |
 
 Template: copy [`template.md`](template.md).

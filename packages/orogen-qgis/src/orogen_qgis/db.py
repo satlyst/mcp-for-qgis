@@ -1,0 +1,2452 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""Spatial databases through QGIS's connection API: connect, list, query, write, import.
+
+Design and measurements: ``docs/research/database-toolset-research.md`` (ADR-0019).
+
+Guarantees per database:
+
+- **PostgreSQL/PostGIS.** Reads run with ``SET TRANSACTION READ ONLY`` and a
+  ``statement_timeout`` in the same ``PQexec``, so the server refuses any write. A script
+  runs as one implicit transaction, with rows affected counted per statement through writable
+  CTEs. A dry run raises at the end, so everything rolls back.
+- **GeoPackage, SpatiaLite.** Reads go through a read-only GDAL file handle; writes run in a
+  GDAL transaction.
+- **SQL Server, Oracle, SAP HANA.** The same QGIS API, but read-only is checked lexically
+  only and atomicity is up to the server. Results say so. These were not tested against
+  real servers.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from orogen_protocol import Severity, ToolError, ToolResult
+from orogen_qgis import sqltext
+from orogen_qgis.describe import redact
+
+Kind = Literal["postgres", "geopackage", "spatialite", "mssql", "oracle", "hana"]
+GeometryOut = Literal["summary", "wkt", "none"]
+
+
+@dataclass(frozen=True)
+class Spec:
+    """One kind of database: QGIS provider, SQL dialect, default schema."""
+
+    kind: str
+    provider: str
+    label: str
+    dialect: sqltext.Dialect
+    file: bool = False
+    schema: str = ""
+    tested: bool = True
+
+
+SPECS: dict[str, Spec] = {
+    "postgres": Spec("postgres", "postgres", "PostgreSQL/PostGIS", "postgres", schema="public"),
+    "geopackage": Spec("geopackage", "ogr", "GeoPackage", "sqlite", file=True),
+    "spatialite": Spec("spatialite", "spatialite", "SpatiaLite", "sqlite", file=True),
+    "mssql": Spec("mssql", "mssql", "Microsoft SQL Server", "mssql", schema="dbo", tested=False),
+    "oracle": Spec("oracle", "oracle", "Oracle Spatial", "generic", tested=False),
+    "hana": Spec("hana", "hana", "SAP HANA", "generic", tested=False),
+}
+PG_SYSTEM_SCHEMAS = {
+    "information_schema",
+    "pg_catalog",
+    "pg_toast",
+    "topology",
+    "tiger",
+    "tiger_data",
+}
+SYSTEM_TABLES = re.compile(
+    r"(?i)^(spatial_ref_sys(_aux|_all)?|geometry_columns(_\w+)?|geography_columns|"
+    r"raster_columns|raster_overviews|views_geometry_columns(_\w+)?|"
+    r"virts_geometry_columns(_\w+)?|sql_statements_log|spatialite_history|sqlite_\w+|"
+    r"spatialindex|elementarygeometries|knn2?|data_licenses|idx_\w+_\w+|gpkg_\w+|rtree_\w+|"
+    r"layer_styles|layer_params|vector_layers(_\w+)?|iso_metadata\w*|ogr_\w+|"
+    r"\w+_(rowid|node|parent))$"
+)
+BIG_TABLE = 10_000
+MAX_ROWS = 1000
+WKT_CHARS = 4000
+DRY_RUN = "orogen-dry-run"
+#: Session connections: name -> (kind, uri with secrets, path). Never returned to the agent.
+_SESSION: dict[str, tuple[str, str, str | None]] = {}
+
+
+# ----------------------------------------------------------------------------------------
+# Connections
+# ----------------------------------------------------------------------------------------
+
+
+@dataclass
+class Conn:
+    """An open connection.
+
+    Args:
+        name: Saved, session or file name.
+        spec: Kind of database.
+        qconn: ``QgsAbstractDatabaseProviderConnection``.
+        uri: Full URI, possibly with a password: never shown (use ``safe_uri``).
+        path: File of a GeoPackage/SpatiaLite database.
+        saved: Stored in the QGIS profile.
+    """
+
+    name: str
+    spec: Spec
+    qconn: Any
+    uri: str
+    path: str | None = None
+    saved: bool = False
+
+    @property
+    def safe_uri(self) -> str:
+        """The URI with secrets hidden."""
+        return redact(self.uri)
+
+
+def _metadata(spec: Spec) -> Any:
+    from qgis.core import QgsProviderRegistry
+
+    md = QgsProviderRegistry.instance().providerMetadata(spec.provider)
+    if md is None:
+        raise ToolError(
+            f"This QGIS build has no {spec.label} provider ('{spec.provider}').",
+            code="provider_unavailable",
+            hint="Install a QGIS build with it (Oracle needs the Oracle Instant Client at build "
+            "time), or use another database. db.connections lists what is available.",
+        )
+    return md
+
+
+def available_kinds() -> dict[str, bool]:
+    """Which database kinds this QGIS build can open."""
+    from qgis.core import QgsProviderRegistry
+
+    reg = QgsProviderRegistry.instance()
+    return {k: reg.providerMetadata(s.provider) is not None for k, s in SPECS.items()}
+
+
+def file_kind(path: str) -> str:
+    """``geopackage`` or ``spatialite`` for an existing database file, from its contents.
+
+    Read from the SQLite header and catalog, not through GDAL: GDAL will not open an empty
+    GeoPackage read-only ("not recognized").
+
+    Raises:
+        ToolError: Not a GeoPackage or SpatiaLite database.
+    """
+    import sqlite3
+
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(100)
+    except OSError as e:
+        raise ToolError(f"'{path}' cannot be read: {e}", code="open_failed") from e
+    if head[:16] == b"SQLite format 3\x00":
+        if head[68:72] in (b"GPKG", b"GP10", b"GP11"):
+            return "geopackage"
+        try:
+            with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as c:
+                names = {
+                    r[0].lower()
+                    for r in c.execute(
+                        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+                    )
+                }
+        except sqlite3.Error:
+            names = set()
+        if "gpkg_contents" in names:
+            return "geopackage"
+        if {"spatial_ref_sys", "geometry_columns"} <= names:
+            return "spatialite"
+    raise ToolError(
+        f"'{path}' is not a GeoPackage or SpatiaLite database.",
+        code="not_a_database",
+        hint="Open other files with layers.add; plain SQLite files need SpatiaLite metadata.",
+    )
+
+
+def resolve(ref: str, kind: str | None = None) -> Conn:
+    """Open a connection by session name, saved name or database file path.
+
+    Raises:
+        ToolError: ``not_found`` (listing connections), ``ambiguous_connection`` or a
+            connection failure.
+    """
+    if ref in _SESSION:
+        k, uri, path = _SESSION[ref]
+        if kind is None or kind == k:
+            return _open(ref, SPECS[k], uri, path, saved=False)
+    if os.path.isabs(ref):
+        from orogen_qgis.paths import existing_file
+
+        p = str(existing_file(ref, "database file"))
+        k = kind or file_kind(p)
+        return _open(Path(p).name, SPECS[k], _file_uri(SPECS[k], p), p, saved=False)
+    hits = []
+    for k, spec in SPECS.items():
+        if kind not in (None, k):
+            continue
+        md = _try_metadata(spec)
+        if md is None:
+            continue
+        try:
+            names = md.connections(False)
+        except Exception:  # noqa: S112 - a provider without saved connections
+            continue
+        if ref in names:
+            hits.append((k, names[ref]))
+    if len(hits) > 1:
+        kinds = [k for k, _ in hits]
+        raise ToolError(
+            f"Saved connections named '{ref}' exist for {', '.join(kinds)}.",
+            code="ambiguous_connection",
+            hint="Pass kind to choose one.",
+            details={"kinds": kinds},
+        )
+    if hits:
+        k, qconn = hits[0]
+        uri = qconn.uri()
+        path = uri if SPECS[k].file else None
+        if k == "spatialite":
+            path = _uri_database(uri)
+        return Conn(ref, SPECS[k], qconn, uri, path, saved=True)
+    known = sorted(_SESSION) + [c["name"] for c in list_saved()]
+    raise ToolError(
+        f"No database connection named '{ref}'.",
+        code="not_found",
+        hint=(f"Connections: {', '.join(known[:30])}. " if known else "")
+        + "Open one with db.connect, or pass a .gpkg/.sqlite path.",
+        details={"connections": known[:100]},
+    )
+
+
+def _try_metadata(spec: Spec) -> Any:
+    from qgis.core import QgsProviderRegistry
+
+    return QgsProviderRegistry.instance().providerMetadata(spec.provider)
+
+
+def _uri_database(uri: str) -> str:
+    from qgis.core import QgsDataSourceUri
+
+    return str(QgsDataSourceUri(uri).database())
+
+
+def _file_uri(spec: Spec, path: str) -> str:
+    if spec.kind == "spatialite":
+        from qgis.core import QgsDataSourceUri
+
+        u = QgsDataSourceUri()
+        u.setDatabase(path)
+        return str(u.uri(False))
+    return path
+
+
+def _open(name: str, spec: Spec, uri: str, path: str | None, *, saved: bool) -> Conn:
+    from qgis.core import QgsProviderConnectionException
+
+    md = _metadata(spec)
+    try:
+        qconn = md.createConnection(uri, {})
+    except QgsProviderConnectionException as e:
+        raise ToolError(
+            f"Could not open the {spec.label} connection: {_clean_error(str(e))}",
+            code="connect_failed",
+        ) from e
+    return Conn(name, spec, qconn, uri, path, saved=saved)
+
+
+def list_saved() -> list[dict[str, Any]]:
+    """Saved connections of every available provider (no secrets)."""
+    from qgis.core import QgsDataSourceUri
+
+    out = []
+    for k, spec in SPECS.items():
+        md = _try_metadata(spec)
+        if md is None:
+            continue
+        try:
+            conns = md.connections(False)
+        except Exception:  # noqa: S112
+            continue
+        for name, qconn in conns.items():
+            uri = qconn.uri()
+            u = QgsDataSourceUri(uri)
+            if u.authConfigId():
+                auth = "auth_config"
+            elif u.service():
+                auth = "service"
+            elif u.password() or _stored_password(k, name):
+                auth = "plain_text_password"
+            elif spec.file:
+                auth = "file"
+            else:
+                auth = "none (.pgpass, trust or Kerberos)" if k == "postgres" else "none"
+            out.append({"name": name, "kind": k, "saved": True, "auth": auth, "uri": redact(uri)})
+    return out
+
+
+#: Settings groups where QGIS keeps saved connections (``<group>/connections/<name>/...``).
+SETTINGS_GROUPS = {"postgres": "PostgreSQL", "mssql": "MSSQL", "oracle": "Oracle", "hana": "HANA"}
+
+
+def _stored_password(kind: str, name: str) -> bool:
+    """A password saved in the settings file in plain text.
+
+    ``store()`` writes the URI's password to the settings file even when the connection's
+    ``savePassword`` option is off; the URI then hides it. So the file is read directly.
+    """
+    from qgis.core import QgsSettings
+
+    group = SETTINGS_GROUPS.get(kind)
+    if group is None:
+        return False
+    value = QgsSettings().value(f"{group}/connections/{name}/password", "")
+    return bool(value)
+
+
+@dataclass
+class ConnectionInfo:
+    """A database connection that answered.
+
+    Args:
+        name: Name to pass as ``connection`` to the other db tools.
+        kind: postgres, geopackage, spatialite, mssql, oracle or hana.
+        saved: Saved in the QGIS profile (also visible in QGIS Desktop and to Processing).
+        auth: How it authenticates: auth_config (encrypted), service, session_password (kept
+            in memory only), plain_text_password (saved unencrypted), file, none.
+        server: Server or library version.
+        user: User name the database sees.
+        database: Database name or file.
+        spatial: PostGIS / SpatiaLite version, or None if the database is not spatial.
+        read_only: The server only accepts reads (replica or default_transaction_read_only).
+        uri: Connection URI with secrets hidden.
+        tested: Orogen has been tested against this kind of database.
+    """
+
+    name: str
+    kind: str
+    saved: bool
+    auth: str
+    server: str | None
+    user: str | None
+    database: str | None
+    spatial: str | None
+    read_only: bool | None
+    uri: str
+    tested: bool
+
+
+def connect(
+    kind: Kind,
+    *,
+    name: str | None,
+    host: str | None,
+    port: int | None,
+    database: str | None,
+    user: str | None,
+    password: str | None,
+    password_env: str | None,
+    service: str | None,
+    authcfg: str | None,
+    sslmode: str | None,
+    driver: str | None,
+    path: str | None,
+    create: bool,
+    save: bool,
+    overwrite: bool,
+) -> ToolResult[ConnectionInfo]:
+    """Open, test and optionally save a connection (see ``db.connect``)."""
+    from qgis.core import QgsDataSourceUri
+
+    spec = SPECS[kind]
+    _metadata(spec)
+    result: ToolResult[ConnectionInfo] = ToolResult()
+    if password and password_env:
+        raise ToolError("Give password or password_env, not both.", code="invalid_arguments")
+    if password_env:
+        password = os.environ.get(password_env)
+        if not password:
+            raise ToolError(
+                f"The environment variable {password_env} is not set in the QGIS host.",
+                code="not_found",
+                hint="Set it where Orogen is started, or use a service / .pgpass entry.",
+            )
+    elif password:
+        result.warn(
+            "password_in_conversation",
+            "The password was sent through the conversation and stays in its history. Prefer "
+            "a pg_service.conf service, ~/.pgpass, password_env, or a QGIS auth config.",
+            Severity.INFO,
+        )
+    if spec.file:
+        uri, file_path = _file_connection(spec, path, create=create, overwrite=overwrite)
+        label = name or Path(file_path).name
+    else:
+        if path:
+            raise ToolError(
+                f"path is for file databases, not {spec.label}.", code="invalid_arguments"
+            )
+        u = QgsDataSourceUri()
+        if service:
+            u.setConnection(
+                service,
+                database or "",
+                user or "",
+                password or "",
+                _sslmode(sslmode),
+                authcfg or "",
+            )
+        else:
+            if not host:
+                raise ToolError(
+                    f"{spec.label} needs host (or service).",
+                    code="invalid_arguments",
+                    hint="E.g. host='localhost', port=5432, database='gis'.",
+                )
+            u.setConnection(
+                host,
+                str(port or _default_port(kind)),
+                database or "",
+                user or "",
+                password or "",
+                _sslmode(sslmode),
+                authcfg or "",
+            )
+        if driver:
+            u.setParam("driver", driver)
+        uri, file_path = str(u.uri(False)), None
+        label = name or f"{kind}:{database or service or host}"
+    conn = _open(label, spec, uri, file_path, saved=False)
+    facts = probe(conn)
+    _SESSION[label] = (kind, uri, file_path)
+    stored = False
+    auth = _auth_of(uri, spec)
+    if save:
+        auth = _save(conn, label, password=password, overwrite=overwrite)
+        stored = True
+    if kind == "postgres" and not facts.get("spatial"):
+        result.warn(
+            "no_postgis",
+            "PostGIS is not installed in this database: geometry columns and spatial SQL are "
+            "not available. A superuser or the database owner can run CREATE EXTENSION postgis.",
+            Severity.WARNING,
+        )
+    if facts.get("read_only"):
+        result.warn("read_only_server", "This server accepts reads only.", Severity.INFO)
+    if not spec.tested:
+        result.warn(
+            "untested_database",
+            f"Orogen has not been tested against {spec.label}: read-only queries are checked "
+            "from the SQL text only and scripts may not be atomic. Use a read-only login for "
+            "exploration.",
+            Severity.INFO,
+        )
+    result.data = ConnectionInfo(
+        name=label,
+        kind=kind,
+        saved=stored,
+        auth=auth,
+        server=facts.get("server"),
+        user=facts.get("user"),
+        database=facts.get("database") or file_path or database,
+        spatial=facts.get("spatial"),
+        read_only=facts.get("read_only"),
+        uri=redact(uri),
+        tested=spec.tested,
+    )
+    return result
+
+
+def _default_port(kind: str) -> int:
+    return {"postgres": 5432, "mssql": 1433, "oracle": 1521, "hana": 30015}.get(kind, 0)
+
+
+def _sslmode(mode: str | None) -> Any:
+    from qgis.core import QgsDataSourceUri
+
+    from orogen_qgis.compat import enum
+
+    if not mode:
+        return enum(QgsDataSourceUri, "SslMode", "SslPrefer")
+    return QgsDataSourceUri.decodeSslMode(mode)
+
+
+def _auth_of(uri: str, spec: Spec) -> str:
+    from qgis.core import QgsDataSourceUri
+
+    u = QgsDataSourceUri(uri)
+    if spec.file:
+        return "file"
+    if u.authConfigId():
+        return "auth_config"
+    if u.service():
+        return "service"
+    if u.password():
+        return "session_password"
+    return "none"
+
+
+def _file_connection(
+    spec: Spec, path: str | None, *, create: bool, overwrite: bool
+) -> tuple[str, str]:
+    from orogen_qgis.paths import existing_file, writable_target
+
+    if not path:
+        raise ToolError(f"{spec.label} needs path.", code="invalid_arguments")
+    suffixes = (".gpkg",) if spec.kind == "geopackage" else (".sqlite", ".db", ".spatialite")
+    if create:
+        target = writable_target(
+            path, suffixes=suffixes, overwrite=overwrite, what=f"{spec.label} database"
+        )
+        _create_file_db(spec, str(target))
+        p = str(target)
+    else:
+        p = str(existing_file(path, f"{spec.label} database"))
+        actual = file_kind(p)
+        if actual != spec.kind:
+            raise ToolError(
+                f"'{p}' is a {SPECS[actual].label} database, not {spec.label}.",
+                code="invalid_arguments",
+                hint=f"Use kind='{actual}'.",
+            )
+    return _file_uri(spec, p), p
+
+
+def _create_file_db(spec: Spec, path: str) -> None:
+    from osgeo import ogr
+
+    if os.path.exists(path):
+        os.remove(path)
+    if spec.kind == "geopackage":
+        ds = ogr.GetDriverByName("GPKG").CreateDataSource(path)
+    else:
+        ds = ogr.GetDriverByName("SQLite").CreateDataSource(path, options=["SPATIALITE=YES"])
+    if ds is None:
+        raise ToolError(f"GDAL could not create '{path}'.", code="create_failed")
+    ds = None
+
+
+def probe(conn: Conn) -> dict[str, Any]:
+    """Test the connection; return server facts.
+
+    Raises:
+        ToolError: ``connect_failed`` with the server's reason (secrets hidden).
+    """
+    kind = conn.spec.kind
+    try:
+        if kind == "postgres":
+            row = run_rows(
+                conn,
+                "SELECT version(), current_user, current_database(), "
+                "(SELECT extversion FROM pg_extension WHERE extname = 'postgis'), "
+                "current_setting('default_transaction_read_only') = 'on' OR "
+                "pg_is_in_recovery()",
+            )[0]
+            return {
+                "server": str(row[0]).split(",")[0],
+                "user": row[1],
+                "database": row[2],
+                "spatial": _none(row[3]) and f"PostGIS {row[3]}",
+                "read_only": bool(row[4]),
+            }
+        if conn.spec.file:
+            return _file_facts(conn)
+        conn.qconn.schemas() if _cap(conn.qconn, "Schemas") else conn.qconn.tables("")
+        return {"server": conn.spec.label}
+    except ToolError as e:
+        raise ToolError(
+            f"Could not connect to {conn.spec.label}: {e.message}",
+            code="connect_failed",
+            hint=_connect_hint(conn.spec),
+        ) from e
+
+
+def _file_facts(conn: Conn) -> dict[str, Any]:
+    import sqlite3
+
+    path = str(conn.path)
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as c:
+            version = c.execute("SELECT sqlite_version()").fetchone()[0]
+    except sqlite3.Error as e:
+        raise ToolError(f"'{path}' cannot be read as SQLite: {e}", code="open_failed") from e
+    spatial = "GeoPackage"
+    if conn.spec.kind == "spatialite":
+        try:
+            _cols, rows, _ = _gdal_read(conn, "SELECT spatialite_version()", 0, 1)
+            spatial = f"SpatiaLite {rows[0][0]}" if rows else "SpatiaLite"
+        except ToolError:
+            spatial = "SpatiaLite"
+    return {
+        "server": f"SQLite {version}",
+        "user": None,
+        "database": path,
+        "spatial": spatial,
+        "read_only": not os.access(path, os.W_OK),
+    }
+
+
+def _none(v: Any) -> Any:
+    from qgis.core import NULL
+
+    return None if v is None or v == NULL else v
+
+
+def _connect_hint(spec: Spec) -> str:
+    if spec.kind == "postgres":
+        return (
+            "Check host, port, database and that the server accepts this user (pg_hba.conf). "
+            "Passwords can come from ~/.pgpass, a pg_service.conf service, password_env or "
+            "a QGIS auth config."
+        )
+    if spec.kind == "mssql":
+        return "Check the server, database and that an ODBC driver for SQL Server is installed."
+    return "Check the connection details."
+
+
+def _save(conn: Conn, name: str, *, password: str | None, overwrite: bool) -> str:
+    """Store the connection in the QGIS profile; a password only as an encrypted auth config.
+
+    ``QgsAbstractProviderConnection.store`` writes a password found in the URI to the
+    settings file in plain text (verified on QGIS 3.44), so it is moved into the auth
+    database first.
+    """
+    from qgis.core import QgsApplication, QgsAuthMethodConfig, QgsDataSourceUri
+
+    md = _metadata(conn.spec)
+    if name in md.connections(False) and not overwrite:
+        raise ToolError(
+            f"A saved {conn.spec.label} connection named '{name}' exists.",
+            code="already_exists",
+            hint="Choose another name, or pass overwrite=true to replace it.",
+        )
+    uri = conn.uri
+    auth = _auth_of(uri, conn.spec)
+    if not conn.spec.file:
+        u = QgsDataSourceUri(uri)
+        if u.password():
+            am = QgsApplication.authManager()
+            cfg = QgsAuthMethodConfig("Basic")
+            cfg.setName(f"Orogen: {name}")
+            cfg.setConfig("username", u.username())
+            cfg.setConfig("password", password or u.password())
+            ok = (not am.isDisabled()) and bool(am.storeAuthenticationConfig(cfg)[0])
+            if not ok or not cfg.id():
+                raise ToolError(
+                    "The password could not be saved encrypted: the QGIS auth database is "
+                    "locked (no master password available to this QGIS process).",
+                    code="cannot_store_password",
+                    hint="Save without the password and use ~/.pgpass or a pg_service.conf "
+                    "service, set QGIS_AUTH_PASSWORD_FILE for the host, or create the auth "
+                    "config in QGIS Desktop and pass authcfg.",
+                )
+            u.setPassword("")
+            u.setUsername("")
+            u.setAuthConfigId(cfg.id())
+            uri = str(u.uri(False))
+            auth = "auth_config"
+    qconn = md.createConnection(uri, {})
+    qconn.store(name)
+    stored = md.connections(False).get(name)
+    if stored is None or QgsDataSourceUri(stored.uri()).password():
+        raise ToolError("QGIS did not save the connection as expected.", code="save_failed")
+    _SESSION[name] = (conn.spec.kind, uri, conn.path)
+    return auth
+
+
+def forget(name: str, kind: str | None) -> dict[str, Any]:
+    """Delete a saved or session connection (and the auth config Orogen made for it)."""
+    from qgis.core import QgsApplication, QgsDataSourceUri
+
+    removed: list[str] = []
+    if name in _SESSION and kind in (None, _SESSION[name][0]):
+        del _SESSION[name]
+        removed.append("session")
+    for k, spec in SPECS.items():
+        if kind not in (None, k):
+            continue
+        md = _try_metadata(spec)
+        if md is None or name not in md.connections(False):
+            continue
+        cfg_id = QgsDataSourceUri(md.connections(False)[name].uri()).authConfigId()
+        md.deleteConnection(name)
+        removed.append(f"saved {k} connection")
+        am = QgsApplication.authManager()
+        if cfg_id and cfg_id in am.configIds():
+            cfg = _auth_config(am, cfg_id)
+            if cfg is not None and cfg.name() == f"Orogen: {name}":
+                am.removeAuthenticationConfig(cfg_id)
+                removed.append("its auth config")
+    if not removed:
+        raise ToolError(f"No connection named '{name}'.", code="not_found")
+    return {"name": name, "removed": removed}
+
+
+def _auth_config(am: Any, cfg_id: str) -> Any:
+    from qgis.core import QgsAuthMethodConfig
+
+    cfg = QgsAuthMethodConfig()
+    ok = am.loadAuthenticationConfig(cfg_id, cfg, False)
+    return cfg if ok else None
+
+
+# ----------------------------------------------------------------------------------------
+# Running SQL
+# ----------------------------------------------------------------------------------------
+
+
+def _clean_error(message: str) -> str:
+    """The server's error without QGIS's echo of the whole SQL text; secrets hidden."""
+    m = re.search(r"\[((?:ERROR|FATAL|WARNING):.*?)\]?\s*$", message, re.S)
+    text = m.group(1) if m else message
+    return redact(" ".join(text.split()))[:1500]
+
+
+def run_rows(conn: Conn, sql: str) -> list[list[Any]]:
+    """Rows of ``sql`` through the QGIS connection (no limit: catalog queries only).
+
+    Raises:
+        ToolError: ``sql_error`` with the server's message.
+    """
+    from qgis.core import QgsProviderConnectionException
+
+    try:
+        return list(conn.qconn.executeSql(sql))
+    except QgsProviderConnectionException as e:
+        raise ToolError(_clean_error(str(e)), code="sql_error") from e
+
+
+def _pg_read(conn: Conn, sql: str, timeout_s: float) -> str:
+    return (
+        f"SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = {int(timeout_s * 1000)}; {sql}"
+    )
+
+
+def _gdal_open(conn: Conn, *, update: bool) -> Any:
+    from osgeo import gdal
+
+    flags = gdal.OF_VECTOR | (gdal.OF_UPDATE if update else gdal.OF_READONLY)
+    try:
+        ds = gdal.OpenEx(str(conn.path), flags)
+    except RuntimeError as e:
+        raise ToolError(f"GDAL could not open '{conn.path}': {e}", code="open_failed") from e
+    if ds is None:
+        raise ToolError(f"GDAL could not open '{conn.path}'.", code="open_failed")
+    return ds
+
+
+def _gdal_read(
+    conn: Conn, sql: str, offset: int, limit: int, geometry: GeometryOut = "summary"
+) -> tuple[list[str], list[list[Any]], bool]:
+    """Run ``sql`` on a read-only GDAL handle: (columns, rows, more)."""
+    from osgeo import gdal
+
+    ds = _gdal_open(conn, update=False)
+    gdal.UseExceptions()
+    try:
+        lyr = ds.ExecuteSQL(sql)
+    except RuntimeError as e:
+        raise ToolError(_clean_gdal(str(e)), code="sql_error") from e
+    if lyr is None:
+        return [], [], False
+    try:
+        defn = lyr.GetLayerDefn()
+        cols = [defn.GetFieldDefn(i).GetName() for i in range(defn.GetFieldCount())]
+        has_geom = defn.GetGeomFieldCount() > 0
+        srid = None
+        if has_geom:
+            cols.append(lyr.GetGeometryColumn() or "geometry")
+            srs = lyr.GetSpatialRef()
+            code = srs.GetAuthorityCode(None) if srs is not None else None
+            srid = int(code) if code and code.isdigit() else None
+        rows: list[list[Any]] = []
+        more = False
+        for k, feat in enumerate(lyr):
+            if k < offset:
+                continue
+            if len(rows) == limit:
+                more = True
+                break
+            row = [jsonable(feat.GetField(i)) for i in range(defn.GetFieldCount())]
+            if has_geom:
+                row.append(_ogr_geometry(feat.GetGeometryRef(), srid, geometry))
+            rows.append(row)
+        return cols, rows, more
+    finally:
+        ds.ReleaseResultSet(lyr)
+
+
+def _clean_gdal(message: str) -> str:
+    return " ".join(message.replace("In ExecuteSQL(): ", "").split())[:1500]
+
+
+@dataclass
+class QueryResult:
+    """Rows of one read-only statement.
+
+    Args:
+        columns: Column names.
+        rows: Values per row; geometries as ``{type, srid, bbox, wkt?}`` summaries (``summary``),
+            WKT strings (``wkt``) or omitted (``none``).
+        row_count: Rows in this page.
+        offset: Rows skipped.
+        more: More rows follow: continue with ``offset + row_count``.
+        read_only: How read-only was enforced: ``transaction`` (the server refused writes),
+            ``read_only_file`` (GDAL read-only handle) or ``lexical`` (SQL text checked only).
+        elapsed_ms: Run time.
+    """
+
+    columns: list[str]
+    rows: list[list[Any]]
+    row_count: int
+    offset: int
+    more: bool
+    read_only: str
+    elapsed_ms: int
+
+
+def query(
+    conn: Conn, sql: str, *, limit: int, offset: int, geometry: GeometryOut, timeout_s: float
+) -> ToolResult[QueryResult]:
+    """Run one read-only statement (see ``db.query``)."""
+    result: ToolResult[QueryResult] = ToolResult()
+    stmt = _single_statement(conn, sql, purpose="query")
+    if not stmt.reads_only:
+        raise ToolError(
+            f"db.query runs read-only statements; this one ({stmt.verb.upper()}) can change data.",
+            code="not_read_only",
+            hint="Use db.execute for INSERT/UPDATE/DELETE/DDL (it can do a dry run first).",
+        )
+    limit = max(1, min(int(limit), MAX_ROWS))
+    offset = max(0, int(offset))
+    t0 = time.monotonic()
+    kind = conn.spec.kind
+    if kind == "postgres":
+        wrapped = stmt.text
+        if stmt.verb in ("select", "with", "values", "table"):
+            wrapped = (
+                f"SELECT * FROM (\n{stmt.text}\n) AS _orogen_q LIMIT {limit + 1} OFFSET {offset}"
+            )
+        cols, raw = _exec_with_columns(conn, _pg_read(conn, wrapped, timeout_s))
+        if wrapped == stmt.text:
+            raw = raw[offset:]
+        more = len(raw) > limit
+        rows = [[_value(v, geometry) for v in r] for r in raw[:limit]]
+        enforced = "transaction"
+    elif conn.spec.file:
+        cols, rows, more = _gdal_read(conn, stmt.text, offset, limit, geometry)
+        enforced = "read_only_file"
+    else:
+        cols, rows, more = _iter_query(conn, stmt.text, offset, limit, geometry)
+        enforced = "lexical"
+        result.warn(
+            "read_only_lexical",
+            f"{conn.spec.label}: the statement was checked as read-only from its text only; "
+            "the server did not enforce it. Use a read-only login for exploration.",
+            Severity.INFO,
+        )
+    units_check(conn, stmt, result)
+    if more:
+        result.complete = False
+    result.data = QueryResult(
+        cols, rows, len(rows), offset, more, enforced, int((time.monotonic() - t0) * 1000)
+    )
+    return result
+
+
+def _single_statement(conn: Conn, sql: str, *, purpose: str) -> sqltext.Statement:
+    try:
+        parts = sqltext.split_statements(sql, conn.spec.dialect)
+    except sqltext.SqlLexError as e:
+        raise ToolError(f"The SQL could not be read: {e}", code="invalid_sql") from e
+    if not parts:
+        raise ToolError("The SQL is empty.", code="invalid_sql")
+    if len(parts) > 1:
+        raise ToolError(
+            f"db.{purpose} runs one statement; got {len(parts)}.",
+            code="multiple_statements",
+            hint="Send them one at a time, or use db.execute for a script.",
+        )
+    return sqltext.classify(parts[0], conn.spec.dialect)
+
+
+def _exec_with_columns(conn: Conn, sql: str) -> tuple[list[str], list[list[Any]]]:
+    from qgis.core import QgsProviderConnectionException
+
+    try:
+        res = conn.qconn.execSql(sql)
+        cols = [str(c) for c in res.columns()]
+        rows = []
+        while res.hasNextRow():
+            rows.append(list(res.nextRow()))
+        return cols, rows
+    except QgsProviderConnectionException as e:
+        raise ToolError(_clean_error(str(e)), code="sql_error") from e
+
+
+def _iter_query(
+    conn: Conn, sql: str, offset: int, limit: int, geometry: GeometryOut
+) -> tuple[list[str], list[list[Any]], bool]:
+    from qgis.core import QgsProviderConnectionException
+
+    try:
+        res = conn.qconn.execSql(sql)
+        cols = [str(c) for c in res.columns()]
+        rows: list[list[Any]] = []
+        k, more = 0, False
+        while res.hasNextRow():
+            row = res.nextRow()
+            if k >= offset:
+                if len(rows) == limit:
+                    more = True
+                    break
+                rows.append([_value(v, geometry) for v in row])
+            k += 1
+        return cols, rows, more
+    except QgsProviderConnectionException as e:
+        raise ToolError(_clean_error(str(e)), code="sql_error") from e
+
+
+def jsonable(v: Any) -> Any:
+    """A JSON-safe value: NULL -> None, dates -> ISO text, NaN -> None, bytes -> a note."""
+    from qgis.core import NULL
+    from qgis.PyQt.QtCore import QByteArray, QDate, QDateTime, QTime
+
+    if v is None or (not isinstance(v, (int, float, str, bool)) and v == NULL):
+        return None
+    if isinstance(v, float):
+        return None if math.isnan(v) or math.isinf(v) else v
+    if isinstance(v, QDateTime):
+        return v.toString("yyyy-MM-ddTHH:mm:ss.zzz") if v.isValid() else None
+    if isinstance(v, QDate):
+        return v.toString("yyyy-MM-dd") if v.isValid() else None
+    if isinstance(v, QTime):
+        return v.toString("HH:mm:ss.zzz") if v.isValid() else None
+    if isinstance(v, (bytes, bytearray, QByteArray)):
+        return f"<{len(v)} bytes>"
+    if isinstance(v, (int, str, bool)):
+        return v
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return str(v)
+
+
+_HEX_WKB = re.compile(r"^0[01][0-9A-Fa-f]{16,}$")
+
+
+def _value(v: Any, geometry: GeometryOut) -> Any:
+    """A cell value; PostGIS hex EWKB strings become geometry summaries / WKT."""
+    if isinstance(v, str) and len(v) % 2 == 0 and _HEX_WKB.match(v):
+        geom, srid = decode_ewkb(bytes.fromhex(v))
+        if geom is not None:
+            return _ogr_geometry(geom, srid, geometry)
+    return jsonable(v)
+
+
+def decode_ewkb(data: bytes) -> tuple[Any, int | None]:
+    """Parse PostGIS EWKB (OGR rejects the SRID flag): (ogr geometry or None, srid)."""
+    import struct
+
+    from osgeo import ogr
+
+    if len(data) < 5:
+        return None, None
+    order = "<" if data[0] == 1 else ">"
+    (code,) = struct.unpack(order + "I", data[1:5])
+    srid = None
+    body = data
+    if code & 0x20000000:
+        (srid,) = struct.unpack(order + "i", data[5:9])
+        code &= ~0x20000000
+        body = data[:1] + struct.pack(order + "I", code) + data[9:]
+    try:
+        return ogr.CreateGeometryFromWkb(body), srid
+    except RuntimeError:
+        return None, srid
+
+
+def _ogr_geometry(geom: Any, srid: int | None, mode: GeometryOut) -> Any:
+    if geom is None:
+        return None
+    if mode == "none":
+        return "<geometry>"
+    wkt = geom.ExportToIsoWkt()
+    if mode == "wkt":
+        return wkt if len(wkt) <= WKT_CHARS else wkt[:WKT_CHARS] + f"... ({len(wkt):,} chars)"
+    env = geom.GetEnvelope()
+    out: dict[str, Any] = {
+        "type": geom.GetGeometryName().title().replace("string", "String"),
+        "srid": srid,
+        "bbox": [round(env[0], 8), round(env[2], 8), round(env[1], 8), round(env[3], 8)],
+    }
+    if geom.IsEmpty():
+        out["empty"] = True
+    elif len(wkt) <= 200:
+        out["wkt"] = wkt
+    else:
+        out["vertices"] = _vertex_count(geom)
+    return out
+
+
+def _vertex_count(geom: Any) -> int:
+    n = geom.GetGeometryCount()
+    if n == 0:
+        return int(geom.GetPointCount())
+    return sum(_vertex_count(geom.GetGeometryRef(i)) for i in range(n))
+
+
+# ----------------------------------------------------------------------------------------
+# Units: metric functions on geographic SRIDs
+# ----------------------------------------------------------------------------------------
+
+AREA_LENGTH = {
+    "st_area",
+    "st_length",
+    "st_length2d",
+    "st_length3d",
+    "st_perimeter",
+    "st_perimeter2d",
+    "glength",
+}
+
+
+def units_check(conn: Conn, stmt: sqltext.Statement, result: ToolResult[Any]) -> None:
+    """Warn when ST_Area/ST_Length/ST_Distance... measure in degrees.
+
+    Degrees come from a geographic table CRS, or from ``ST_Transform`` to a geographic SRID
+    (found on Mandakini: ``ST_Area(ST_Transform(geom, 4326))`` gave 0.154 "square degrees"
+    for a 1,642 km² catchment). A projected ``ST_Transform`` target or a geography cast makes
+    the result metric.
+    """
+    if not stmt.metric_functions or stmt.geodetic:
+        return
+    geographic = []
+    targets = [_srid_geographic(s) for s in stmt.transform_targets]
+    geographic += [
+        f"ST_Transform to EPSG:{s}"
+        for s, geo in zip(stmt.transform_targets, targets, strict=True)
+        if geo
+    ]
+    if not stmt.transform_targets:
+        for schema, table in stmt.tables:
+            for t in _find_tables(conn, schema, table):
+                for g in t.geometryColumnTypes():
+                    if g.crs.isValid() and g.crs.isGeographic():
+                        geographic.append(f"{t.tableName()} ({g.crs.authid()})")
+    if not geographic:
+        return
+    funcs = stmt.metric_functions
+    critical = bool(set(funcs) & AREA_LENGTH)
+    result.warn(
+        "degrees_in_sql",
+        f"{', '.join(f.upper() for f in funcs)} with {', '.join(sorted(set(geographic)))}: the "
+        "geometry is in a geographic CRS, so these results are in DEGREES (square degrees for "
+        "areas), not metres. Cast to geography (ST_Area(geom::geography) gives m²) or "
+        "ST_Transform to a projected CRS first.",
+        Severity.CRITICAL if critical else Severity.WARNING,
+        functions=funcs,
+        tables=sorted(set(geographic)),
+    )
+
+
+def _srid_geographic(srid: int) -> bool:
+    from qgis.core import QgsCoordinateReferenceSystem
+
+    crs = QgsCoordinateReferenceSystem(f"EPSG:{srid}")
+    return bool(crs.isValid() and crs.isGeographic())
+
+
+def _find_tables(conn: Conn, schema: str | None, table: str) -> list[Any]:
+    try:
+        props = (
+            conn.qconn.tables(schema or "") if schema or conn.spec.file else conn.qconn.tables("")
+        )
+    except Exception:
+        return []
+    return [
+        t
+        for t in props
+        if t.tableName().lower() == table.lower()
+        and (schema is None or t.schema().lower() == schema.lower())
+    ]
+
+
+# ----------------------------------------------------------------------------------------
+# Catalog
+# ----------------------------------------------------------------------------------------
+
+
+def _cap(qconn: Any, name: str) -> bool:
+    """Whether the connection has a capability.
+
+    A flag this QGIS version does not name (QGIS 4 moved some enums) counts as present: the
+    operation itself then reports a real failure, instead of a feature being switched off.
+    """
+    from qgis.core import Qgis
+    from qgis.core import QgsAbstractDatabaseProviderConnection as Conn_
+
+    for owner in (
+        getattr(Conn_, "Capability", None),
+        Conn_,
+        getattr(Qgis, "DatabaseProviderConnectionCapability", None),
+    ):
+        flag = getattr(owner, name, None) if owner is not None else None
+        if flag is not None:
+            try:
+                return bool(qconn.capabilities() & flag)
+            except TypeError:
+                return True
+    return True
+
+
+def _table_flag(name: str) -> Any:
+    from qgis.core import Qgis
+    from qgis.core import QgsAbstractDatabaseProviderConnection as C
+
+    for owner in (
+        getattr(C, "TableFlag", None),
+        getattr(Qgis, "DatabaseProviderTableFlag", None),
+        C,
+    ):
+        if owner is not None and hasattr(owner, name):
+            return getattr(owner, name)
+    return None
+
+
+def _has_flag(t: Any, name: str) -> bool:
+    flag = _table_flag(name)
+    return flag is not None and bool(t.flags() & flag)
+
+
+@dataclass
+class GeometryColumn:
+    """A geometry column: name, type, CRS and its units."""
+
+    name: str
+    type: str
+    crs: str
+    geographic: bool
+    units: str
+
+
+@dataclass
+class TableEntry:
+    """One table or view.
+
+    Args:
+        schema: Schema ("" for GeoPackage / SpatiaLite).
+        name: Table name.
+        kind: table, view, materialized_view, foreign or raster.
+        geometry: Geometry columns (type, CRS, units).
+        primary_key: Primary key columns ([] = none: QGIS cannot edit it reliably).
+        rows: Row count (``rows_estimated`` says whether it is the planner's estimate).
+        rows_estimated: True for an estimate (PostgreSQL statistics).
+        spatial_index: A spatial index exists on the geometry column (None: unknown).
+        comment: Table comment.
+    """
+
+    schema: str
+    name: str
+    kind: str
+    geometry: list[GeometryColumn]
+    primary_key: list[str]
+    rows: int | None
+    rows_estimated: bool
+    spatial_index: bool | None
+    comment: str | None
+
+
+@dataclass
+class TableList:
+    """A page of tables."""
+
+    connection: str
+    tables: list[TableEntry]
+    total: int
+    offset: int
+    more: bool
+
+
+def _geometry_columns(t: Any) -> list[GeometryColumn]:
+    from qgis.core import QgsUnitTypes, QgsWkbTypes
+
+    cols = []
+    for g in t.geometryColumnTypes():
+        gtype = QgsWkbTypes.displayString(g.wkbType)
+        if gtype in ("NoGeometry", "") or not t.geometryColumn():
+            continue
+        crs = g.crs
+        cols.append(
+            GeometryColumn(
+                name=t.geometryColumn(),
+                type=gtype,
+                crs=(crs.authid() or "custom") if crs.isValid() else "none (SRID 0 / unknown)",
+                geographic=bool(crs.isValid() and crs.isGeographic()),
+                units=QgsUnitTypes.toString(crs.mapUnits()) if crs.isValid() else "unknown",
+            )
+        )
+    return cols
+
+
+def tables(
+    conn: Conn,
+    *,
+    schema: str | None,
+    pattern: str | None,
+    include_system: bool,
+    exact_counts: bool,
+    limit: int,
+    offset: int,
+) -> ToolResult[TableList]:
+    """List tables and views with geometry, keys, counts and indexes (see ``db.tables``)."""
+    result: ToolResult[TableList] = ToolResult()
+    try:
+        props = list(conn.qconn.tables(schema or ""))
+    except Exception as e:
+        raise ToolError(f"Could not list tables: {_clean_error(str(e))}", code="sql_error") from e
+    rx = re.compile(_like_to_regex(pattern), re.I) if pattern else None
+    picked = [
+        t
+        for t in props
+        if (include_system or not _is_system(conn, t)) and (rx is None or rx.search(t.tableName()))
+    ]
+    picked.sort(key=lambda t: (t.schema(), t.tableName()))
+    page = picked[offset : offset + max(1, min(limit, 500))]
+    extra = _pg_catalog(conn, page) if conn.spec.kind == "postgres" else {}
+    entries = []
+    for t in page:
+        entries.append(_entry(conn, t, extra.get((t.schema(), t.tableName())), exact=exact_counts))
+    _table_warnings(entries, result)
+    more = offset + len(page) < len(picked)
+    if more:
+        result.complete = False
+    result.data = TableList(conn.name, entries, len(picked), offset, more)
+    return result
+
+
+def _like_to_regex(pattern: str) -> str:
+    if "%" in pattern or "_" in pattern:
+        return "^" + re.escape(pattern).replace("%", ".*").replace("_", ".") + "$"
+    return re.escape(pattern)
+
+
+def _is_system(conn: Conn, t: Any) -> bool:
+    if conn.spec.kind == "postgres" and t.schema() in PG_SYSTEM_SCHEMAS:
+        return True
+    if conn.spec.kind == "mssql" and t.schema() in ("sys", "INFORMATION_SCHEMA"):
+        return True
+    return bool(SYSTEM_TABLES.match(t.tableName()))
+
+
+def _kind_of(t: Any) -> str:
+    if _has_flag(t, "Raster"):
+        return "raster"
+    if _has_flag(t, "MaterializedView"):
+        return "materialized_view"
+    if _has_flag(t, "View"):
+        return "view"
+    if _has_flag(t, "Foreign"):
+        return "foreign"
+    return "table"
+
+
+def _pg_catalog(conn: Conn, page: list[Any]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Row estimates, spatial-indexed columns and comments for a page of PostgreSQL tables."""
+    if not page:
+        return {}
+    names = ", ".join(f"({_lit(t.schema())}, {_lit(t.tableName())})" for t in page)
+    sql = f"""
+SELECT n.nspname, c.relname, c.reltuples::bigint, obj_description(c.oid, 'pg_class'),
+  (SELECT string_agg(a.attname, ',') FROM pg_index i
+     JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam
+     JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+   WHERE i.indrelid = c.oid AND am.amname IN ('gist', 'spgist', 'brin'))
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE (n.nspname, c.relname) IN ({names})"""
+    try:
+        rows = run_rows(conn, _pg_read(conn, sql, 30))
+    except ToolError:
+        return {}
+    out = {}
+    for schema, table, tuples, comment, indexed in rows:
+        out[(schema, table)] = {
+            "tuples": _none(tuples),
+            "comment": _none(comment),
+            "indexed": set(str(_none(indexed) or "").split(",")),
+        }
+    return out
+
+
+def _lit(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def quote_ident(conn: Conn, *parts: str) -> str:
+    """Quote a (schema, table) name for this database's SQL."""
+    if conn.spec.kind == "mssql":
+        return ".".join("[" + p.replace("]", "]]") + "]" for p in parts if p)
+    return ".".join('"' + p.replace('"', '""') + '"' for p in parts if p)
+
+
+def _entry(conn: Conn, t: Any, extra: dict[str, Any] | None, *, exact: bool) -> TableEntry:
+    geoms = _geometry_columns(t)
+    kind = _kind_of(t)
+    pk = list(t.primaryKeyColumns())
+    if kind in ("view", "materialized_view") and len(pk) > 1 and geoms and geoms[0].name in pk:
+        pk = []  # QGIS guesses every column of a view as the key
+    rows: int | None = None
+    estimated = False
+    index: bool | None = None
+    comment = t.comment() or None
+    if extra:
+        tuples = extra.get("tuples")
+        if tuples is not None and int(tuples) >= 0:
+            rows, estimated = int(tuples), True
+        if geoms:
+            index = geoms[0].name in extra["indexed"]
+        comment = extra.get("comment") or comment
+    if (exact or rows is None) and kind != "raster":
+        rows = _count(conn, t.schema(), t.tableName(), timeout_s=10 if not exact else 60)
+        estimated = rows is None and estimated
+    if index is None and geoms and _cap(conn.qconn, "SpatialIndexExists"):
+        try:
+            index = bool(conn.qconn.spatialIndexExists(t.schema(), t.tableName(), geoms[0].name))
+        except Exception:
+            index = None
+    return TableEntry(t.schema(), t.tableName(), kind, geoms, pk, rows, estimated, index, comment)
+
+
+def _count(conn: Conn, schema: str, table: str, *, timeout_s: float) -> int | None:
+    """Exact row count, or None if it fails or takes longer than the timeout."""
+    target = (
+        quote_ident(conn, schema, table)
+        if conn.spec.kind != "geopackage"
+        else quote_ident(conn, table)
+    )
+    sql = f"SELECT count(*) FROM {target}"
+    try:
+        if conn.spec.kind == "postgres":
+            return int(run_rows(conn, _pg_read(conn, sql, timeout_s))[0][0])
+        if conn.spec.file:
+            ds = _gdal_open(conn, update=False)
+            lyr = ds.GetLayerByName(table)
+            if lyr is not None:
+                return int(lyr.GetFeatureCount())
+            return None
+        return int(run_rows(conn, sql)[0][0])
+    except (ToolError, RuntimeError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _table_warnings(entries: list[TableEntry], result: ToolResult[Any]) -> None:
+    no_pk = [e.name for e in entries if e.geometry and not e.primary_key and e.kind == "table"]
+    if no_pk:
+        result.warn(
+            "no_primary_key",
+            f"{len(no_pk)} spatial table(s) have no primary key ({', '.join(no_pk[:10])}): QGIS "
+            "cannot edit them reliably and feature ids are not stable.",
+            Severity.WARNING,
+            tables=no_pk[:50],
+        )
+    slow = [
+        e.name
+        for e in entries
+        if e.geometry and e.spatial_index is False and (e.rows or 0) >= BIG_TABLE
+    ]
+    if slow:
+        result.warn(
+            "no_spatial_index",
+            f"{len(slow)} table(s) with {BIG_TABLE:,}+ rows have no spatial index "
+            f"({', '.join(slow[:10])}): spatial queries and map drawing will be slow.",
+            Severity.WARNING,
+            tables=slow[:50],
+        )
+    no_srid = [e.name for e in entries for g in e.geometry if g.crs.startswith("none")]
+    if no_srid:
+        result.warn(
+            "missing_srid",
+            f"{len(no_srid)} geometry column(s) have no SRID ({', '.join(no_srid[:10])}): "
+            "coordinates cannot be placed on Earth and measurements have no units.",
+            Severity.CRITICAL,
+            tables=no_srid[:50],
+        )
+    geographic = sorted({e.name for e in entries for g in e.geometry if g.geographic})
+    if geographic:
+        result.warn(
+            "geographic_srid",
+            f"{len(geographic)} table(s) store degrees ({', '.join(geographic[:10])}). In SQL, "
+            "measure with ::geography or ST_Transform to a projected CRS.",
+            Severity.INFO,
+            tables=geographic[:50],
+        )
+
+
+def find_table(conn: Conn, table: str, schema: str | None) -> Any:
+    """The ``TableProperty`` of one table.
+
+    Raises:
+        ToolError: ``not_found`` (with similar names) or ``ambiguous_table``.
+    """
+    try:
+        props = list(conn.qconn.tables(schema or ""))
+    except Exception as e:
+        raise ToolError(f"Could not list tables: {_clean_error(str(e))}", code="sql_error") from e
+    hits = [t for t in props if t.tableName() == table and schema in (None, t.schema())]
+    if not hits:
+        hits = [
+            t
+            for t in props
+            if t.tableName().lower() == table.lower()
+            and (schema is None or t.schema().lower() == schema.lower())
+        ]
+    if len(hits) > 1:
+        schemas = sorted({t.schema() for t in hits})
+        raise ToolError(
+            f"Tables named '{table}' exist in schemas {', '.join(schemas)}.",
+            code="ambiguous_table",
+            hint="Pass schema.",
+        )
+    if not hits:
+        near = sorted(t.tableName() for t in props if table.lower()[:4] in t.tableName().lower())
+        raise ToolError(
+            f"No table '{table}'" + (f" in schema '{schema}'" if schema else "") + ".",
+            code="not_found",
+            hint=(f"Similar: {', '.join(near[:15])}. " if near else "")
+            + "List tables with db.tables.",
+        )
+    return hits[0]
+
+
+@dataclass
+class ColumnInfo:
+    """One column: name, database type, length/precision, comment."""
+
+    name: str
+    type: str
+    length: int | None
+    precision: int | None
+    comment: str | None
+
+
+@dataclass
+class GeometryCheck:
+    """Geometry quality, counted in the database.
+
+    Args:
+        column: Geometry column.
+        checked: Rows checked.
+        nulls: NULL geometries.
+        empty: Empty geometries.
+        invalid: Invalid geometries (OGC rules; ST_IsValid / GEOS).
+        invalid_examples: Primary key and reason of up to 5 invalid geometries.
+        srids: Distinct SRIDs found in the rows.
+        types: Distinct geometry types found.
+        complete: Every row was checked.
+    """
+
+    column: str
+    checked: int
+    nulls: int
+    empty: int
+    invalid: int
+    invalid_examples: list[dict[str, Any]]
+    srids: list[int]
+    types: list[str]
+    complete: bool
+
+
+@dataclass
+class TableDescription:
+    """A table: columns, keys, geometry, extent, rows, indexes, geometry quality."""
+
+    connection: str
+    schema: str
+    name: str
+    kind: str
+    columns: list[ColumnInfo]
+    primary_key: list[str]
+    geometry: list[GeometryColumn]
+    extent: list[float] | None
+    rows: int | None
+    indexes: list[str]
+    spatial_index: bool | None
+    comment: str | None
+    geometry_check: GeometryCheck | None = None
+
+
+def describe(
+    conn: Conn, table: str, *, schema: str | None, check_geometry: bool, max_check: int
+) -> ToolResult[TableDescription]:
+    """Describe one table (see ``db.describe``)."""
+    result: ToolResult[TableDescription] = ToolResult()
+    t = find_table(conn, table, schema)
+    entry = _entry(
+        conn,
+        t,
+        (
+            _pg_catalog(conn, [t]).get((t.schema(), t.tableName()))
+            if conn.spec.kind == "postgres"
+            else None
+        ),
+        exact=True,
+    )
+    cols = []
+    try:
+        for f in conn.qconn.fields(t.schema(), t.tableName()):
+            cols.append(
+                ColumnInfo(
+                    f.name(),
+                    f.typeName(),
+                    f.length() if f.length() > 0 else None,
+                    f.precision() if f.precision() > 0 else None,
+                    f.comment() or None,
+                )
+            )
+    except Exception as e:
+        result.warn(
+            "columns_unavailable",
+            f"Columns could not be read: {_clean_error(str(e))}",
+            Severity.WARNING,
+        )
+    extent = _extent(conn, t, entry.geometry[0].name) if entry.geometry else None
+    indexes = _pg_indexes(conn, t) if conn.spec.kind == "postgres" else []
+    check = None
+    if check_geometry and entry.geometry:
+        check = _check_geometry(conn, t, entry, max_check)
+        _geometry_warnings(check, entry, result)
+    _table_warnings([entry], result)
+    result.data = TableDescription(
+        connection=conn.name,
+        schema=t.schema(),
+        name=t.tableName(),
+        kind=entry.kind,
+        columns=cols,
+        primary_key=entry.primary_key,
+        geometry=entry.geometry,
+        extent=extent,
+        rows=entry.rows,
+        indexes=indexes,
+        spatial_index=entry.spatial_index,
+        comment=entry.comment,
+        geometry_check=check,
+    )
+    return result
+
+
+def _extent(conn: Conn, t: Any, geom: str) -> list[float] | None:
+    try:
+        if conn.spec.kind == "postgres":
+            sql = (
+                f"SELECT ST_XMin(e), ST_YMin(e), ST_XMax(e), ST_YMax(e) FROM (SELECT "
+                f"ST_Extent({quote_ident(conn, geom)}) AS e FROM "
+                f"{quote_ident(conn, t.schema(), t.tableName())}) q"
+            )
+            row = run_rows(conn, _pg_read(conn, sql, 30))[0]
+        elif conn.spec.file:
+            ds = _gdal_open(conn, update=False)  # keep ds alive while its layer is used
+            lyr = ds.GetLayerByName(t.tableName())
+            e = lyr.GetExtent() if lyr is not None else None
+            row = [e[0], e[2], e[1], e[3]] if e else [None]
+        else:
+            return None
+    except (ToolError, RuntimeError, IndexError):
+        return None
+    vals = [_none(v) for v in row]
+    return None if any(v is None for v in vals) else [float(v) for v in vals]
+
+
+def _pg_indexes(conn: Conn, t: Any) -> list[str]:
+    sql = (
+        f"SELECT indexdef FROM pg_indexes WHERE schemaname = {_lit(t.schema())} AND "
+        f"tablename = {_lit(t.tableName())} ORDER BY indexname"
+    )
+    try:
+        return [str(r[0]) for r in run_rows(conn, _pg_read(conn, sql, 30))]
+    except ToolError:
+        return []
+
+
+def _check_geometry(conn: Conn, t: Any, entry: TableEntry, max_check: int) -> GeometryCheck:
+    geom = entry.geometry[0].name
+    if conn.spec.kind == "postgres":
+        return _pg_check(conn, t, geom, entry.primary_key, max_check)
+    return _qgis_check(conn, t, entry, max_check)
+
+
+def _pg_check(conn: Conn, t: Any, geom: str, pk: list[str], max_check: int) -> GeometryCheck:
+    g = quote_ident(conn, geom)
+    src = quote_ident(conn, t.schema(), t.tableName())
+    sample = f"(SELECT * FROM {src} LIMIT {int(max_check) + 1}) s"
+    row = run_rows(
+        conn,
+        _pg_read(
+            conn,
+            f"""
+SELECT count(*), count(*) FILTER (WHERE {g} IS NULL),
+  count(*) FILTER (WHERE ST_IsEmpty({g})), count(*) FILTER (WHERE NOT ST_IsValid({g})),
+  array_to_string(array_agg(DISTINCT ST_SRID({g})), ','),
+  array_to_string(array_agg(DISTINCT GeometryType({g})), ',')
+FROM {sample}""",
+            300,
+        ),
+    )[0]
+    total = int(row[0])
+    complete = total <= max_check
+    key = quote_ident(conn, pk[0]) if pk else "NULL"
+    examples = []
+    if int(row[3]):
+        ex = run_rows(
+            conn,
+            _pg_read(
+                conn,
+                f"SELECT {key}, ST_IsValidReason({g}) FROM {sample} "
+                f"WHERE NOT ST_IsValid({g}) LIMIT 5",
+                120,
+            ),
+        )
+        examples = [{"key": jsonable(k), "reason": str(r)} for k, r in ex]
+    return GeometryCheck(
+        column=geom,
+        checked=min(total, max_check),
+        nulls=int(row[1]),
+        empty=int(row[2]),
+        invalid=int(row[3]),
+        invalid_examples=examples,
+        srids=[int(s) for s in str(_none(row[4]) or "").split(",") if s],
+        types=[s for s in str(_none(row[5]) or "").split(",") if s],
+        complete=complete,
+    )
+
+
+def _qgis_check(conn: Conn, t: Any, entry: TableEntry, max_check: int) -> GeometryCheck:
+    from qgis.core import QgsFeatureRequest, QgsWkbTypes
+
+    layer = table_layer(
+        conn, t, geometry_column=entry.geometry[0].name, key=None, filter_sql=None, name="check"
+    )
+    req = QgsFeatureRequest()
+    req.setLimit(max_check + 1)
+    checked = nulls = empty = invalid = 0
+    examples: list[dict[str, Any]] = []
+    types: set[str] = set()
+    complete = True
+    for feat in layer.getFeatures(req):
+        if checked == max_check:
+            complete = False
+            break
+        checked += 1
+        geom = feat.geometry()
+        if geom is None or geom.isNull():
+            nulls += 1
+            continue
+        if geom.isEmpty():
+            empty += 1
+            continue
+        types.add(QgsWkbTypes.displayString(geom.wkbType()))
+        if not geom.isGeosValid():
+            invalid += 1
+            if len(examples) < 5:
+                errs = geom.validateGeometry()
+                examples.append({"key": feat.id(), "reason": errs[0].what() if errs else "invalid"})
+    crs = layer.crs()
+    srid = crs.postgisSrid() if crs.isValid() else 0
+    return GeometryCheck(
+        entry.geometry[0].name,
+        checked,
+        nulls,
+        empty,
+        invalid,
+        examples,
+        [int(srid)],
+        sorted(types),
+        complete,
+    )
+
+
+def _geometry_warnings(check: GeometryCheck, entry: TableEntry, result: ToolResult[Any]) -> None:
+    if check.invalid:
+        why = check.invalid_examples[0]["reason"] if check.invalid_examples else "invalid"
+        result.warn(
+            "invalid_geometries",
+            f"{check.invalid:,} of {check.checked:,} geometries are invalid (e.g. {why}). "
+            "Areas, overlays and spatial joins on them can be wrong. Fix "
+            "with ST_MakeValid in SQL, or the 'Fix geometries' algorithm.",
+            Severity.WARNING,
+            invalid=check.invalid,
+        )
+    if len([s for s in check.srids if s]) > 1:
+        result.warn(
+            "mixed_srid",
+            f"The column {check.column} mixes SRIDs {check.srids}: coordinates in different "
+            "systems are being compared as if they were the same.",
+            Severity.CRITICAL,
+            srids=check.srids,
+        )
+    if 0 in check.srids and entry.geometry and not entry.geometry[0].crs.startswith("none"):
+        result.warn("srid_zero_rows", "Some rows have SRID 0 (no CRS).", Severity.WARNING)
+    if len(check.types) > 1:
+        result.warn(
+            "mixed_geometry_types",
+            f"The column {check.column} mixes {', '.join(check.types)}: QGIS shows one type per "
+            "layer; filter by GeometryType() when loading.",
+            Severity.INFO,
+        )
+    if check.nulls or check.empty:
+        result.warn(
+            "missing_geometries",
+            f"{check.nulls:,} NULL and {check.empty:,} empty geometries: those rows do not "
+            "appear on maps or in spatial results.",
+            Severity.INFO,
+        )
+    if not check.complete:
+        result.warn(
+            "geometry_check_partial",
+            f"Only the first {check.checked:,} rows were checked; raise max_check for all.",
+            Severity.INFO,
+        )
+
+
+# ----------------------------------------------------------------------------------------
+# Writing: scripts
+# ----------------------------------------------------------------------------------------
+
+
+@dataclass
+class StatementResult:
+    """One statement of a script: its first words and rows affected (None: not counted)."""
+
+    statement: str
+    rows_affected: int | None
+
+
+@dataclass
+class ExecuteResult:
+    """A script run in one transaction.
+
+    Args:
+        connection: Connection name.
+        statements: Each statement with rows affected (INSERT/UPDATE/DELETE).
+        committed: The changes were committed; False for a dry run (rolled back).
+        dry_run: Nothing was kept; counts show what would change.
+        atomic: The whole script was one transaction (all or nothing).
+        reloaded_layers: Project layers on this database that were reloaded.
+        elapsed_ms: Run time.
+    """
+
+    connection: str
+    statements: list[StatementResult]
+    committed: bool
+    dry_run: bool
+    atomic: bool
+    reloaded_layers: list[str]
+    elapsed_ms: int
+
+
+def execute(
+    conn: Conn, sql: str, *, dry_run: bool, allow_data_loss: bool, timeout_s: float
+) -> ToolResult[ExecuteResult]:
+    """Run a script (see ``db.execute``)."""
+    result: ToolResult[ExecuteResult] = ToolResult()
+    try:
+        parts = sqltext.split_statements(sql, conn.spec.dialect)
+    except sqltext.SqlLexError as e:
+        raise ToolError(f"The SQL could not be read: {e}", code="invalid_sql") from e
+    if not parts:
+        raise ToolError("The SQL is empty.", code="invalid_sql")
+    stmts = [sqltext.classify(p, conn.spec.dialect) for p in parts]
+    control = [s.verb.upper() for s in stmts if s.transaction_control]
+    if control:
+        raise ToolError(
+            f"db.execute manages the transaction itself; remove {', '.join(control)}.",
+            code="transaction_control",
+            hint="Each call is one transaction: everything is kept, or nothing (dry_run=true "
+            "rolls back on purpose).",
+        )
+    losses = [(i + 1, s.data_loss) for i, s in enumerate(stmts) if s.data_loss]
+    if losses and not allow_data_loss and not dry_run:
+        listed = "; ".join(f"statement {i}: {why}" for i, why in losses)
+        raise ToolError(
+            f"Refused: this script can destroy data ({listed}).",
+            code="data_loss",
+            hint="Run it with dry_run=true to see the row counts, then pass "
+            "allow_data_loss=true if this is intended.",
+            details={"statements": [i for i, _ in losses]},
+        )
+    lonely = [
+        s
+        for s in stmts
+        if s.non_transactional or (conn.spec.dialect == "sqlite" and s.verb == "vacuum")
+    ]
+    if lonely and (len(stmts) > 1 or dry_run):
+        raise ToolError(
+            f"{lonely[0].verb.upper()} cannot run inside a transaction, so it must be sent alone "
+            "and cannot be a dry run.",
+            code="not_transactional",
+        )
+    t0 = time.monotonic()
+    if conn.spec.kind == "postgres":
+        counts, atomic = _pg_execute(
+            conn, stmts, dry_run=dry_run, timeout_s=timeout_s, alone=bool(lonely)
+        )
+    elif conn.spec.file:
+        counts, atomic = _gdal_execute(conn, stmts, dry_run=dry_run, alone=bool(lonely))
+    else:
+        if dry_run:
+            raise ToolError(
+                f"Dry runs are not available for {conn.spec.label}.", code="unsupported"
+            )
+        counts, atomic = _generic_execute(conn, stmts)
+        result.warn(
+            "not_atomic",
+            f"{conn.spec.label}: statements ran one by one; if one failed, earlier ones may "
+            "have been kept.",
+            Severity.INFO,
+        )
+    if not dry_run:
+        update_statistics(conn)
+    reloaded = [] if dry_run else reload_layers(conn)
+    result.data = ExecuteResult(
+        connection=conn.name,
+        statements=[StatementResult(_head(s.text), counts.get(i)) for i, s in enumerate(stmts)],
+        committed=not dry_run,
+        dry_run=dry_run,
+        atomic=atomic,
+        reloaded_layers=reloaded,
+        elapsed_ms=int((time.monotonic() - t0) * 1000),
+    )
+    if dry_run:
+        result.warn("dry_run", "Dry run: nothing was changed (rolled back).", Severity.INFO)
+    return result
+
+
+def _head(text: str) -> str:
+    one = " ".join(text.split())
+    return one if len(one) <= 120 else one[:117] + "..."
+
+
+def _pg_execute(
+    conn: Conn, stmts: list[sqltext.Statement], *, dry_run: bool, timeout_s: float, alone: bool
+) -> tuple[dict[int, int], bool]:
+    """One PQexec = one implicit transaction; counts via writable CTEs into a temp table."""
+    from qgis.core import QgsProviderConnectionException
+
+    if alone:
+        run_rows(conn, stmts[0].text)
+        return {}, True
+    lines = [
+        f"SET LOCAL statement_timeout = {int(timeout_s * 1000)};",
+        "CREATE TEMP TABLE _orogen_counts (i int, n bigint) ON COMMIT DROP;",
+    ]
+    for i, s in enumerate(stmts):
+        if s.dml:
+            lines.append(
+                f"WITH _orogen_t AS (\n{sqltext.with_returning(s)}\n) INSERT INTO "
+                f"_orogen_counts SELECT {i}, count(*) FROM _orogen_t;"
+            )
+        else:
+            lines.append(s.text + ";")
+    if dry_run:
+        lines.append(
+            "DO $orogen$ BEGIN RAISE EXCEPTION '" + DRY_RUN + " %', (SELECT "
+            "coalesce(string_agg(i || '=' || n, ','), '') FROM _orogen_counts); END $orogen$;"
+        )
+    else:
+        lines.append("SELECT i, n FROM _orogen_counts ORDER BY i;")
+    script = "\n".join(lines)
+    try:
+        rows = list(conn.qconn.executeSql(script))
+    except QgsProviderConnectionException as e:
+        msg = str(e)
+        m = re.search(r"ERROR:\s+" + DRY_RUN + r" ([0-9=,]*)", msg)
+        if dry_run and m:
+            pairs = [p.split("=") for p in m.group(1).split(",") if p]
+            return {int(a): int(b) for a, b in pairs}, True
+        raise ToolError(
+            f"{_clean_error(msg)} Nothing was changed (the transaction was rolled back).",
+            code="sql_error",
+        ) from e
+    return {int(r[0]): int(r[1]) for r in rows}, True
+
+
+def _gdal_execute(
+    conn: Conn, stmts: list[sqltext.Statement], *, dry_run: bool, alone: bool
+) -> tuple[dict[int, int], bool]:
+    from osgeo import gdal
+
+    gdal.UseExceptions()
+    ds = _gdal_open(conn, update=True)
+    counts: dict[int, int] = {}
+    if alone:
+        _gdal_sql(ds, stmts[0].text)
+        return counts, True
+    ds.StartTransaction()
+    try:
+        for i, s in enumerate(stmts):
+            _gdal_sql(ds, s.text)
+            if s.dml:
+                lyr = ds.ExecuteSQL("SELECT changes()")
+                try:
+                    counts[i] = int(lyr.GetNextFeature().GetField(0))
+                finally:
+                    ds.ReleaseResultSet(lyr)
+    except ToolError as e:
+        ds.RollbackTransaction()
+        raise ToolError(f"{e.message} Nothing was changed (rolled back).", code="sql_error") from e
+    if dry_run:
+        ds.RollbackTransaction()
+    else:
+        ds.CommitTransaction()
+    ds = None
+    return counts, True
+
+
+def _gdal_sql(ds: Any, sql: str) -> None:
+    try:
+        res = ds.ExecuteSQL(sql)
+    except RuntimeError as e:
+        raise ToolError(_clean_gdal(str(e)), code="sql_error") from e
+    if res is not None:
+        ds.ReleaseResultSet(res)
+
+
+def _generic_execute(conn: Conn, stmts: list[sqltext.Statement]) -> tuple[dict[int, int], bool]:
+    for s in stmts:
+        run_rows(conn, s.text)
+    return {}, False
+
+
+def update_statistics(conn: Conn) -> None:
+    """Refresh SpatiaLite's layer statistics: QGIS reads feature counts and extents from them.
+
+    After an import they were empty, so the layer showed 0 features and no extent although the
+    table had every row (found in testing).
+    """
+    if conn.spec.kind != "spatialite":
+        return
+    try:
+        ds = _gdal_open(conn, update=True)
+        _gdal_sql(ds, "SELECT InvalidateLayerStatistics()")  # Update alone left stale extents
+        _gdal_sql(ds, "SELECT UpdateLayerStatistics()")
+        ds = None
+    except ToolError:
+        pass
+
+
+def reload_layers(conn: Conn) -> list[str]:
+    """Reload project layers that read this database, so maps show the new data."""
+    from qgis.core import QgsDataSourceUri, QgsProject
+
+    target = _db_identity(conn.spec.kind, conn.uri, conn.path)
+    names = []
+    for layer in QgsProject.instance().mapLayers().values():
+        prov = layer.providerType()
+        kind = {
+            "postgres": "postgres",
+            "postgresraster": "postgres",
+            "spatialite": "spatialite",
+            "mssql": "mssql",
+            "oracle": "oracle",
+            "hana": "hana",
+        }.get(prov)
+        path = None
+        if prov in ("ogr", "gdal"):
+            path = layer.source().split("|", 1)[0].replace("GPKG:", "").rsplit(":", 1)[0]
+            kind = "geopackage"
+        if kind is None:
+            continue
+        uri = layer.source() if path is None else path
+        if prov == "spatialite":
+            path = QgsDataSourceUri(uri).database()
+        if _db_identity(kind, uri, path) == target:
+            layer.reload()
+            layer.triggerRepaint()
+            names.append(layer.name())
+    return names
+
+
+def _db_identity(kind: str, uri: str, path: str | None) -> tuple[str, ...]:
+    from qgis.core import QgsDataSourceUri
+
+    if path:
+        try:
+            return (kind, str(Path(path).resolve()))
+        except OSError:
+            return (kind, path)
+    u = QgsDataSourceUri(uri)
+    return (kind, u.service(), u.host(), u.port(), u.database())
+
+
+# ----------------------------------------------------------------------------------------
+# Layers from tables and queries
+# ----------------------------------------------------------------------------------------
+
+
+def table_layer(
+    conn: Conn,
+    t: Any,
+    *,
+    geometry_column: str | None,
+    key: str | None,
+    filter_sql: str | None,
+    name: str,
+) -> Any:
+    """A QGIS layer of a database table (vector or raster); not added to the project.
+
+    Raises:
+        ToolError: ``open_failed`` with QGIS's reason.
+    """
+    from qgis.core import QgsDataSourceUri, QgsRasterLayer, QgsVectorLayer
+
+    schema, table = t.schema(), t.tableName()
+    if _kind_of(t) == "raster":
+        if conn.spec.kind == "geopackage":
+            layer = QgsRasterLayer(f"GPKG:{conn.path}:{table}", name, "gdal")
+        elif conn.spec.kind == "postgres":
+            u = QgsDataSourceUri(conn.uri)
+            u.setDataSource(schema, table, t.geometryColumn() or "rast")
+            layer = QgsRasterLayer(str(u.uri(False)), name, "postgresraster")
+        else:
+            raise ToolError(
+                f"Raster tables in {conn.spec.label} cannot be loaded yet.", code="unsupported"
+            )
+    elif conn.spec.kind == "geopackage":
+        layer = QgsVectorLayer(f"{conn.path}|layername={table}", name, "ogr")
+        if filter_sql:
+            layer.setSubsetString(filter_sql)
+    else:
+        u = QgsDataSourceUri(conn.uri)
+        geoms = _geometry_columns(t)
+        geom = geometry_column or (geoms[0].name if geoms else "")
+        pk = key or (",".join(t.primaryKeyColumns()) if _kind_of(t) == "table" else "")
+        u.setDataSource(schema, table, geom, filter_sql or "", pk)
+        if geoms and geom == geoms[0].name:
+            g0 = t.geometryColumnTypes()[0]
+            if g0.wkbType != _unknown_wkb():
+                u.setWkbType(g0.wkbType)
+            if g0.crs.isValid() and g0.crs.postgisSrid():
+                u.setSrid(str(g0.crs.postgisSrid()))
+        layer = QgsVectorLayer(str(u.uri(False)), name, conn.spec.provider)
+    if not layer.isValid():
+        err = layer.error().summary() if layer.error() else ""
+        raise ToolError(
+            f"QGIS could not open {quote_ident(conn, schema, table)}: "
+            f"{_clean_error(err) or 'no reason given'}",
+            code="open_failed",
+            hint="Check the key column (views need one), the geometry column and the filter.",
+        )
+    return layer
+
+
+KEY_NAMES = ("id", "gid", "fid", "objectid", "ogc_fid", "pk")
+INTEGER_TYPES = {
+    "int2",
+    "int4",
+    "int8",
+    "integer",
+    "bigint",
+    "smallint",
+    "int",
+    "serial",
+    "bigserial",
+}
+
+
+def guess_view_key(conn: Conn, t: Any) -> str | None:
+    """A unique, non-NULL integer column of a view, verified in the database (PostgreSQL).
+
+    QGIS cannot open a PostgreSQL view without a key column ("no reason given").
+    """
+    if conn.spec.kind != "postgres":
+        return None
+    try:
+        fields = list(conn.qconn.fields(t.schema(), t.tableName()))
+    except Exception:
+        return None
+    ints = [f.name() for f in fields if f.typeName().lower() in INTEGER_TYPES]
+    ranked = [n for k in KEY_NAMES for n in ints if n.lower() == k]
+    ranked += [n for n in ints if n.lower().endswith("_id") and n not in ranked]
+    src = quote_ident(conn, t.schema(), t.tableName())
+    for name in ranked[:3]:
+        col = quote_ident(conn, name)
+        try:
+            row = run_rows(
+                conn,
+                _pg_read(
+                    conn,
+                    f"SELECT count(*) = count(DISTINCT {col}) AND "
+                    f"count({col}) = count(*) FROM {src}",
+                    30,
+                ),
+            )
+        except ToolError:
+            continue
+        if row and row[0][0] in (True, "t", 1):
+            return name
+    return None
+
+
+def integer_columns(conn: Conn, t: Any) -> list[str]:
+    """Integer columns of a table or view (key candidates)."""
+    try:
+        return [
+            f.name()
+            for f in conn.qconn.fields(t.schema(), t.tableName())
+            if f.typeName().lower() in INTEGER_TYPES
+        ]
+    except Exception:
+        return []
+
+
+def _unknown_wkb() -> Any:
+    from qgis.core import Qgis, QgsWkbTypes
+
+    owner = getattr(Qgis, "WkbType", None)
+    return owner.Unknown if owner is not None else QgsWkbTypes.Unknown
+
+
+def check_filter(conn: Conn, filter_sql: str) -> None:
+    """A WHERE clause must be one expression: no statements, no writes."""
+    try:
+        toks = sqltext.tokenize(filter_sql, conn.spec.dialect)
+    except sqltext.SqlLexError as e:
+        raise ToolError(f"The filter could not be read: {e}", code="invalid_sql") from e
+    bad = [
+        t.text
+        for t in toks
+        if (t.kind == "punct" and t.text == ";")
+        or (
+            t.kind == "word"
+            and t.low in sqltext.WRITE_WORDS | {"drop", "create", "alter", "truncate", "grant"}
+        )
+    ]
+    if bad:
+        raise ToolError(
+            f"The filter must be a WHERE condition only; found '{bad[0]}'.",
+            code="invalid_sql",
+            hint="E.g. \"area_km2 > 100 AND name LIKE 'A%'\".",
+        )
+
+
+def _detect_geometry_column(conn: Conn, sql: str) -> str | None:
+    """The geometry column of a query's result, from its first row (QGIS does not guess)."""
+    try:
+        if conn.spec.kind == "postgres":
+            cols, rows = _exec_with_columns(
+                conn, _pg_read(conn, f"SELECT * FROM (\n{sql}\n) AS _orogen_q LIMIT 1", 60)
+            )
+            for name, value in zip(cols, rows[0] if rows else [], strict=False):
+                if isinstance(value, str) and _HEX_WKB.match(value):
+                    return name
+            return None
+        if conn.spec.file:
+            cols, rows, _ = _gdal_read(conn, sql, 0, 1)
+            return cols[-1] if rows and isinstance(rows[0][-1], dict) else None
+    except ToolError:
+        return None
+    return None
+
+
+def query_layer(
+    conn: Conn, sql: str, *, key: str | None, geometry_column: str | None, name: str
+) -> Any:
+    """A layer from a read-only SELECT (QGIS ``createSqlVectorLayer``)."""
+    from qgis.core import QgsAbstractDatabaseProviderConnection
+
+    stmt = _single_statement(conn, sql, purpose="add_layer")
+    if not stmt.reads_only or stmt.verb not in ("select", "with"):
+        raise ToolError("A query layer needs one SELECT statement.", code="not_read_only")
+    if not _cap(conn.qconn, "SqlLayers"):
+        raise ToolError(
+            f"{conn.spec.label} connections cannot make query layers in QGIS.", code="unsupported"
+        )
+    opts = QgsAbstractDatabaseProviderConnection.SqlVectorLayerOptions()
+    opts.sql = stmt.text
+    opts.layerName = name
+    if key:
+        opts.primaryKeyColumns = [key]
+    geometry_column = geometry_column or _detect_geometry_column(conn, stmt.text)
+    if geometry_column:
+        opts.geometryColumn = geometry_column
+    try:
+        layer = conn.qconn.createSqlVectorLayer(opts)
+    except Exception as e:
+        raise ToolError(
+            f"QGIS could not make a layer from the query: {_clean_error(str(e))}",
+            code="open_failed",
+        ) from e
+    if layer is None or not layer.isValid():
+        err = layer.error().summary() if layer is not None and layer.error() else ""
+        raise ToolError(
+            f"QGIS could not make a layer from the query: {_clean_error(err) or 'invalid'}",
+            code="open_failed",
+            hint="Select a geometry column and a unique key column (pass key).",
+        )
+    return layer
+
+
+# ----------------------------------------------------------------------------------------
+# Import a layer into a database
+# ----------------------------------------------------------------------------------------
+
+
+@dataclass
+class ImportResult:
+    """A layer written into a database table and counted there.
+
+    Args:
+        layer: Source layer.
+        connection: Connection name.
+        schema: Schema of the new table.
+        table: Table name.
+        rows: Rows in the table, counted after the import.
+        source_rows: Features that were to be imported.
+        geometry_column: Geometry column ("" for a table without geometry).
+        geometry_type: Geometry type in the table.
+        crs: CRS of the table.
+        primary_key: Primary key column(s).
+        spatial_index: A spatial index exists.
+        columns: Column names and database types.
+        renamed: Fields whose names changed (source name -> table column).
+    """
+
+    layer: str
+    connection: str
+    schema: str
+    table: str
+    rows: int | None
+    source_rows: int
+    geometry_column: str
+    geometry_type: str | None
+    crs: str | None
+    primary_key: list[str]
+    spatial_index: bool | None
+    columns: list[ColumnInfo]
+    renamed: dict[str, str] = field(default_factory=dict)
+
+
+def import_layer(
+    conn: Conn,
+    layer: Any,
+    table: str,
+    *,
+    schema: str | None,
+    overwrite: bool,
+    geometry_column: str | None,
+    primary_key: str | None,
+    lowercase: bool,
+    spatial_index: bool,
+    crs: str | None,
+    filter_expr: str | None,
+) -> ToolResult[ImportResult]:
+    """Write a project layer into a new table (see ``db.import_layer``)."""
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsFeatureRequest,
+        QgsVectorLayer,
+        QgsVectorLayerExporter,
+    )
+
+    result: ToolResult[ImportResult] = ToolResult()
+    if not isinstance(layer, QgsVectorLayer):
+        raise ToolError(
+            "Only vector layers can be imported into a database table.", code="invalid_arguments"
+        )
+    if not _cap(conn.qconn, "CreateVectorTable"):
+        raise ToolError(
+            f"This {conn.spec.label} connection cannot create tables.", code="unsupported"
+        )
+    schema = conn.spec.schema if schema is None else schema
+    if conn.spec.file:
+        schema = ""
+    if conn.spec.kind == "postgres" and lowercase:
+        table = table.lower()
+    exists = _table_exists(conn, schema, table)
+    if exists and not overwrite:
+        raise ToolError(
+            f"The table {quote_ident(conn, schema, table)} already exists.",
+            code="already_exists",
+            hint="Choose another table name, or pass overwrite=true to replace it.",
+        )
+    if exists:
+        _refuse_if_loaded(conn, schema, table)
+    source = layer
+    if filter_expr:
+        source = layer.materialize(QgsFeatureRequest().setFilterExpression(filter_expr))
+    source_rows = int(source.featureCount())
+    dest_crs = QgsCoordinateReferenceSystem(crs) if crs else layer.crs()
+    if crs and not dest_crs.isValid():
+        raise ToolError(f"Unknown CRS '{crs}'.", code="invalid_arguments")
+    geom_col = geometry_column or (
+        conn.qconn.defaultGeometryColumnName() if layer.isSpatial() else ""
+    )
+    if not layer.isSpatial():
+        geom_col = ""
+    pk = primary_key or conn.qconn.defaultPrimaryKeyColumnName() or "id"
+    uri, provider, options = _export_target(
+        conn, schema, table, geom_col, pk, overwrite=overwrite, lowercase=lowercase
+    )
+    err, msg = QgsVectorLayerExporter.exportLayer(source, uri, provider, dest_crs, False, options)[
+        :2
+    ]
+    if int(getattr(err, "value", err)) != 0:
+        raise ToolError(
+            f"The import failed: {_clean_error(msg) or err}",
+            code="import_failed",
+            hint="Check that the user may create tables in this schema, and the field names.",
+        )
+    if conn.spec.kind == "postgres":
+        run_rows(conn, f"ANALYZE {quote_ident(conn, schema, table)}")
+    update_statistics(conn)
+    t = find_table(_reopen(conn), table, schema if not conn.spec.file else None)
+    geoms = _geometry_columns(t)
+    index: bool | None = None
+    if geoms:
+        index = _ensure_index(conn, schema, table, geoms[0].name, create=spatial_index)
+    rows = _count(conn, schema, table, timeout_s=300)
+    cols = [
+        ColumnInfo(
+            f.name(),
+            f.typeName(),
+            f.length() if f.length() > 0 else None,
+            f.precision() if f.precision() > 0 else None,
+            f.comment() or None,
+        )
+        for f in conn.qconn.fields(schema, table)
+    ]
+    renamed = _renamed(source, {c.name for c in cols})
+    if rows != source_rows:
+        result.warn(
+            "import_incomplete",
+            f"The table has {rows if rows is not None else 'an unknown number of'} rows but "
+            f"{source_rows:,} features were sent: some were not written (invalid geometries "
+            "or values the column types refuse?).",
+            Severity.CRITICAL,
+            rows=rows,
+            source_rows=source_rows,
+        )
+    if renamed:
+        result.warn(
+            "fields_renamed",
+            f"{len(renamed)} field name(s) changed in the database: "
+            + ", ".join(f"{a} -> {b}" for a, b in list(renamed.items())[:10]),
+            Severity.INFO,
+            renamed=renamed,
+        )
+    if geoms and index is False:
+        result.warn("no_spatial_index", "The table has no spatial index.", Severity.WARNING)
+    result.data = ImportResult(
+        layer=layer.name(),
+        connection=conn.name,
+        schema=schema,
+        table=t.tableName(),
+        rows=rows,
+        source_rows=source_rows,
+        geometry_column=geoms[0].name if geoms else "",
+        geometry_type=geoms[0].type if geoms else None,
+        crs=geoms[0].crs if geoms else None,
+        primary_key=list(t.primaryKeyColumns()),
+        spatial_index=index,
+        columns=cols,
+        renamed=renamed,
+    )
+    return result
+
+
+def _reopen(conn: Conn) -> Conn:
+    """A fresh connection object (QGIS caches table lists per connection)."""
+    return _open(conn.name, conn.spec, conn.uri, conn.path, saved=conn.saved)
+
+
+def _table_exists(conn: Conn, schema: str, table: str) -> bool:
+    try:
+        return bool(conn.qconn.tableExists(schema, table))
+    except Exception:
+        return any(t.tableName() == table for t in conn.qconn.tables(schema))
+
+
+def _refuse_if_loaded(conn: Conn, schema: str, table: str) -> None:
+    from qgis.core import QgsDataSourceUri, QgsProject
+
+    target = _db_identity(conn.spec.kind, conn.uri, conn.path)
+    for layer in QgsProject.instance().mapLayers().values():
+        src = layer.source()
+        if conn.spec.kind == "geopackage":
+            same = (
+                layer.providerType() == "ogr"
+                and f"layername={table}" in src
+                and _db_identity("geopackage", "", src.split("|", 1)[0]) == target
+            )
+        else:
+            u = QgsDataSourceUri(src)
+            ident = _db_identity(conn.spec.kind, src, u.database() if conn.spec.file else None)
+            same = (
+                layer.providerType() == conn.spec.provider
+                and ident == target
+                and u.table() == table
+                and u.schema() in (schema, "")
+            )
+        if same:
+            raise ToolError(
+                f"Layer '{layer.name()}' shows the table {table}; overwriting it would leave "
+                "that layer broken.",
+                code="output_in_use",
+                hint="Import into a new table name, or remove the layer first (layers.remove).",
+            )
+
+
+def _export_target(
+    conn: Conn, schema: str, table: str, geom: str, pk: str, *, overwrite: bool, lowercase: bool
+) -> tuple[str, str, dict[str, Any]]:
+    from qgis.core import QgsDataSourceUri
+
+    options: dict[str, Any] = {"overwrite": overwrite}
+    if conn.spec.kind == "geopackage":
+        options.update({"layerName": table, "update": True, "driverName": "GPKG"})
+        if geom:
+            options["layerOptions"] = [f"GEOMETRY_NAME={geom}", f"FID={pk}"]
+        return str(conn.path), "ogr", options
+    u = QgsDataSourceUri(conn.uri)
+    u.setDataSource(schema, table, geom, "", pk)
+    if conn.spec.kind == "postgres":
+        options["lowercaseFieldNames"] = lowercase
+    return str(u.uri(False)), conn.spec.provider, options
+
+
+def _ensure_index(conn: Conn, schema: str, table: str, geom: str, *, create: bool) -> bool | None:
+    from qgis.core import QgsAbstractDatabaseProviderConnection
+
+    try:
+        if _cap(conn.qconn, "SpatialIndexExists") and conn.qconn.spatialIndexExists(
+            schema, table, geom
+        ):
+            return True
+        if create and _cap(conn.qconn, "CreateSpatialIndex"):
+            opts = QgsAbstractDatabaseProviderConnection.SpatialIndexOptions()
+            opts.geometryColumnName = geom
+            conn.qconn.createSpatialIndex(schema, table, opts)
+            return bool(conn.qconn.spatialIndexExists(schema, table, geom))
+    except Exception:
+        return None
+    return False
+
+
+def _renamed(source: Any, columns: set[str]) -> dict[str, str]:
+    lower = {c.lower(): c for c in columns}
+    out = {}
+    for f in source.fields():
+        name = f.name()
+        if name in columns:
+            continue
+        hit = lower.get(name.lower()) or lower.get(re.sub(r"\W", "_", name).lower())
+        out[name] = hit or "(not found)"
+    return out
