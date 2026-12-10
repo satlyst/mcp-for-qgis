@@ -198,6 +198,10 @@ def describe_layer(layer: Any) -> ToolResult[LayerInfo]:
         extent=extent_of(layer.extent(), layer.crs()),
     )
     result: ToolResult[LayerInfo] = ToolResult(data=info)
+    if kind == "vector" and not layer.isSpatial():
+        info.kind = "table"  # attributes only: no CRS to worry about
+        _describe_vector(layer, info, result)
+        return result
     crs_warnings(result, crs, f"Layer '{layer.name()}'")
     if kind == "vector":
         _describe_vector(layer, info, result)

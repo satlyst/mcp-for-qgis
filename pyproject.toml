@@ -94,6 +94,7 @@ testpaths = ["packages/orogen-protocol/tests", "packages/orogen-qgis/tests", "pa
 timeout = 120
 markers = [
     "qgis: needs a working PyQGIS install (integration test)",
+    "network: talks to public web services (run with OROGEN_NETWORK_TESTS=1)",
 ]
 filterwarnings = ["error::DeprecationWarning:orogen.*", "error::DeprecationWarning:orogen_protocol.*"]
 

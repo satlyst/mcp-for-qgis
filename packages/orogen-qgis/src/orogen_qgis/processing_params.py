@@ -549,19 +549,41 @@ def destination_value(param: Any, info: ParameterInfo, value: Any, *, overwrite:
     target = writable_target(
         text, suffixes=suffixes, overwrite=overwrite, what=f"output {info.name}"
     )
-    _refuse_if_open(target, info.name)
+    refuse_if_open(target, info.name)
     return str(target)
 
 
-def _refuse_if_open(target: Path, name: str) -> None:
+def layer_file(layer: Any) -> str:
+    """The local file a layer reads, for any provider (paths, ``file://`` URIs, ``|layername``).
+
+    Real-data test 08: a CSV layer's source is a ``file://`` URI, so a plain path comparison
+    missed it and an export overwrote the CSV the layer was reading.
+    """
+    from qgis.core import QgsProviderRegistry
+
+    try:
+        parts = QgsProviderRegistry.instance().decodeUri(layer.providerType(), layer.source())
+    except Exception:
+        parts = {}
+    path = str(parts.get("path") or "")
+    if not path:
+        path = layer.source().split("|", 1)[0]
+    if path.startswith("file://"):
+        from qgis.PyQt.QtCore import QUrl
+
+        path = QUrl(path).toLocalFile()
+    return path
+
+
+def refuse_if_open(target: Path, name: str) -> None:
     """Never overwrite a file a project layer is reading (benchmark: stale layer after reuse)."""
     from qgis.core import QgsProject
 
     resolved = str(target.resolve())
     for layer in QgsProject.instance().mapLayers().values():
-        src = layer.source().split("|", 1)[0]
+        src = layer_file(layer)
         try:
-            same = src and Path(src).exists() and str(Path(src).resolve()) == resolved
+            same = bool(src) and Path(src).exists() and str(Path(src).resolve()) == resolved
         except OSError:
             same = False
         if same:
