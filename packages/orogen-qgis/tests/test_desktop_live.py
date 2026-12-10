@@ -480,3 +480,36 @@ def test_unload_cleans_up(tmp_path: Path) -> None:
         assert h.proc.poll() is None  # QGIS keeps running
     finally:
         h.stop()
+
+
+def test_reload_replaces_the_plugin_cleanly(tmp_path: Path) -> None:
+    """Plugin Reloader: unload, drop the modules, load again in the same QGIS."""
+    h = Harness(tmp_path)
+    try:
+        old_port, old_token = h.port, h.token()
+        h.send("reload")
+        deadline = time.monotonic() + 15
+        while not any(x.startswith("READY") for x in h.lines) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        ready = next(x for x in h.lines if x.startswith("READY"))
+        h.port = int(ready.split()[1])
+        assert len(list(h.desk.glob("*.json"))) == 1 and h.token() != old_token
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", old_port), timeout=2).close()
+        client = h.client()
+        try:
+            client.ok("workspace.context")  # clear older notes
+            h.act("select", "move_map")
+            notes = client.ok("workspace.context").get("user_activity") or []
+            assert len([n for n in notes if "selected 1 feature" in n]) == 1, notes
+        finally:
+            client.close()
+        h.send("docks")
+        deadline = time.monotonic() + 5
+        while not any(x.startswith("DOCKS") for x in h.lines) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert "DOCKS 1" in h.lines
+        # Signal handlers of the unloaded plugin must not fire on the user's actions.
+        assert "Traceback" not in (tmp_path / "stderr.txt").read_text()
+    finally:
+        h.stop()
