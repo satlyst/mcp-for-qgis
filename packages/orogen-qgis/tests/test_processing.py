@@ -297,3 +297,11 @@ def test_run_refuses_when_no_output_requested(
     res = ok(registry.call("processing.run", args))
     slope = next(o for o in res["data"]["outputs"] if o["name"] == "slope")
     assert slope["bands"][0]["max"] == pytest.approx(18.43, abs=0.1)
+
+
+def test_exact_name_ranks_first(registry: Any) -> None:
+    """Real-data test: "slope" ranked "DTM filter (slope-based)" above Slope."""
+    for query, expected in (("slope", "native:slope"), ("buffer", "native:buffer"),
+                            ("hillshade", "native:hillshade")):  # fmt: skip
+        hits = registry.call("processing.search", {"query": query, "limit": 3})["data"]
+        assert hits[0]["id"] == expected, (query, [h["id"] for h in hits])

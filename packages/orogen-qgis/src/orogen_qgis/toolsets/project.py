@@ -25,6 +25,7 @@ class ProjectInfo:
         crs: Project CRS, used for rendering and as the default for new layers.
         layer_count: Number of layers.
         unsaved_changes: True if the project changed since it was last saved or opened.
+        ellipsoid: Ellipsoid used for $area/$length and distances, or ``None`` (planar).
     """
 
     title: str
@@ -32,6 +33,7 @@ class ProjectInfo:
     crs: CrsInfo
     layer_count: int
     unsaved_changes: bool
+    ellipsoid: str | None = None
 
 
 def _project() -> Any:
@@ -47,6 +49,7 @@ def _info(project: Any) -> ProjectInfo:
         crs=crs_info(project.crs()),
         layer_count=len(project.mapLayers()),
         unsaved_changes=bool(project.isDirty()),
+        ellipsoid=None if project.ellipsoid() in ("", "NONE") else project.ellipsoid(),
     )
 
 
@@ -130,7 +133,7 @@ class ProjectToolset(Toolset):
         _guard_unsaved(project, discard_changes)
         project.clear()
         if new_crs is not None:
-            project.setCrs(new_crs)
+            project.setCrs(new_crs, True)  # also set the CRS's ellipsoid, as QGIS desktop
         project.setTitle(title)
         project.setDirty(False)
         return _info(project)
@@ -219,7 +222,7 @@ class ProjectToolset(Toolset):
             crs: Authority id (e.g. EPSG:32644) or WKT.
         """
         project = _project()
-        project.setCrs(parse_crs(crs))
+        project.setCrs(parse_crs(crs), True)  # ellipsoid follows, as in QGIS desktop
         project.setDirty(True)
         result = ToolResult(data=_info(project))
         crs_warnings(result, crs_info(project.crs()), "The project")

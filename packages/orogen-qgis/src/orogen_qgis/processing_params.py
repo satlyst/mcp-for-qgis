@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import difflib
 import math
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -217,6 +218,8 @@ def describe_parameter(param: Any, algorithm_id: str = "") -> ParameterInfo:
         info.parent = param.parentLayerParameterName() or None
     elif kind in ("distance", "area"):
         info.parent = param.parentParameterName() or None
+    elif kind == "expression":
+        info.parent = param.parentLayerParameterName() or None
     elif kind == "multilayer":
         info.multiple = True
     if info.is_output:
@@ -500,12 +503,29 @@ def extent_value(value: Any) -> Any:
 
 def output_suffixes(param: Any) -> tuple[str, ...] | None:
     """File suffixes an output destination accepts, or ``None`` if any suffix works."""
+    newer = getattr(param, "supportedOutputRasterLayerFormatAndExtensions", None)
+    if newer is not None:  # QGIS 4 deprecates the extension-only call
+        exts = tuple(f".{_extension_of(item).lower()}" for item in newer())
+        return tuple(e for e in exts if e != ".") or None
     for method in ("supportedOutputRasterLayerExtensions", "supportedOutputVectorLayerExtensions"):
         fn = getattr(param, method, None)
         if fn is not None:
-            exts = tuple(f".{e.lower()}" for e in fn())
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                exts = tuple(f".{e.lower()}" for e in fn())
             return exts or None
     return None
+
+
+def _extension_of(item: Any) -> str:
+    """The extension in a (format, extension) pair, whichever shape QGIS returns it in."""
+    for attr in ("extension", "suffix"):
+        value = getattr(item, attr, None)
+        if value is not None:
+            return str(value() if callable(value) else value)
+    if isinstance(item, (tuple, list)) and len(item) >= 2:
+        return str(item[1])
+    return str(item)
 
 
 def destination_value(param: Any, info: ParameterInfo, value: Any, *, overwrite: bool) -> str:

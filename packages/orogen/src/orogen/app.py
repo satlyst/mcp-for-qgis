@@ -76,6 +76,10 @@ class OrogenApp:
         try:
             result = await self.host.call_tool(spec.qualified_name, arguments)
         except HostError as exc:
+            if spec.read_only and not restarted and not self.host.alive:
+                # The host died (often before it even read the call). A read-only call is safe
+                # to repeat once on a fresh host; the restart warning tells the agent what it lost.
+                return await self.call(name, arguments)
             return error_result(
                 "host_error",
                 exc.message,

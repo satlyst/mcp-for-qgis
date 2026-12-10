@@ -172,3 +172,67 @@ def test_output_layer_names_stay_unique(registry: Any, project: Any, data_dir: P
     first = ok(registry.call("processing.run", args))["data"]["outputs"][0]["layer_name"]
     second = ok(registry.call("processing.run", args))["data"]["outputs"][0]["layer_name"]
     assert (first, second) == ("slope", "slope_2")
+
+
+def test_unreadable_file_after_processing_init(registry: Any, project: Any, data_dir: Path) -> None:
+    """Processing switches GDAL to exceptions; opening junk must still be a clean error."""
+    from orogen_qgis.runtime import ensure_processing
+
+    ensure_processing()
+    res = registry.call("layers.add", {"source": str(data_dir / "notes.txt"), "kind": "raster"})
+    assert res["error"]["code"] == "open_failed"
+
+
+def test_multilayer_file_must_name_its_layer(
+    registry: Any, project: Any, tmp_path: Path, data_dir: Path
+) -> None:
+    """An OSM/GeoPackage file with several layers lists them instead of guessing one."""
+    from osgeo import ogr
+
+    gpkg = tmp_path / "two.gpkg"
+    ds = ogr.GetDriverByName("GPKG").CreateDataSource(str(gpkg))
+    for name, geom in (("wells", ogr.wkbPoint), ("roads", ogr.wkbLineString)):
+        ds.CreateLayer(name, geom_type=geom)
+    ds = None
+    res = registry.call("layers.add", {"source": str(gpkg)})
+    assert res["error"]["code"] == "multiple_layers"
+    names = {layer["name"] for layer in res["error"]["details"]["layers"]}
+    assert names == {"wells", "roads"}
+    assert len(project.mapLayers()) == 0
+    pick = next(x["source"] for x in res["error"]["details"]["layers"] if x["name"] == "roads")
+    assert (
+        ok(registry.call("layers.add", {"source": pick}))["data"]["geometry_type"] == "LineString"
+    )
+
+
+def test_planar_area_on_geographic_layer_is_critical(
+    registry: Any, project: Any, data_dir: Path
+) -> None:
+    """area($geometry) on a lat/lon layer is square degrees; $area is fine with an ellipsoid."""
+    ok(registry.call("project.new", {"crs": "EPSG:4326"}))
+    ok(registry.call("layers.add", {"source": str(data_dir / "points.geojson"), "name": "pts"}))
+    base = {"INPUT": "pts", "FIELD_NAME": "a", "FIELD_TYPE": "Decimal (double)"}
+    planar = ok(
+        registry.call(
+            "processing.run",
+            {"algorithm": "native:fieldcalculator",
+             "parameters": {**base, "FORMULA": "area(buffer($geometry, 0.01))"}},
+        )
+    )  # fmt: skip
+    assert "planar_measure_in_degrees" not in severities(planar)  # buffer(...) is not $geometry
+    planar = ok(
+        registry.call(
+            "processing.run",
+            {"algorithm": "native:fieldcalculator",
+             "parameters": {**base, "FORMULA": "length($geometry) / 1000"}},
+        )
+    )  # fmt: skip
+    assert "planar_measure_in_degrees" in severities(planar)
+    ellipsoidal = ok(
+        registry.call(
+            "processing.run",
+            {"algorithm": "native:fieldcalculator",
+             "parameters": {**base, "FORMULA": "$length / 1000"}},
+        )
+    )  # fmt: skip
+    assert not {"planar_measure_in_degrees", "no_ellipsoid"} & set(severities(ellipsoidal))

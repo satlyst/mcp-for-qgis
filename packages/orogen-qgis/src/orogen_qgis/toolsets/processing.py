@@ -46,10 +46,15 @@ from orogen_qgis.processing_params import (
     resolve_layer_value,
 )
 from orogen_qgis.runtime import ensure_processing
+from orogen_qgis.toolsets.layers import unique_layer_name
 
 PROVIDER_PREFERENCE = ("native", "qgis", "gdal", "grass", "3d")
 _TAG_RE = re.compile(r"<[^>]+>")
 LOG_TAIL = 30
+STOPWORDS = {
+    "a", "an", "the", "to", "of", "for", "in", "on", "by", "and", "or", "with", "from", "into",
+    "how", "do", "i", "my", "me", "please", "layer", "layers", "using", "tool", "algorithm",
+}  # fmt: skip
 
 
 @dataclass
@@ -190,7 +195,9 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
             include_deprecated: Also return deprecated algorithms.
         """
         reg = ensure_processing()
-        words = [w for w in re.split(r"[\s_:,]+", query.lower()) if w]
+        words = [
+            w for w in re.split(r"[\s_:,]+", query.lower()) if len(w) > 1 and w not in STOPWORDS
+        ]
         scored: list[tuple[float, AlgorithmSummary]] = []
         for alg in reg.algorithms():
             prov = alg.provider().id() if alg.provider() else alg.id().split(":", 1)[0]
@@ -384,7 +391,13 @@ def _score(alg: Any, words: list[str]) -> float:
         if hit == 0.0:
             return 0.0  # every word must match somewhere
         score += hit
-    return score
+    # An algorithm whose whole name is the query ("slope" -> Slope) beats one that merely
+    # mentions it ("DTM filter (slope-based)"); otherwise the more focused (shorter) name wins.
+    name = re.sub(r"[^a-z0-9 ]+", " ", alg.displayName().lower()).split()
+    command = alg.id().split(":", 1)[-1].lower()
+    if name == words or command == "".join(words):
+        score += 3.0
+    return score - 0.02 * len(name)
 
 
 def _convert(
@@ -474,6 +487,10 @@ def _pre_run_warnings(
             )
 
     for info in infos:
+        if info.type == "expression" and isinstance(values.get(info.name), str):
+            _check_expression_units(info, values[info.name], layers, result)
+
+    for info in infos:
         if info.caution and info.name not in given:
             severity = RISKY_DEFAULTS[(alg.id(), info.name)][0]
             result.warn(
@@ -504,6 +521,47 @@ def _pre_run_warnings(
             "fly, but results follow the first input's CRS and distances its units.",
             Severity.INFO,
             crs=sorted(crss),
+        )
+
+
+PLANAR_MEASURE = re.compile(r"\b(area|length|perimeter)\s*\(\s*\$geometry", re.IGNORECASE)
+ELLIPSOID_MEASURE = re.compile(r"\$(area|length|perimeter)\b", re.IGNORECASE)
+
+
+def _check_expression_units(
+    info: ParameterInfo, expression: str, layers: dict[str, Any], result: ToolResult[Any]
+) -> None:
+    """Area/length in an expression over a geographic layer: degrees, unless ellipsoidal.
+
+    Real-data test: ``area($geometry)`` on India gave 277.9 (square degrees) while ``$area``
+    gave 3.44 million km2; nothing said so.
+    """
+    layer = layers.get(info.parent or "INPUT")
+    if layer is None or not layer.crs().isGeographic():
+        return
+    crs = layer.crs().authid()
+    planar = PLANAR_MEASURE.search(expression)
+    if planar:
+        fn = planar.group(1).lower()
+        result.warn(
+            "planar_measure_in_degrees",
+            f"{info.name} uses {fn}($geometry) on '{layer.name()}', which is in a geographic CRS "
+            f"({crs}): that {fn} is in degrees, not metres. Use ${fn} (ellipsoidal, in metres) "
+            "or reproject the layer to a metric CRS first.",
+            Severity.CRITICAL,
+            parameter=info.name,
+        )
+    from qgis.core import QgsProject
+
+    ellipsoid = QgsProject.instance().ellipsoid()
+    if ELLIPSOID_MEASURE.search(expression) and (not ellipsoid or ellipsoid.upper() == "NONE"):
+        result.warn(
+            "no_ellipsoid",
+            f"{info.name} uses $area/$length on '{layer.name()}' ({crs}), but the project has no "
+            "ellipsoid, so they are computed in degrees. Set the project CRS (project.set_crs) "
+            "or reproject the layer to a metric CRS first.",
+            Severity.CRITICAL,
+            parameter=info.name,
         )
 
 
@@ -608,23 +666,12 @@ def _collect_outputs(
             check_file_output(name, value)
         summaries[name] = summary
     for summary, layer in to_add:  # only after every output passed its checks
-        layer.setName(_unique_name(project, layer.name()))
+        layer.setName(unique_layer_name(project, layer.name()))
         project.addMapLayer(layer)
         summary.layer_id, summary.layer_name = layer.id(), layer.name()
     if to_add:
         project.setDirty(True)
     return summaries
-
-
-def _unique_name(project: Any, name: str) -> str:
-    """``name``, or ``name_2``, ``name_3``... so layers stay addressable by name."""
-    taken = {lyr.name() for lyr in project.mapLayers().values()}
-    if name not in taken:
-        return name
-    n = 2
-    while f"{name}_{n}" in taken:
-        n += 1
-    return f"{name}_{n}"
 
 
 def _default_layer_name(alg: Any, out: Any, value: Any, layer_outputs: list[Any]) -> str:

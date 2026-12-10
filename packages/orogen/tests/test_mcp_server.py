@@ -116,6 +116,17 @@ async def test_host_crash_is_reported_then_recovered(app: OrogenApp) -> None:
         assert again.structured_content["warnings"][0]["severity"] == "critical"
 
 
+async def test_read_only_call_survives_a_host_that_just_died(app: OrogenApp) -> None:
+    """Killed between calls: a read-only call is retried on a fresh host, not lost."""
+    async with Client(build_server(app)) as client:
+        await client.call_tool("call_tool", {"name": "demo.info"})
+        assert app.host._proc is not None
+        app.host._proc.kill()
+        again = await client.call_tool("call_tool", {"name": "demo.info"})
+        assert again.is_error is False
+        assert again.structured_content["warnings"][0]["code"] == "host_restarted"
+
+
 async def test_host_unavailable_is_explained() -> None:
     broken = OrogenApp(fake_host(FAKE_HOST_FAIL_START="1"))
     await broken.start()

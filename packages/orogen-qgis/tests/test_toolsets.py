@@ -69,13 +69,21 @@ def test_vector_points(registry: Any, project: Any, data_dir: Path) -> None:
 
 
 def test_list_info_remove_and_resolution(registry: Any, project: Any, data_dir: Path) -> None:
+    from qgis.core import QgsRasterLayer
+
     ok(registry.call("layers.add", {"source": str(data_dir / "points.geojson"), "name": "pts"}))
-    ok(registry.call("layers.add", {"source": str(data_dir / "dem_utm.tif"), "name": "pts"}))
+    second = ok(
+        registry.call("layers.add", {"source": str(data_dir / "dem_utm.tif"), "name": "pts"})
+    )
+    assert second["data"]["name"] == "pts_2"  # names stay unique
+    assert "renamed" in codes(second)
+    # Projects made elsewhere can still contain duplicate names: those are ambiguous.
+    project.addMapLayer(QgsRasterLayer(str(data_dir / "dem_utm.tif"), "pts"))
     listed = ok(registry.call("layers.list"))["data"]
-    assert [x["name"] for x in listed] == ["pts", "pts"]
+    assert sorted(x["name"] for x in listed) == ["pts", "pts", "pts_2"]
     amb = registry.call("layers.info", {"layer": "pts"})
     assert amb["error"]["code"] == "ambiguous_layer"
-    layer_id = listed[0]["id"]
+    layer_id = next(x["id"] for x in listed if x["name"] == "pts")
     assert ok(registry.call("layers.info", {"layer": layer_id}))["data"]["id"] == layer_id
     missing = registry.call("layers.info", {"layer": "nope"})
     assert missing["error"]["code"] == "not_found"
