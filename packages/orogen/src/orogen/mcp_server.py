@@ -68,7 +68,10 @@ How to work:
 9. Read data, do not guess it: layers_features (filtered, paged attributes), layers_field_stats,
    raster_sample (values at points), crs_transform and crs_suggest_projected (pick a metric
    CRS before measuring). Coordinates in EPSG:4326 are [longitude, latitude].
-10. If tools fail in ways that look environmental (missing algorithms, import errors, remote
+10. Data in and out: layers_add opens files (CSV with coordinates, GeoPackage/KML/NetCDF
+   sublayers by name), layers.add_web adds XYZ/WMS/WMTS/WFS/ArcGIS layers (WFS is checked
+   for completeness), layers.export writes vectors and GeoTIFF/COG.
+11. If tools fail in ways that look environmental (missing algorithms, import errors, remote
    reads failing), call system.diagnose (network=true for remote reads) and report its fixes.
 """
 

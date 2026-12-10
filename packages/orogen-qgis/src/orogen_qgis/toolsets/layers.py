@@ -16,8 +16,11 @@ from orogen_qgis.attributes import (
     field_statistics,
     read_features,
 )
+from orogen_qgis.delimited import is_delimited, plan_delimited
 from orogen_qgis.describe import LayerInfo, describe_layer, layer_kind, redact
+from orogen_qgis.export import ExportResult, export_layer
 from orogen_qgis.paths import existing_file, is_remote
+from orogen_qgis.web import check_wfs_complete, plan_web_layer
 
 RASTER_SUFFIXES = {
     ".tif", ".tiff", ".vrt", ".img", ".jp2", ".asc", ".nc", ".hdf", ".h5", ".dem", ".bil",
@@ -175,29 +178,63 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         name: str | None = None,
         kind: Literal["auto", "vector", "raster", "point_cloud"] = "auto",
         provider: str | None = None,
+        *,
+        sublayer: str | None = None,
+        crs: str | None = None,
+        x_field: str | None = None,
+        y_field: str | None = None,
+        wkt_field: str | None = None,
     ) -> ToolResult[LayerInfo]:
         """Add a layer from a file, a GDAL/OGR data source, or a provider URI.
 
         Local paths are checked before anything changes. Remote sources (``https://``,
-        ``/vsicurl/``) are opened directly without downloading.
+        ``/vsicurl/``) are opened directly without downloading. CSV/TSV files become point
+        layers when they have coordinate columns (lon/lat, x/y, easting/northing) or a WKT
+        column, otherwise tables. Files with several layers (GeoPackage, KML folders, NetCDF
+        variables) need ``sublayer``.
 
         Args:
             source: Absolute file path, GDAL/OGR source string, or provider URI.
-            name: Layer name in the project. Defaults to the file name.
+            name: Layer name in the project. Defaults to the file name (or sublayer name).
             kind: Layer type. ``auto`` guesses from the source.
-            provider: QGIS data provider (``ogr``, ``gdal``, ``wms``, ``wfs``, ``copc``, ...).
-                Defaults to the usual provider for the kind.
+            provider: QGIS data provider (``ogr``, ``gdal``, ``delimitedtext``, ``wms``,
+                ``wfs``, ``copc``, ...). Defaults to the usual provider for the kind.
+            sublayer: Which layer of a multi-layer file: its name (GeoPackage table, KML
+                folder, NetCDF variable).
+            crs: CRS of the coordinates when the source does not say (CSV, shapefile without
+                .prj). Ignored when the source has its own CRS.
+            x_field: CSV column with x / longitude (default: detected).
+            y_field: CSV column with y / latitude (default: detected).
+            wkt_field: CSV column with WKT geometry (default: detected).
         """
         from qgis.core import QgsPointCloudLayer, QgsRasterLayer, QgsVectorLayer
 
+        pre: ToolResult[LayerInfo] = ToolResult()
         path_part = source.split("|", 1)[0]
-        if not is_remote(path_part) and provider in (None, "ogr", "gdal", "pdal", "copc"):
+        if not is_remote(path_part) and provider in (None, "ogr", "gdal", "pdal", "copc",
+                                                     "delimitedtext"):  # fmt: skip
             existing_file(path_part, "data file")
-        if "|" not in source and provider in (None, "ogr", "gdal"):
-            _refuse_multilayer(source)
-        project = _project()
-        display = unique_layer_name(project, name or _default_name(path_part))
         resolved = _guess_kind(path_part) if kind == "auto" else kind
+        default_name = _default_name(path_part)
+        if is_delimited(path_part) and not is_remote(path_part) and provider in (
+            None, "delimitedtext"
+        ) and resolved == "vector":  # fmt: skip
+            plan = plan_delimited(path_part, x_field=x_field, y_field=y_field,
+                                  wkt_field=wkt_field, crs=crs, result=pre)  # fmt: skip
+            source, provider = plan.uri, "delimitedtext"
+        elif "|" not in source and provider in (None, "ogr", "gdal"):
+            chosen = _choose_sublayer(source, resolved, sublayer)
+            if chosen is not None:
+                source, sub_name, provider = chosen
+                default_name = sub_name or default_name
+        elif sublayer:
+            raise ToolError(
+                "sublayer applies to plain file paths only.",
+                code="invalid_arguments",
+                hint="Remove sublayer, or give the bare file path.",
+            )
+        project = _project()
+        display = unique_layer_name(project, name or default_name)
 
         attempts: list[str] = []
         layer: Any = None
@@ -205,6 +242,8 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
             if k == "vector":
                 layer = QgsVectorLayer(source, display, provider or "ogr")
             elif k == "raster":
+                if provider == "delimitedtext":
+                    break
                 layer = QgsRasterLayer(source, display, provider or "gdal")
             else:
                 layer = QgsPointCloudLayer(source, display, provider or _pc_provider(path_part))
@@ -220,9 +259,23 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
                 hint="Check the path or URI and the kind/provider. Tried " + "; ".join(attempts),
                 details={"attempts": attempts},
             )
+        if crs and not layer.crs().isValid():
+            from orogen_qgis.toolsets.project import parse_crs
+
+            layer.setCrs(parse_crs(crs))
+        elif crs and provider != "delimitedtext" and layer.crs().authid() != crs:
+            pre.warn(
+                "crs_ignored",
+                f"The source declares its own CRS ({layer.crs().authid() or 'custom'}); the "
+                f"crs argument ({crs}) was ignored. Use layers.set_crs only if the file is wrong.",
+                Severity.INFO,
+            )
         project.addMapLayer(layer)
         project.setDirty(True)  # headless QGIS does not mark the project dirty on its own
         result = describe_layer(layer)
+        result.warnings[:0] = pre.warnings
+        if layer_kind(layer) == "vector" and provider == "delimitedtext":
+            _count_unplaced(layer, result)
         if name and display != name:
             result.warn(
                 "renamed",
@@ -231,6 +284,113 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
                 name=display,
             )
         return result
+
+    @tool(destructive=False, open_world=True)
+    def add_web(
+        self,
+        service: Literal["xyz", "wms", "wmts", "wfs", "arcgis_feature"],
+        url: str | None = None,
+        *,
+        layer: str | None = None,
+        name: str | None = None,
+        crs: str | None = None,
+        image_format: str | None = None,
+        page_size: int | None = None,
+        max_features: int | None = None,
+        check_complete: bool = True,
+    ) -> ToolResult[LayerInfo]:
+        """Add a web layer: XYZ tiles, WMS, WMTS, WFS or an ArcGIS feature service.
+
+        Without ``layer``, WMS/WMTS/WFS list the service's layers. WFS layers are fetched to
+        the end and compared with the server's count (``wfs_incomplete`` is critical).
+        Basemaps carry an attribution that must appear on maps.
+
+        Args:
+            service: xyz, wms, wmts, wfs or arcgis_feature.
+            url: Service URL (the GetCapabilities base, or an XYZ template with {z}/{x}/{y}).
+            layer: Layer name in the service; for xyz a preset: osm, opentopomap,
+                esri_imagery, esri_topo.
+            name: Layer name in the project.
+            crs: CRS to request (WMS/WMTS/WFS).
+            image_format: Image format for WMS/WMTS, e.g. image/png or image/jpeg.
+            page_size: WFS features per request (default: the server's).
+            max_features: Fetch at most this many WFS features (the result is then partial).
+            check_complete: Count every WFS feature against the server's total.
+        """
+        from qgis.core import QgsRasterLayer, QgsVectorLayer
+
+        plan = plan_web_layer(service, url, layer=layer, crs=crs, image_format=image_format,
+                              page_size=page_size, max_features=max_features)  # fmt: skip
+        project = _project()
+        display = unique_layer_name(project, name or plan.name)
+        if plan.provider in ("WFS", "arcgisfeatureserver"):
+            lyr: Any = QgsVectorLayer(plan.uri, display, plan.provider)
+        else:
+            lyr = QgsRasterLayer(plan.uri, display, plan.provider)
+        if not lyr.isValid():
+            err = lyr.error().summary() if lyr.error() else ""
+            raise ToolError(
+                f"QGIS could not open the {service} layer: {err.strip() or 'no reason given'}",
+                code="open_failed",
+                hint="Check the URL, layer name and CRS the service supports.",
+            )
+        project.addMapLayer(lyr)
+        project.setDirty(True)
+        result = describe_layer(lyr)
+        if plan.attribution:
+            _set_attribution(lyr, plan.attribution)
+            result.warn(
+                "attribution_required",
+                f"Maps using this basemap must credit: {plan.attribution}",
+                Severity.INFO,
+                attribution=plan.attribution,
+            )
+        if service == "wfs" and check_complete and url and layer:
+            check_wfs_complete(lyr, url.split("?", 1)[0], layer, result)
+            if max_features and any(w.code == "wfs_incomplete" for w in result.warnings):
+                result.complete = False
+        return result
+
+    @tool(destructive=False)
+    def export(
+        self,
+        layer: str,
+        path: str,
+        *,
+        crs: str | None = None,
+        filter: str | None = None,
+        fields: list[str] | None = None,
+        layer_name: str | None = None,
+        cog: bool = False,
+        overwrite: bool = False,
+    ) -> ToolResult[ExportResult]:
+        """Write a layer to a file; the format comes from the suffix.
+
+        Vectors: .gpkg, .shp, .geojson, .fgb, .kml, .csv (WKT geometry), .gml, .parquet.
+        GeoJSON and KML are always written in EPSG:4326. Rasters: .tif (GeoTIFF, or a
+        Cloud-Optimised GeoTIFF with ``cog``). The written file is reopened and counted.
+
+        Args:
+            layer: Layer id or name.
+            path: Absolute output path.
+            crs: Reproject to this CRS while writing (default: the layer's CRS).
+            filter: Write only features matching this QGIS expression (vectors).
+            fields: Write only these fields (vectors).
+            layer_name: Layer name inside a GeoPackage; with an existing .gpkg the layer is
+                added to it, other layers are kept.
+            cog: Write a Cloud-Optimised GeoTIFF (rasters).
+            overwrite: Replace an existing file (or GeoPackage layer).
+        """
+        return export_layer(
+            resolve_layer(layer),
+            path,
+            crs=crs,
+            filter_expr=filter,
+            fields=fields,
+            layer_name=layer_name,
+            cog=cog,
+            overwrite=overwrite,
+        )
 
     @tool(destructive=True, idempotent=True)
     def remove(self, layer: str) -> dict[str, str]:
@@ -258,33 +418,78 @@ def unique_layer_name(project: Any, name: str) -> str:
     return f"{name}_{n}"
 
 
-def _refuse_multilayer(source: str) -> None:
-    """A file with several layers (OSM, GeoPackage, KML...) must say which one it wants.
+def _choose_sublayer(source: str, kind: str, wanted: str | None) -> tuple[str, str, str] | None:
+    """The one layer of ``source`` to open, as (uri, name, provider); None to open as given.
 
-    Real-data test 01: an .osm file silently opened its *points* layer under the name "rivers".
+    A file with several layers (OSM, GeoPackage, KML folders, NetCDF variables) must say which
+    one it wants: real-data test 01 opened an .osm file's *points* under the name "rivers".
+    Other readings of the same data (a NetCDF raster also listed as an MDAL mesh) do not count.
     """
-    from qgis.core import QgsProviderRegistry
+    from qgis.core import Qgis, QgsProviderRegistry, QgsWkbTypes
 
     try:
         subs = QgsProviderRegistry.instance().querySublayers(source)
     except (AttributeError, RuntimeError):  # pragma: no cover - very old QGIS
-        return
-    if len(subs) <= 1:
-        return
-    from qgis.core import QgsWkbTypes
-
+        return None
+    types = {"vector": Qgis.LayerType.Vector, "raster": Qgis.LayerType.Raster}
+    wanted_type = types.get(kind)
+    same = [s for s in subs if wanted_type is None or s.type() == wanted_type]
+    candidates = same or [s for s in subs if s.type() in types.values()]
+    if wanted:
+        match = [s for s in candidates if s.name() == wanted] or [
+            s for s in candidates if s.name().lower() == wanted.lower()
+        ]
+        if not match:
+            names = [s.name() for s in candidates]
+            raise ToolError(
+                f"'{redact(source)}' has no layer '{wanted}'.",
+                code="not_found",
+                hint=f"Layers: {', '.join(names) or 'none'}",
+                details={"layers": names},
+            )
+        sub = match[0]
+        return sub.uri(), sub.name(), sub.providerKey()
+    if len(candidates) <= 1:
+        return None
     options = []
-    for sub in subs[:50]:
-        geom = QgsWkbTypes.displayString(sub.wkbType()) if sub.wkbType() else ""
-        options.append({"name": sub.name(), "source": sub.uri(), "geometry": geom})
-    listing = "; ".join(f"{o['name']} ({o['geometry'] or 'table'})" for o in options)
+    for sub in candidates[:50]:
+        if sub.type() == Qgis.LayerType.Raster:
+            what = sub.description() or "raster"
+        else:
+            wkb = sub.wkbType()
+            what = QgsWkbTypes.displayString(wkb) if wkb else "geometry not yet known"
+        options.append({"name": sub.name(), "source": sub.uri(), "type": what})
+    listing = "; ".join(f"{o['name']} ({o['type']})" for o in options)
     raise ToolError(
-        f"'{redact(source)}' contains {len(subs)} layers: {listing}.",
+        f"'{redact(source)}' contains {len(candidates)} layers: {listing}.",
         code="multiple_layers",
-        hint="Pick one by passing its source, e.g. "
-        f"'{redact(options[0]['source'])}' (see details for all of them).",
+        hint=f"Pass sublayer='{options[0]['name']}' (or another name from the list).",
         details={"layers": options},
     )
+
+
+def _count_unplaced(layer: Any, result: ToolResult[LayerInfo]) -> None:
+    """Rows of a CSV point layer that got no geometry (bad or empty coordinates)."""
+    from qgis.core import QgsFeatureRequest
+
+    if not layer.isSpatial():
+        return
+    request = QgsFeatureRequest().setNoAttributes()
+    total = missing = 0
+    for feat in layer.getFeatures(request):
+        total += 1
+        if not feat.hasGeometry():
+            missing += 1
+        if total >= 1_000_000:
+            break
+    if missing:
+        result.warn(
+            "rows_without_geometry",
+            f"{missing} of {total} rows have no usable coordinates and will not be drawn or "
+            "used in spatial analysis.",
+            Severity.WARNING,
+            count=missing,
+        )
 
 
 def _gdal_reason(path: str) -> str:
@@ -329,3 +534,13 @@ def _kind_order(kind: str) -> tuple[str, ...]:
 
 def _pc_provider(path: str) -> str:
     return "copc" if path.lower().endswith(".copc.laz") else "pdal"
+
+
+def _set_attribution(layer: Any, text: str) -> None:
+    """Store the basemap credit in the layer metadata, where layouts can find it."""
+    try:
+        meta = layer.metadata()
+        meta.setRights([text])
+        layer.setMetadata(meta)
+    except AttributeError:  # pragma: no cover - very old QGIS
+        pass
