@@ -208,9 +208,11 @@ def test_web_layer_uris_offline(registry: Any, project: Any) -> None:
     osm = plan_web_layer(
         "xyz", None, layer="osm", crs=None, image_format=None, page_size=None, max_features=None
     )
-    assert (
-        "url=https://tile.openstreetmap.org/%7Bz%7D/%7Bx%7D/%7By%7D.png" in osm.uri
-    )  # QGIS encoding
+    from qgis.core import QgsDataSourceUri
+
+    decoded = QgsDataSourceUri()
+    decoded.setEncodedUri(osm.uri)  # the encoding differs between QGIS 3 and 4: compare decoded
+    assert decoded.param("url") == "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
     assert osm.attribution and "OpenStreetMap" in osm.attribution
     res = ok(registry.call("layers.add_web", {"service": "xyz", "layer": "osm"}))
     assert res["data"]["provider"] == "wms" and codes(res)["attribution_required"] == "info"
