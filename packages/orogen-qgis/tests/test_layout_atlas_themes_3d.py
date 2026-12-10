@@ -23,6 +23,10 @@ X0, Y0, PX, COLS, ROWS = 300_000.0, 3_400_000.0, 30.0, 60, 120
 
 
 def ok(result: dict[str, Any]) -> dict[str, Any]:
+    if result["is_error"]:  # shown in full by pytest (the assertion message is cut)
+        print(result["error"].get("message"))
+        for key, value in (result["error"].get("details") or {}).items():
+            print(f"--- {key}:\n{value}")
     assert result["is_error"] is False, result
     return result
 
