@@ -393,9 +393,14 @@ def _score(alg: Any, words: list[str]) -> float:
         score += hit
     # An algorithm whose whole name is the query ("slope" -> Slope) beats one that merely
     # mentions it ("DTM filter (slope-based)"); otherwise the more focused (shorter) name wins.
-    name = re.sub(r"[^a-z0-9 ]+", " ", alg.displayName().lower()).split()
-    command = alg.id().split(":", 1)[-1].lower()
-    if name == words or command == "".join(words):
+    # Filler words go on both sides, so "reproject a layer" matches "Reproject layer"
+    # (and the provider preference then puts native ahead of pdal's "Reproject").
+    name = [
+        w
+        for w in re.sub(r"[^a-z0-9 ]+", " ", alg.displayName().lower()).split()
+        if w not in STOPWORDS
+    ]
+    if name == words:
         score += 3.0
     return score - 0.02 * len(name)
 
