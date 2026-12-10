@@ -104,6 +104,34 @@ def has_flag(param: Any, name: str) -> bool:
     return bool(param.flags() & getattr(Def, f"Flag{name}"))
 
 
+# QGIS 4 renamed some parameter types; map them to the names used here.
+TYPE_ALIASES = {
+    "attribute": "field",
+    "interpolationdata": "idw_interpolation_data",
+    "reliefcolors": "relief_colors",
+}
+
+
+def param_kind(param: Any) -> str:
+    """The parameter's type, normalised across QGIS 3 and 4.
+
+    Unknown types that are numbers underneath (QGIS 4 pixel-size parameters) count as numbers.
+    """
+    from qgis.core import QgsProcessingParameterNumber
+
+    kind = str(param.type())
+    alias = TYPE_ALIASES.get(kind)
+    if alias == "field" and not hasattr(param, "parentLayerParameterName"):
+        alias = None
+    kind = alias or kind
+    known = LAYER_TYPES | DESTINATION_TYPES | NUMBER_TYPES | STRING_TYPES | {
+        "boolean", "enum", "field", "band", "multilayer", "extent", "range", "matrix",
+    }  # fmt: skip
+    if kind not in known and isinstance(param, QgsProcessingParameterNumber):
+        return "number"
+    return kind
+
+
 def is_hidden(param: Any) -> bool:
     """Hidden parameters are internal to QGIS and never shown to agents."""
     return has_flag(param, "Hidden")
@@ -122,7 +150,7 @@ def _jsonable_default(value: Any) -> Any:
 
 
 def _units(param: Any) -> str | None:
-    kind = param.type()
+    kind = param_kind(param)
     if kind == "distance":
         parent = param.parentParameterName()
         unit = param.defaultUnit()
@@ -141,7 +169,7 @@ def _units(param: Any) -> str | None:
 
 def describe_parameter(param: Any) -> ParameterInfo:
     """Describe a ``QgsProcessingParameterDefinition``."""
-    kind = param.type()
+    kind = param_kind(param)
     text = param.description() or param.name()
     help_text = param.help() if hasattr(param, "help") else ""
     if help_text:
