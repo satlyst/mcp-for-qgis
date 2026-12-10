@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from typing import Any
 
 import pytest
 
@@ -67,3 +68,33 @@ def test_doctor_success(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["doctor", "--qgis-python", sys.executable]) == 0
     out = capsys.readouterr().out
     assert "host started" in out and "tools" in out
+
+
+def test_doctor_prints_checks_and_fails_on_failure(capsys: Any) -> None:
+    from orogen.cli import _print_diagnosis
+
+    healthy = {
+        "is_error": False,
+        "data": {
+            "ok": True,
+            "versions": {"qgis": "3.44", "gdal": "3.4"},
+            "providers": {"native": 321},
+            "checks": [{"name": "PROJ", "status": "ok", "detail": "fine", "fix": ""}],
+        },
+    }
+    assert _print_diagnosis(healthy) == 0
+    out = capsys.readouterr().out
+    assert "qgis 3.44" in out and "native 321" in out and "[OK  ] PROJ: fine" in out
+    broken = {
+        "is_error": False,
+        "data": {
+            "ok": False,
+            "versions": {},
+            "providers": {},
+            "checks": [{"name": "NumPy", "status": "fail", "detail": "ABI", "fix": "reinstall"}],
+        },
+    }
+    assert _print_diagnosis(broken) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] NumPy: ABI" in out and "fix: reinstall" in out and "none" in out
+    assert _print_diagnosis({"is_error": True, "error": {"message": "boom"}}) == 1
