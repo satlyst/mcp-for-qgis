@@ -6,9 +6,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from orogen_qgis.desktop.activity import MAX_NOTES, UserActivity
 from orogen_qgis.desktop.settings import Settings
 from orogen_qgis.policy import HostPolicy
+
+pytestmark = pytest.mark.qgis
 
 
 def test_merge_keeps_the_stricter_rules(tmp_path: Path) -> None:

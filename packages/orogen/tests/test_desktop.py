@@ -40,7 +40,11 @@ def _has_qgis_gui() -> bool:
     return probe.returncode == 0
 
 
-pytestmark = [pytest.mark.anyio, pytest.mark.skipif(not _has_qgis_gui(), reason="needs QGIS")]
+pytestmark = [
+    pytest.mark.anyio,
+    pytest.mark.qgis,
+    pytest.mark.skipif(not _has_qgis_gui(), reason="needs QGIS"),
+]
 
 
 class QgisDesktop:
