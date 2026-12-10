@@ -53,6 +53,9 @@ def _parser() -> argparse.ArgumentParser:
 
     doctor = sub.add_parser("doctor", help="Check the QGIS installation and the host.")
     doctor.add_argument("--qgis-python")
+    doctor.add_argument(
+        "--network", action="store_true", help="Also time a read of a public remote raster."
+    )
 
     sub.add_parser("version", help="Print the version.")
     return parser
@@ -64,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         return _serve(args)
     if args.command == "doctor":
-        return asyncio.run(_doctor(args.qgis_python))
+        return asyncio.run(_doctor(args.qgis_python, network=args.network))
     if args.command == "version":
         print(f"orogen {__version__}")
         return 0
@@ -106,7 +109,7 @@ async def _run_stdio(app: OrogenApp, mode: Any) -> None:
         await app.close()
 
 
-async def _doctor(explicit: str | None) -> int:
+async def _doctor(explicit: str | None, *, network: bool = False) -> int:
     print(f"orogen {__version__} on Python {sys.version.split()[0]} ({sys.executable})")
     python, probes = find_qgis_python(explicit)
     for p in probes:
@@ -127,6 +130,11 @@ async def _doctor(explicit: str | None) -> int:
     try:
         info = await host.start()
         toolsets = await host.list_toolsets()
+        tools = sum(len(ts.get("tools", [])) for ts in toolsets)
+        print(f"[OK  ] host started in {time.monotonic() - started:.1f} s: QGIS "
+              f"{info.get('qgis_version')}, GDAL {info.get('gdal_version')}, "
+              f"{len(toolsets)} toolsets, {tools} tools")  # fmt: skip
+        diagnosis = await host.call_tool("system.diagnose", {"network": network}, timeout=120)
     except HostError as exc:
         print(f"[FAIL] host did not start: {exc.message}")
         if exc.stderr:
@@ -136,11 +144,24 @@ async def _doctor(explicit: str | None) -> int:
         return 1
     finally:
         await host.stop()
-    tools = sum(len(ts.get("tools", [])) for ts in toolsets)
-    print(f"[OK  ] host started in {time.monotonic() - started:.1f} s: QGIS "
-          f"{info.get('qgis_version')}, GDAL {info.get('gdal_version')}, "
-          f"{len(toolsets)} toolsets, {tools} tools")  # fmt: skip
-    return 0
+    return _print_diagnosis(diagnosis)
+
+
+def _print_diagnosis(result: dict[str, Any]) -> int:
+    if result.get("is_error"):
+        print(f"[FAIL] diagnose failed: {result.get('error', {}).get('message')}")
+        return 1
+    data = result.get("data") or {}
+    versions = ", ".join(f"{k} {v}" for k, v in (data.get("versions") or {}).items())
+    print(f"\nVersions: {versions}")
+    providers = ", ".join(f"{k} {v}" for k, v in (data.get("providers") or {}).items())
+    print(f"Processing providers: {providers or 'none'}\n")
+    marks = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL", "skip": "SKIP"}
+    for check in data.get("checks") or []:
+        print(f"[{marks.get(check['status'], '?   ')}] {check['name']}: {check['detail']}")
+        if check.get("fix"):
+            print(f"        fix: {check['fix']}")
+    return 0 if data.get("ok") else 1
 
 
 if __name__ == "__main__":
