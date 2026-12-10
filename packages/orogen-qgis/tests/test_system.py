@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import builtins
+import os
 import sys
 from typing import Any
 
@@ -92,7 +93,8 @@ def test_unwritable_tmpdir(registry: Any, tmp_path: Any, monkeypatch: pytest.Mon
     locked.chmod(0o555)
     monkeypatch.setenv("TMPDIR", str(locked))
     try:
-        assert checks(registry.call("system.diagnose", {}))["temp folder"] == "fail"
+        if not os.access(locked, os.W_OK):  # root (CI containers) can write anyway
+            assert checks(registry.call("system.diagnose", {}))["temp folder"] == "fail"
         monkeypatch.setenv("TMPDIR", str(tmp_path / "missing"))
         assert checks(registry.call("system.diagnose", {}))["temp folder"] == "fail"
     finally:
