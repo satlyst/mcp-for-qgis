@@ -35,6 +35,8 @@ async def test_progressive_listing(app: OrogenApp) -> None:
             "search_tools",
             "describe_tools",
             "call_tool",
+            "list_skills",
+            "get_skill",
             "demo_info",
         ]
         info = tools[-1]

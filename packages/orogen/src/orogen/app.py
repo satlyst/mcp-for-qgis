@@ -7,8 +7,10 @@ Transport-agnostic: the MCP adapter (:mod:`orogen.mcp_server`) and tests both dr
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from orogen.catalog import Catalog
@@ -45,6 +47,9 @@ class OrogenApp:
         self.catalog = Catalog()
         self.startup_error: str | None = None
         self.jobs: JobManager | None = None
+        self._start_task: asyncio.Task[None] | None = None
+        self._listeners: list[Callable[[], Awaitable[None]]] = []
+        self._fingerprint = self.catalog.fingerprint()
         if workers > 0:
 
             def make_worker() -> HostClient:
@@ -70,15 +75,49 @@ class OrogenApp:
         """
         try:
             await self.host.start()
-            self.catalog.load(await self.host.list_toolsets())
+            await self._load_catalog()
             self.startup_error = None
             log.info("host ready: %s, %d tools", self.host.host_info, len(self.catalog))
         except HostError as exc:
             self.startup_error = _describe_host_error(exc)
             log.error("QGIS host failed to start: %s", self.startup_error)
 
+    def start_in_background(self) -> asyncio.Task[None]:
+        """Start the host without blocking, so the MCP handshake is answered at once.
+
+        QGIS takes seconds to start (longer than some clients wait for a server, e.g. Codex's
+        10 s default); calls made meanwhile wait for the start (:meth:`ready`).
+        """
+        if self._start_task is None:
+            self._start_task = asyncio.ensure_future(self.start())
+        return self._start_task
+
+    async def ready(self) -> None:
+        """Wait for a background start, if one is running."""
+        task = self._start_task
+        if task is not None and not task.done():
+            await asyncio.shield(task)
+
+    def on_catalog_change(self, listener: Callable[[], Awaitable[None]]) -> None:
+        """Call ``listener`` (a coroutine function) whenever the tool list changes."""
+        self._listeners.append(listener)
+
+    async def _load_catalog(self) -> None:
+        self.catalog.load(await self.host.list_toolsets())
+        fingerprint = self.catalog.fingerprint()
+        if fingerprint == self._fingerprint:
+            return
+        self._fingerprint = fingerprint
+        for listener in list(self._listeners):
+            try:
+                await listener()
+            except Exception:
+                log.warning("catalog change listener failed", exc_info=True)
+
     async def close(self) -> None:
         """Stop jobs, workers and the host."""
+        if self._start_task is not None and not self._start_task.done():
+            self._start_task.cancel()
         if self.jobs is not None:
             await self.jobs.close()
         await self.host.stop()
@@ -109,12 +148,13 @@ class OrogenApp:
         progress: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         """Run a tool by any accepted name; always return a wire-form result."""
+        await self.ready()
         restarted = False
         if not self.host.alive or not len(self.catalog):
             try:
                 restarted = await self.host.ensure_started()
-                if not len(self.catalog):
-                    self.catalog.load(await self.host.list_toolsets())
+                if not len(self.catalog) or restarted:
+                    await self._load_catalog()
                 self.startup_error = None
             except HostError as exc:
                 self.startup_error = _describe_host_error(exc)

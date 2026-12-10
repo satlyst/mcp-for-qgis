@@ -8,6 +8,10 @@ Two surfaces (ADR-0007):
   ``describe_tools``, ``call_tool``) plus a handful of high-frequency tools. Schemas are fetched
   on demand, so the client's context stays small however many tools exist.
 * **eager**: every tool is listed directly, for clients that prefer that.
+
+Listed tools carry an ``outputSchema`` describing the ``structuredContent`` envelope
+(``data`` / ``warnings`` / ``complete``). Resources, prompts, completions and change
+notifications live in :mod:`orogen.mcp_features`.
 """
 
 from __future__ import annotations
@@ -20,12 +24,16 @@ from typing import Any, Literal
 
 import mcp_types as types
 from mcp.server.lowlevel import NotificationOptions, Server
+from mcp.server.subscriptions import ListenHandler
 
-from orogen import __version__
+from orogen import __version__, mcp_features
+from orogen import skills as skill_files
 from orogen.app import OrogenApp
 from orogen.catalog import mcp_name
 from orogen.hosts import ProgressCallback
 from orogen.results import error_result, render_text, to_call_result
+from orogen.skills import Skill
+from orogen_protocol.validation import validate
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +57,8 @@ INSTRUCTIONS = """\
 Orogen drives QGIS for real GIS work: loading data, analysis, checking results, maps.
 
 How to work:
+0. For a whole job (watershed, map layout, preparing data) read the workflow guide first:
+   list_skills, then get_skill(name).
 1. Find tools with search_tools (keywords) or list_toolsets; then describe_tools to read the
    exact schema before calling a tool you have not used yet in this session.
 2. Run tools with call_tool (or directly, if the tool is listed).
@@ -180,14 +190,78 @@ META_TOOLS: tuple[types.Tool, ...] = (
         annotations=_annotations(False, True, False, False, "Call a tool"),
     ),
 )
+SKILL_TOOLS: tuple[types.Tool, ...] = (
+    types.Tool(
+        name="list_skills",
+        description="List workflow guides (skills): step-by-step methods with the checks that "
+        "make a GIS result trustworthy (e.g. watershed delineation, map layouts).",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        annotations=_annotations(True, False, True, False, "List skills"),
+    ),
+    types.Tool(
+        name="get_skill",
+        description="Read one workflow guide (skill) by name before starting that kind of job.",
+        input_schema={
+            "type": "object",
+            "properties": {"name": {"type": "string", "description": "Skill name."}},
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        annotations=_annotations(True, False, True, False, "Read a skill"),
+    ),
+)
 _META_NAMES = {t.name for t in META_TOOLS}
+_SKILL_NAMES = {t.name for t in SKILL_TOOLS}
+
+#: Warning objects inside a result envelope.
+WARNING_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "code": {"type": "string"},
+        "severity": {"type": "string", "enum": ["critical", "warning", "info"]},
+        "message": {"type": "string"},
+        "details": {"type": "object"},
+    },
+    "required": ["code", "severity", "message"],
+}
+
+
+def envelope_schema(data_schema: dict[str, Any]) -> dict[str, Any]:
+    """The ``outputSchema`` of a tool whose ``data`` follows ``data_schema``.
+
+    ``structuredContent`` is the whole envelope (ADR-0013), so that is what the schema
+    describes; clients validate every non-error result against it.
+    """
+    return {
+        "type": "object",
+        "properties": {
+            "data": data_schema,
+            "warnings": {"type": "array", "items": WARNING_SCHEMA},
+            "complete": {"type": "boolean"},
+        },
+        "required": ["data", "warnings", "complete"],
+    }
 
 
 def build_server(
-    app: OrogenApp, *, mode: Mode = "progressive", direct: Iterable[str] = DEFAULT_DIRECT
+    app: OrogenApp,
+    *,
+    mode: Mode = "progressive",
+    direct: Iterable[str] = DEFAULT_DIRECT,
+    skills: dict[str, Skill] | None = None,
 ) -> Server[Any]:
-    """Create the MCP server for ``app``."""
+    """Create the MCP server for ``app``.
+
+    Args:
+        app: The application core.
+        mode: ``progressive`` (meta-tools plus ``direct``) or ``eager`` (every tool).
+        direct: Tools listed directly in progressive mode.
+        skills: Workflow guides; default: the bundled ones plus ``OROGEN_SKILLS_PATH``.
+    """
     direct_set = set(direct)
+    guides = skill_files.load(skill_files.search_path()) if skills is None else skills
+    notifier = mcp_features.ChangeNotifier()
+    app.on_catalog_change(notifier.tools_changed)
 
     def listed_specs() -> list[Any]:
         specs = app.catalog.specs()
@@ -201,24 +275,68 @@ def build_server(
             title=spec.title,
             description=spec.description,
             input_schema=spec.input_schema,
+            output_schema=envelope_schema(spec.output_schema) if spec.output_schema else None,
             annotations=_annotations(
                 spec.read_only, spec.destructive, spec.idempotent, spec.open_world, spec.title
             ),
         )
 
     async def on_list_tools(
-        _ctx: Any, _params: types.PaginatedRequestParams | None
+        ctx: Any, _params: types.PaginatedRequestParams | None
     ) -> types.ListToolsResult:
-        return types.ListToolsResult(tools=[*META_TOOLS, *(to_mcp_tool(s) for s in listed_specs())])
+        notifier.track(ctx)
+        await app.ready()  # list the host's tools, not an empty catalogue mid-start
+        meta = [*META_TOOLS, *(SKILL_TOOLS if guides else ())]
+        return types.ListToolsResult(tools=[*meta, *(to_mcp_tool(s) for s in listed_specs())])
 
     async def on_call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+        notifier.track(ctx)
         args = dict(params.arguments or {})
         progress = _progress_sender(ctx)
+        if params.name in _SKILL_NAMES:
+            return _call_skill_tool(guides, params.name, args)
         if params.name in _META_NAMES:
             return await _call_meta(app, params.name, args, progress)
-        return to_call_result(await app.call(params.name, args, progress=progress))
+        result = await app.call(params.name, args, progress=progress)
+        spec = app.catalog.get(params.name)
+        listed = spec is not None and (mode == "eager" or spec.qualified_name in direct_set)
+        return _checked_result(result, spec.output_schema if listed and spec else None)
 
-    return Server(
+    async def on_list_resources(
+        ctx: Any, _params: types.PaginatedRequestParams | None
+    ) -> types.ListResourcesResult:
+        notifier.track(ctx)
+        return await mcp_features.list_resources(app, guides)
+
+    async def on_list_resource_templates(
+        ctx: Any, _params: types.PaginatedRequestParams | None
+    ) -> types.ListResourceTemplatesResult:
+        notifier.track(ctx)
+        return mcp_features.list_resource_templates()
+
+    async def on_read_resource(
+        ctx: Any, params: types.ReadResourceRequestParams
+    ) -> types.ReadResourceResult:
+        notifier.track(ctx)
+        return await mcp_features.read_resource(app, guides, str(params.uri))
+
+    async def on_list_prompts(
+        ctx: Any, _params: types.PaginatedRequestParams | None
+    ) -> types.ListPromptsResult:
+        notifier.track(ctx)
+        return mcp_features.list_prompts(guides)
+
+    async def on_get_prompt(
+        ctx: Any, params: types.GetPromptRequestParams
+    ) -> types.GetPromptResult:
+        notifier.track(ctx)
+        return await mcp_features.get_prompt(app, guides, params.name, params.arguments)
+
+    async def on_completion(ctx: Any, params: types.CompleteRequestParams) -> types.CompleteResult:
+        notifier.track(ctx)
+        return await mcp_features.complete(app, params)
+
+    server: Server[Any] = Server(
         "orogen",
         version=__version__,
         title="Orogen for QGIS",
@@ -226,11 +344,65 @@ def build_server(
         instructions=INSTRUCTIONS,
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
+        on_list_resources=on_list_resources,
+        on_list_resource_templates=on_list_resource_templates,
+        on_read_resource=on_read_resource,
+        on_list_prompts=on_list_prompts,
+        on_get_prompt=on_get_prompt,
+        on_completion=on_completion,
+        on_subscriptions_listen=ListenHandler(notifier.bus),
     )
+    server.orogen_notifier = notifier  # type: ignore[attr-defined]  # for tests and transports
+    return server
+
+
+def _checked_result(
+    result: dict[str, Any], data_schema: dict[str, Any] | None
+) -> types.CallToolResult:
+    """The MCP result; checked against the advertised output schema when there is one.
+
+    Clients reject a non-error result that does not match the tool's ``outputSchema`` (the
+    Python and TypeScript SDKs raise), which would hide the result entirely. A mismatch is a
+    bug in Orogen; it comes back as an error that still carries the full result text.
+    """
+    call = to_call_result(result)
+    if data_schema is None or call.is_error or call.structured_content is None:
+        return call
+    problems = validate(call.structured_content, envelope_schema(data_schema))
+    if not problems:
+        return call
+    log.error("output schema mismatch: %s", "; ".join(problems[:5]))
+    text = (
+        "ERROR [output_schema_mismatch]: the result does not match this tool's declared "
+        f"output schema ({'; '.join(problems[:3])}). This is a bug in Orogen; the result "
+        "follows and may still be usable.\n\n" + render_text(result)
+    )
+    content: list[types.ContentBlock] = [types.TextContent(text=text), *call.content[1:]]
+    return types.CallToolResult(content=content, is_error=True)
+
+
+def _call_skill_tool(
+    guides: dict[str, Skill], name: str, args: dict[str, Any]
+) -> types.CallToolResult:
+    if name == "list_skills":
+        rows = [s.summary() for s in guides.values()]
+        text = "\n".join(f"- {r['name']}: {r['description']}" for r in rows)
+        text += "\nRead one with get_skill(name)."
+        return _ok(text, {"skills": rows})
+    skill = guides.get(str(args.get("name", "")))
+    if skill is None:
+        return to_call_result(
+            error_result(
+                "unknown_skill",
+                f"No skill named {args.get('name')!r}.",
+                f"Skills: {', '.join(guides) or 'none'}",
+            )
+        )
+    return _ok(skill.body, {**skill.summary(), "body": skill.body})
 
 
 def initialization_options(server: Server[Any]) -> Any:
-    """Initialization options advertising ``tools/list_changed``."""
+    """Initialization options advertising ``tools/list_changed`` (sent by the notifier)."""
     return server.create_initialization_options(NotificationOptions(tools_changed=True))
 
 
@@ -398,7 +570,9 @@ def _ok(text: str, data: dict[str, Any]) -> types.CallToolResult:
 __all__ = [
     "DEFAULT_DIRECT",
     "INSTRUCTIONS",
+    "SKILL_TOOLS",
     "build_server",
+    "envelope_schema",
     "initialization_options",
     "render_text",
 ]

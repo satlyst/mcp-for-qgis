@@ -108,7 +108,10 @@ def with_wait_argument(spec: ToolSpec) -> ToolSpec:
         "get a job handle instead: continue with jobs_status (pass wait to block) or "
         "jobs_cancel. Outputs are written atomically and added to the project only on success."
     )
-    return dataclasses.replace(spec, input_schema=schema, description=description)
+    # The result is the run's outputs plus job_id, or a job handle: not the host's schema.
+    return dataclasses.replace(
+        spec, input_schema=schema, description=description, output_schema=None
+    )
 
 
 async def run_job_tool(
