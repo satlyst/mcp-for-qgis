@@ -381,7 +381,9 @@ def inside_mesh(layer: Any, point: Any) -> bool:
 def set_static_datasets(layer: Any, scalar: int | None, vector: int | None) -> None:
     """Fix the time steps a map draws (the Python API has no setter, the layer XML does).
 
-    Renderer settings must be set before: readLayerXml re-reads them from the XML.
+    Renderer settings must be set before: readLayerXml re-reads them from the XML. The
+    result files are left out of the XML: the layer keeps their list, and QGIS 3.40 would
+    attach each one a second time (3.44 skips duplicates).
     """
     from qgis.core import QgsReadWriteContext
     from qgis.PyQt.QtXml import QDomDocument
@@ -390,6 +392,9 @@ def set_static_datasets(layer: Any, scalar: int | None, vector: int | None) -> N
     elem = doc.createElement("maplayer")
     doc.appendChild(elem)
     layer.writeLayerXml(elem, doc, QgsReadWriteContext())
+    extra = elem.firstChildElement("extra-datasets")
+    if not extra.isNull():
+        elem.removeChild(extra)
     backup = elem.cloneNode(True).toElement()
     static = elem.firstChildElement("static-active-dataset")
     if static.isNull():
@@ -399,12 +404,17 @@ def set_static_datasets(layer: Any, scalar: int | None, vector: int | None) -> N
         static.setAttribute("scalar", str(scalar))
     if vector is not None:
         static.setAttribute("vector", str(vector))
-    groups = layer.dataProvider().datasetGroupCount()
-    if not layer.readLayerXml(elem, QgsReadWriteContext()) or (
-        layer.dataProvider().datasetGroupCount() != groups
-    ):
+    groups = layer.datasetGroupCount()
+    read = layer.readLayerXml(elem, QgsReadWriteContext())
+    after = layer.datasetGroupCount()
+    if not read or after != groups:
         layer.readLayerXml(backup, QgsReadWriteContext())
-        raise ToolError("QGIS could not apply the time step to the mesh.", code="apply_failed")
+        raise ToolError(
+            "QGIS could not apply the time step to the mesh.",
+            code="apply_failed",
+            details={"read": bool(read), "groups_before": groups, "groups_after": after,
+                     "valid": layer.isValid(), "error": layer.error().summary()},
+        )  # fmt: skip
 
 
 # ----------------------------------------------------------------------------------------
