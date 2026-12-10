@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
 # Copyright (c) 2026 Satlyst. All rights reserved.
-"""Command line: ``orogen serve``, ``orogen doctor``, ``orogen version``."""
+"""Command line: ``orogen serve``, ``orogen install``, ``orogen doctor``, ``orogen version``."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import os
 import sys
@@ -30,8 +31,38 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"orogen {__version__}")
     sub = parser.add_subparsers(dest="command")
 
-    serve = sub.add_parser("serve", help="Run the MCP server on stdio (what MCP clients launch).")
+    serve = sub.add_parser(
+        "serve", help="Run the MCP server (stdio, what MCP clients launch, or Streamable HTTP)."
+    )
     serve.add_argument("--qgis-python", help="Python interpreter with PyQGIS + orogen-qgis.")
+    serve.add_argument("--transport", choices=("stdio", "http"), default="stdio")
+    serve.add_argument(
+        "--host", default="127.0.0.1", help="HTTP: loopback address to bind (127.0.0.1 or ::1)."
+    )
+    serve.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="HTTP: port (default 8410, trying the next ports if taken; 0 = any free port).",
+    )
+    serve.add_argument(
+        "--allow-origin",
+        action="append",
+        default=[],
+        help="HTTP: extra browser Origin to accept (loopback origins are always accepted).",
+    )
+    serve.add_argument(
+        "--session-idle-timeout",
+        type=float,
+        default=1800.0,
+        help="HTTP: close a session after this many idle seconds (0 = never).",
+    )
+    serve.add_argument(
+        "--max-sessions", type=int, default=16, help="HTTP: most concurrent sessions."
+    )
+    serve.add_argument(
+        "--skills-dir", action="append", default=[], help="Extra folder of skills (repeatable)."
+    )
     serve.add_argument("--mode", choices=("progressive", "eager"), default="progressive")
     serve.add_argument("--call-timeout", type=float, default=600.0, help="Seconds per tool call.")
     serve.add_argument(
@@ -57,6 +88,9 @@ def _parser() -> argparse.ArgumentParser:
         "--network", action="store_true", help="Also time a read of a public remote raster."
     )
 
+    from orogen.install import add_parser as add_install_parser
+
+    add_install_parser(sub)
     sub.add_parser("version", help="Print the version.")
     return parser
 
@@ -66,6 +100,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "serve":
         return _serve(args)
+    if args.command == "install":
+        from orogen.install import run as run_install
+
+        return run_install(args)
     if args.command == "doctor":
         return asyncio.run(_doctor(args.qgis_python, network=args.network))
     if args.command == "version":
@@ -82,6 +120,17 @@ def _serve(args: Any) -> int:
         stream=sys.stderr,
         format="%(asctime)s orogen %(levelname)s %(name)s: %(message)s",
     )
+    listener = None
+    token = ""
+    if args.transport == "http":
+        from orogen.http_transport import BindError, bind, make_token
+
+        try:  # bind first: a port problem is reported before QGIS spends seconds starting
+            token = make_token()
+            listener = bind(args.host, args.port)
+        except BindError as exc:
+            print(f"orogen: {exc}", file=sys.stderr)
+            return 1
     python, probes = find_qgis_python(args.qgis_python)
     if python is None:
         for p in probes:
@@ -91,17 +140,38 @@ def _serve(args: Any) -> int:
     app = OrogenApp(
         host, workers=args.workers, job_wait=args.job_wait, job_timeout=args.job_timeout
     )
-    asyncio.run(_run_stdio(app, args.mode))
+    if listener is not None:
+        from orogen.http_transport import serve as serve_http
+
+        idle = args.session_idle_timeout or None
+        with contextlib.suppress(KeyboardInterrupt):
+            asyncio.run(
+                serve_http(
+                    app,
+                    listener,
+                    mode=args.mode,
+                    token=token,
+                    session_idle_timeout=idle,
+                    max_sessions=args.max_sessions,
+                    allow_origins=args.allow_origin,
+                    skills_dirs=args.skills_dir,
+                )
+            )
+        return 0
+    asyncio.run(_run_stdio(app, args.mode, args.skills_dir))
     return 0
 
 
-async def _run_stdio(app: OrogenApp, mode: Any) -> None:
+async def _run_stdio(app: OrogenApp, mode: Any, skills_dirs: list[str] | None = None) -> None:
     from mcp.server.stdio import stdio_server
 
+    from orogen import skills as skill_files
     from orogen.mcp_server import build_server, initialization_options
 
-    await app.start()
-    server = build_server(app, mode=mode)
+    server = build_server(
+        app, mode=mode, skills=skill_files.load(skill_files.search_path(skills_dirs or []))
+    )
+    app.start_in_background()  # answer the handshake now; tool calls wait for QGIS
     try:
         async with stdio_server() as (read_stream, write_stream):
             await server.run(read_stream, write_stream, initialization_options(server))

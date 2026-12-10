@@ -112,3 +112,49 @@ async def test_stdio_session_with_real_qgis(qgis_python: str, tmp_path: Path) ->
         assert out.exists() and not list(tmp_path.glob(".orogen-*"))
         layers = await client.call_tool("layers_list", {})
         assert "reprojected" in [x["name"] for x in layers.structured_content["data"]]
+
+
+async def test_http_session_with_real_qgis(qgis_python: str, tmp_path: Path) -> None:
+    """`orogen serve --transport http`: token, real tools with output schemas, resources."""
+    import subprocess
+
+    from mcp.client.streamable_http import streamable_http_client
+    from mcp.shared._httpx_utils import create_mcp_http_client
+
+    token = "e2e-" + "x" * 40
+    env = {
+        **os.environ,
+        "PYTHONNOUSERSITE": "1",
+        "OROGEN_HTTP_BEARER": token,
+        "XDG_RUNTIME_DIR": str(tmp_path),
+    }
+    command = [sys.executable, "-m", "orogen", "serve", "--transport", "http", "--port", "0",
+               "--qgis-python", qgis_python, "--log-level", "WARNING"]  # fmt: skip
+    proc = subprocess.Popen(command, env=env, stderr=subprocess.PIPE, text=True)
+    try:
+        assert proc.stderr is not None
+        url = ""
+        for line in proc.stderr:
+            if " at http" in line:
+                url = line.split(" at ", 1)[1].strip()
+            if "connection file" in line:
+                break
+        assert url.startswith("http://127.0.0.1:"), "server did not report its URL"
+        info_files = list((tmp_path / "orogen").glob("http-*.json"))
+        assert len(info_files) == 1 and json.loads(info_files[0].read_text())["token"] == token
+
+        http = create_mcp_http_client(headers={"Authorization": f"Bearer {token}"})
+        async with Client(streamable_http_client(url, http_client=http)) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            assert tools["project_info"].output_schema is not None
+            info = await client.call_tool("project_info", {})  # validated against the schema
+            assert info.is_error is False and info.structured_content["data"]["layer_count"] == 0
+            algorithm = await client.read_resource("orogen://algorithms/native:buffer")
+            assert '"DISTANCE"' in algorithm.contents[0].text
+            prompt = await client.get_prompt("watershed-delineation", {"task": "test"})
+            assert "No layers are loaded." in prompt.messages[0].content.text
+    finally:
+        proc.terminate()
+        proc.wait(timeout=60)
+    assert proc.returncode == 0  # SIGTERM shuts down cleanly ...
+    assert not list((tmp_path / "orogen").glob("http-*.json"))  # ... and removes the file
