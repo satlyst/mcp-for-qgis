@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -26,7 +27,9 @@ RASTER_SUFFIXES = {
     ".tif", ".tiff", ".vrt", ".img", ".jp2", ".asc", ".nc", ".hdf", ".h5", ".dem", ".bil",
     ".png", ".jpg", ".jpeg", ".sdat", ".grd", ".ecw", ".sid", ".hgt", ".dt2", ".kea",
 }  # fmt: skip
-POINT_CLOUD_SUFFIXES = {".las", ".laz", ".copc", ".ept"}
+POINT_CLOUD_SUFFIXES = {".las", ".laz", ".copc", ".ept", ".e57", ".bpf", ".vpc"}
+#: Mesh formats only MDAL reads (NetCDF/GRIB meshes need kind="mesh").
+MESH_SUFFIXES = {".2dm", ".sww", ".slf", ".xmdf", ".msh", ".mesh", ".3dm", ".adf"}
 
 
 @dataclass
@@ -176,7 +179,7 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         self,
         source: str,
         name: str | None = None,
-        kind: Literal["auto", "vector", "raster", "point_cloud"] = "auto",
+        kind: Literal["auto", "vector", "raster", "mesh", "point_cloud"] = "auto",
         provider: str | None = None,
         *,
         sublayer: str | None = None,
@@ -184,6 +187,9 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         x_field: str | None = None,
         y_field: str | None = None,
         wkt_field: str | None = None,
+        datasets: list[str] | None = None,
+        index_dir: str | None = None,
+        wait_s: float = 120.0,
     ) -> ToolResult[LayerInfo]:
         """Add a layer from a file, a GDAL/OGR data source, or a provider URI.
 
@@ -192,6 +198,13 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         layers when they have coordinate columns (lon/lat, x/y, easting/northing) or a WKT
         column, otherwise tables. Files with several layers (GeoPackage, KML folders, NetCDF
         variables) need ``sublayer``.
+
+        Meshes (2DM, SWW, SELAFIN, XMDF; NetCDF UGRID and GRIB with ``kind='mesh'``) report
+        their dataset groups, time steps and value ranges; attach result files with
+        ``datasets``. Point clouds (LAS/LAZ, COPC, EPT, E57) are indexed before they can be
+        drawn or summarised: LAS/LAZ get a ``.copc.laz`` index written next to them (or in
+        ``index_dir`` when that folder is read-only); the call waits up to ``wait_s`` for the
+        index and statistics (Z range, classes with counts).
 
         Args:
             source: Absolute file path, GDAL/OGR source string, or provider URI.
@@ -206,15 +219,17 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
             x_field: CSV column with x / longitude (default: detected).
             y_field: CSV column with y / latitude (default: detected).
             wkt_field: CSV column with WKT geometry (default: detected).
+            datasets: Mesh only: result files to attach (DAT, XMDF, NetCDF...).
+            index_dir: Point clouds only: folder for the .copc.laz index when the source
+                folder is not writable (default: a cache in the QGIS profile).
+            wait_s: Point clouds only: seconds to wait for indexing and statistics.
         """
-        from qgis.core import QgsPointCloudLayer, QgsRasterLayer, QgsVectorLayer
+        from qgis.core import QgsMeshLayer, QgsPointCloudLayer, QgsRasterLayer, QgsVectorLayer
+
+        from orogen_qgis.layerkinds import point_cloud_source
 
         pre: ToolResult[LayerInfo] = ToolResult()
-        path_part = source.split("|", 1)[0]
-        if not is_remote(path_part) and provider in (None, "ogr", "gdal", "pdal", "copc",
-                                                     "delimitedtext"):  # fmt: skip
-            existing_file(path_part, "data file")
-        resolved = _guess_kind(path_part) if kind == "auto" else kind
+        path_part, resolved = _precheck(source, kind, provider, datasets)
         default_name = _default_name(path_part)
         if is_delimited(path_part) and not is_remote(path_part) and provider in (
             None, "delimitedtext"
@@ -222,7 +237,11 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
             plan = plan_delimited(path_part, x_field=x_field, y_field=y_field,
                                   wkt_field=wkt_field, crs=crs, result=pre)  # fmt: skip
             source, provider = plan.uri, "delimitedtext"
-        elif "|" not in source and provider in (None, "ogr", "gdal"):
+        elif (
+            "|" not in source
+            and provider in (None, "ogr", "gdal")
+            and resolved in ("vector", "raster")
+        ):
             chosen = _choose_sublayer(source, resolved, sublayer)
             if chosen is not None:
                 source, sub_name, provider = chosen
@@ -238,6 +257,10 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
 
         attempts: list[str] = []
         layer: Any = None
+        index_file: str | None = None
+        if resolved == "point_cloud":
+            source, index_file = point_cloud_source(source, provider or _pc_provider(path_part),
+                                                    index_dir)  # fmt: skip
         for k in _kind_order(resolved):
             if k == "vector":
                 layer = QgsVectorLayer(source, display, provider or "ogr")
@@ -245,6 +268,8 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
                 if provider == "delimitedtext":
                     break
                 layer = QgsRasterLayer(source, display, provider or "gdal")
+            elif k == "mesh":
+                layer = QgsMeshLayer(source, display, provider or "mdal")
             else:
                 layer = QgsPointCloudLayer(source, display, provider or _pc_provider(path_part))
             if layer.isValid():
@@ -259,6 +284,8 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
                 hint="Check the path or URI and the kind/provider. Tried " + "; ".join(attempts),
                 details={"attempts": attempts},
             )
+        if resolved == "mesh" or layer_kind(layer) == "mesh":
+            _attach_datasets(layer, datasets or [])
         if crs and not layer.crs().isValid():
             from orogen_qgis.toolsets.project import parse_crs
 
@@ -270,9 +297,14 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
                 f"crs argument ({crs}) was ignored. Use layers.set_crs only if the file is wrong.",
                 Severity.INFO,
             )
+        if layer_kind(layer) == "point_cloud":
+            _finish_point_cloud(layer, index_file=index_file, source=source,
+                                path_part=path_part, wait_s=wait_s, pre=pre)  # fmt: skip
         project.addMapLayer(layer)
         project.setDirty(True)  # headless QGIS does not mark the project dirty on its own
         result = describe_layer(layer)
+        if result.data and result.data.point_cloud and index_file:
+            result.data.point_cloud.index_file = index_file
         result.warnings[:0] = pre.warnings
         if layer_kind(layer) == "vector" and provider == "delimitedtext":
             _count_unplaced(layer, result)
@@ -397,6 +429,125 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         if service == "oapif" and check_complete and url:
             check_oapif_complete(lyr, url, plan.name, result)
         return result
+
+    @tool(destructive=False)
+    def add_virtual(
+        self,
+        sql: str,
+        name: str = "virtual",
+        *,
+        uid: str | None = None,
+        geometry: str | None = None,
+        geometry_type: str | None = None,
+        crs: str | None = None,
+    ) -> ToolResult[LayerInfo]:
+        """Add a virtual layer: a live SQL view (SQLite/SpatiaLite) over project layers.
+
+        Refer to layers by name in double quotes (``"towns 4326"``); they are bound by layer
+        id, so renaming them later is safe. The result updates when the sources change.
+        Virtual layers do NOT reproject: comparing geometries from layers in different CRSs
+        without ``ST_Transform(geometry, <srid>)`` gives wrong results (``mixed_crs``, critical),
+        and ``ST_Area``/``ST_Length`` on a geographic CRS give degrees (``degrees_in_sql``).
+        For a one-off answer instead of a layer, use processing ``qgis:executesql`` or
+        db.execute_sql.
+
+        Args:
+            sql: One SELECT (or WITH ... SELECT) statement.
+            name: Layer name.
+            uid: Column with unique integer ids (otherwise ids are row numbers, which change
+                with the data and do not match the sources).
+            geometry: The geometry column (default: detected; give it for computed columns).
+            geometry_type: Point, LineString, Polygon, MultiPoint, ... for a computed column.
+            crs: CRS of a computed geometry column (default: detected).
+        """
+        from qgis.core import QgsVectorLayer, QgsVirtualLayerDefinition, QgsWkbTypes
+
+        from orogen_qgis import sqltext
+        from orogen_qgis.layerkinds import (
+            match_sources,
+            null_columns,
+            strip_html,
+            virtual_checks,
+        )
+
+        statements = sqltext.split_statements(sql)
+        if len(statements) != 1:
+            raise ToolError("Give exactly one SELECT statement.", code="invalid_arguments")
+        try:
+            stmt = sqltext.classify(statements[0])
+        except (sqltext.SqlLexError, ValueError) as e:
+            raise ToolError(f"Cannot read the SQL: {e}", code="invalid_arguments") from e
+        if stmt.verb not in ("select", "with") or not stmt.reads_only:
+            raise ToolError("A virtual layer is a SELECT query; it cannot change data.",
+                            code="invalid_arguments")  # fmt: skip
+        ctes = {m.lower() for m in re.findall(r'(?i)(?:with|,)\s*"?(\w+)"?\s+as\s*\(', sql)}
+        tables = [t for t in stmt.tables if t[1].lower() not in ctes]
+        sources = match_sources(tables)
+        result: ToolResult[LayerInfo] = ToolResult()
+        mixed = virtual_checks(stmt, sources, result)
+
+        d = QgsVirtualLayerDefinition()
+        d.setQuery(stmt.text)
+        for ref, lyr in sources.items():
+            d.addSource(ref, lyr.id())
+        if uid:
+            d.setUid(uid)
+        if geometry:
+            d.setGeometryField(geometry)
+        if geometry_type:
+            from qgis.core import Qgis
+
+            wkb = QgsWkbTypes.parseType(geometry_type)
+            if wkb in (Qgis.WkbType.Unknown, Qgis.WkbType.NoGeometry):
+                raise ToolError(f"Unknown geometry type '{geometry_type}'.",
+                                code="invalid_arguments")  # fmt: skip
+            d.setGeometryWkbType(wkb)
+        if crs:
+            from orogen_qgis.toolsets.project import parse_crs
+
+            c = parse_crs(crs)
+            if not c.postgisSrid():
+                raise ToolError(f"{crs} has no SRID a virtual layer can use.",
+                                code="invalid_arguments")  # fmt: skip
+            d.setGeometrySrid(c.postgisSrid())
+        project = _project()
+        display = unique_layer_name(project, name)
+        layer = QgsVectorLayer(d.toString(), display, "virtual")
+        if not layer.isValid():
+            provider_error = layer.dataProvider().error().message() if layer.dataProvider() else ""
+            reason = strip_html(provider_error) or layer.error().summary() or "no reason given"
+            raise ToolError(f"The query failed: {reason}", code="sql_error",
+                            hint="Virtual layers use SQLite/SpatiaLite SQL; layer names in "
+                            'double quotes, e.g. SELECT * FROM "my layer".')  # fmt: skip
+        project.addMapLayer(layer)
+        project.setDirty(True)
+        described = describe_layer(layer)
+        described.warnings[:0] = result.warnings
+        described.complete = described.complete and result.complete
+        empty = layer.featureCount() == 0
+        if mixed and empty:
+            described.warn(
+                "empty_result",
+                "The query returned no rows; with layers in different CRSs that is the usual "
+                "symptom.",
+                Severity.WARNING,
+            )
+        nulls = null_columns(layer)
+        if nulls:
+            described.warn(
+                "null_column",
+                f"Column(s) {', '.join(nulls)} are NULL in every row checked. SQLite returns "
+                "NULL for unsupported calls (e.g. ST_Area(geom, 1)) instead of failing.",
+                Severity.WARNING,
+                columns=nulls,
+            )
+        if not uid:
+            described.warn("no_uid", "Feature ids are row numbers (pass uid to keep the "
+                           "source ids).", Severity.INFO)  # fmt: skip
+        if name != display:
+            described.warn("renamed", f"A layer named '{name}' already exists, so this one is "
+                           f"called '{display}'.", Severity.INFO, name=display)  # fmt: skip
+        return described
 
     @tool(destructive=False)
     def export(
@@ -587,24 +738,87 @@ def _default_name(path: str) -> str:
 
 def _guess_kind(path: str) -> str:
     suffix = Path(path.split("?", 1)[0]).suffix.lower()
-    if suffix in POINT_CLOUD_SUFFIXES or path.lower().endswith(".copc.laz"):
+    if (suffix in POINT_CLOUD_SUFFIXES or path.lower().endswith(".copc.laz")
+            or Path(path).name.lower() == "ept.json"):  # fmt: skip
         return "point_cloud"
+    if suffix in MESH_SUFFIXES:
+        return "mesh"
     if suffix in RASTER_SUFFIXES:
         return "raster"
     return "vector"
 
 
 def _kind_order(kind: str) -> tuple[str, ...]:
-    # Try the guess first, then the other common kind, so odd extensions still open.
+    # Try the guess first, then the other common kinds, so odd extensions still open.
     if kind == "vector":
         return ("vector", "raster")
     if kind == "raster":
-        return ("raster", "vector")
-    return ("point_cloud",)
+        return ("raster", "vector", "mesh")
+    return (kind,)
+
+
+def _precheck(source: str, kind: str, provider: str | None,
+              datasets: list[str] | None) -> tuple[str, str]:  # fmt: skip
+    """Check local files exist before anything changes; returns (path, resolved kind)."""
+    path_part = source.split("|", 1)[0]
+    if not is_remote(path_part) and provider in (None, "ogr", "gdal", "pdal", "copc", "ept",
+                                                 "mdal", "delimitedtext"):  # fmt: skip
+        existing_file(path_part, "data file")
+    resolved = _guess_kind(path_part) if kind == "auto" else kind
+    if datasets and resolved != "mesh":
+        raise ToolError("datasets applies to meshes only.", code="invalid_arguments",
+                        hint="Pass kind='mesh' for a NetCDF/GRIB mesh.")  # fmt: skip
+    for ds in datasets or []:
+        existing_file(ds, "mesh result file")
+    return path_part, resolved
+
+
+def _finish_point_cloud(layer: Any, *, index_file: str | None, source: str, path_part: str,
+                        wait_s: float, pre: ToolResult[Any]) -> None:  # fmt: skip
+    """Wait for the index and statistics; fail when the index could not be written."""
+    from orogen_qgis.layerkinds import wait_point_cloud
+
+    existed = bool(index_file and Path(index_file).exists())
+    wait_point_cloud(layer, wait_s)
+    if int(layer.dataProvider().indexingState()) == 0 and index_file:
+        raise ToolError(
+            f"QGIS could not index '{path_part}' (it writes {index_file}).",
+            code="index_failed",
+            hint="Pass index_dir with a writable folder that has room for a copy of "
+            "the points, or convert to COPC first.",
+        )
+    if index_file and not existed and Path(index_file).exists():
+        size = Path(index_file).stat().st_size / 1e6
+        pre.warn("index_written", f"Indexed into {index_file} ({size:.1f} MB); later "
+                 "loads reuse it.", Severity.INFO, path=index_file)  # fmt: skip
+    if index_file and Path(source) != Path(path_part):
+        pre.warn("index_elsewhere", f"The source folder is not writable, so the index "
+                 f"is in {Path(index_file).parent}.", Severity.INFO)  # fmt: skip
+
+
+def _attach_datasets(layer: Any, paths: list[str]) -> None:
+    """Attach mesh result files; addDataset only says False, so check the groups appear."""
+    dp = layer.dataProvider()
+    for path in paths:
+        before = dp.datasetGroupCount()
+        if not dp.addDataset(path) or dp.datasetGroupCount() == before:
+            raise ToolError(
+                f"QGIS could not attach '{path}' to the mesh.",
+                code="dataset_failed",
+                hint="Check that the file belongs to this mesh (same vertex/face count) and is "
+                "a format MDAL reads (DAT, XMDF, NetCDF, ...).",
+            )
 
 
 def _pc_provider(path: str) -> str:
-    return "copc" if path.lower().endswith(".copc.laz") else "pdal"
+    low = path.lower()
+    if low.endswith(".copc.laz"):
+        return "copc"
+    if Path(low).name == "ept.json":
+        return "ept"
+    if low.endswith(".vpc"):
+        return "vpc"
+    return "pdal"
 
 
 def _set_attribution(layer: Any, text: str) -> None:

@@ -26,5 +26,6 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0019](0019-database-toolset.md) | A database toolset on QGIS's connection API, with guards enforced by the database | Accepted |
 | [0020](0020-web-services-display-vs-measurement.md) | Web services: display layers vs native-grid downloads | Accepted |
 | [0021](0021-stac-physical-values.md) | STAC search and load with per-catalogue physical values | Accepted |
+| [0022](0022-mesh-point-cloud-virtual-layers.md) | Mesh, point cloud and virtual layers | Accepted |
 
 Template: copy [`template.md`](template.md).

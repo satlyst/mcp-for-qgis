@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from orogen_protocol import Severity, ToolResult
+from orogen_qgis.layerkinds import MeshInfo, PointCloudInfo, VirtualInfo
 
 # Keys whose values are secrets (SAS tokens, API keys, passwords), in query strings and in
 # QGIS/libpq ``key=value`` URIs. Values may be quoted: ``password='s3cr et'`` (with ``\'``
@@ -175,6 +176,9 @@ class LayerInfo:
     pixel_size_x: float | None = None
     pixel_size_y: float | None = None
     bands: list[BandInfo] = field(default_factory=list)
+    mesh: MeshInfo | None = None
+    point_cloud: PointCloudInfo | None = None
+    virtual: VirtualInfo | None = None
 
 
 def layer_kind(layer: Any) -> str:
@@ -209,12 +213,28 @@ def describe_layer(layer: Any) -> ToolResult[LayerInfo]:
     if kind == "vector" and not layer.isSpatial():
         info.kind = "table"  # attributes only: no CRS to worry about
         _describe_vector(layer, info, result)
+        if info.provider == "virtual":
+            from orogen_qgis.layerkinds import describe_virtual
+
+            info.virtual = describe_virtual(layer)
         return result
     crs_warnings(result, crs, f"Layer '{layer.name()}'")
     if kind == "vector":
         _describe_vector(layer, info, result)
+        if info.provider == "virtual":
+            from orogen_qgis.layerkinds import describe_virtual
+
+            info.virtual = describe_virtual(layer)
     elif kind == "raster":
         _describe_raster(layer, info, result)
+    elif kind == "mesh":
+        from orogen_qgis.layerkinds import describe_mesh
+
+        info.mesh = describe_mesh(layer, result)
+    elif kind == "point_cloud":
+        from orogen_qgis.layerkinds import describe_point_cloud
+
+        info.point_cloud = describe_point_cloud(layer, result)
     return result
 
 

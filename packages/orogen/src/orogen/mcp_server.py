@@ -69,10 +69,14 @@ How to work:
    raster_sample (values at points), crs_transform and crs_suggest_projected (pick a metric
    CRS before measuring). Coordinates in EPSG:4326 are [longitude, latitude].
 10. Data in and out: layers_add opens files (CSV with coordinates, GeoPackage/KML/NetCDF
-   sublayers by name), layers.add_web adds XYZ/WMS/WMTS/WFS/OGC API Features/ArcGIS
-   layers (WFS and OGC API are checked for completeness) and WCS/ArcGIS map/vector-tile
-   layers for display only; for values from a WCS or ImageServer use web_download_coverage
-   (native grid, nodata and units checked). layers.export writes vectors and GeoTIFF/COG.
+   sublayers by name; meshes with their result files; LAS/LAZ/COPC point clouds, which it
+   indexes and summarises - Z range, classes), layers_add_virtual makes a live SQL view over
+   project layers (it does not reproject: ST_Transform when CRSs differ), mesh_sample reads
+   mesh values at points and times, mesh_show picks what a mesh map draws.
+   layers.add_web adds XYZ/WMS/WMTS/WFS/OGC API Features/ArcGIS layers (WFS and OGC API
+   are checked for completeness) and WCS/ArcGIS map/vector-tile layers for display only;
+   for values from a WCS or ImageServer use web_download_coverage (native grid, nodata and
+   units checked). layers.export writes vectors and GeoTIFF/COG.
    Satellite scenes: stac_search (pick a date that covers the AOI) then stac_load with the
    item ids - it returns physical values (reflectance 0-1, kelvin) and masks cloud.
 11. Maps for people: layout.create_map builds a whole page (title, map, legend, scale bar,
