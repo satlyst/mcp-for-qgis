@@ -27,5 +27,6 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0020](0020-web-services-display-vs-measurement.md) | Web services: display layers vs native-grid downloads | Accepted |
 | [0021](0021-stac-physical-values.md) | STAC search and load with per-catalogue physical values | Accepted |
 | [0022](0022-mesh-point-cloud-virtual-layers.md) | Mesh, point cloud and virtual layers | Accepted |
+| [0023](0023-attributes-and-expressions.md) | Attributes and expressions | Accepted |
 
 Template: copy [`template.md`](template.md).

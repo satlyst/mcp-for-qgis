@@ -7,6 +7,8 @@ from __future__ import annotations
 from orogen_protocol import Toolset
 from orogen_qgis.toolsets.crs import CrsToolset
 from orogen_qgis.toolsets.db import DatabaseToolset
+from orogen_qgis.toolsets.expressions import ExpressionsToolset
+from orogen_qgis.toolsets.fields import FieldsToolset
 from orogen_qgis.toolsets.layers import LayersToolset
 from orogen_qgis.toolsets.layout import LayoutToolset
 from orogen_qgis.toolsets.maps import MapToolset
@@ -36,12 +38,16 @@ def default_toolsets() -> list[Toolset]:
         WebToolset(),
         StacToolset(),
         MeshToolset(),
+        ExpressionsToolset(),
+        FieldsToolset(),
     ]
 
 
 __all__ = [
     "CrsToolset",
     "DatabaseToolset",
+    "ExpressionsToolset",
+    "FieldsToolset",
     "LayersToolset",
     "LayoutToolset",
     "MapToolset",

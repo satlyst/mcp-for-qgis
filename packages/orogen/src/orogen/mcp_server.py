@@ -68,6 +68,12 @@ How to work:
 9. Read data, do not guess it: layers_features (filtered, paged attributes), layers_field_stats,
    raster_sample (values at points), crs_transform and crs_suggest_projected (pick a metric
    CRS before measuring). Coordinates in EPSG:4326 are [longitude, latitude].
+   Expressions: expressions_evaluate tests one (errors, NULLs, quoted field names);
+   expressions_aggregate gives totals per group ($area summed by district, in km2) - no
+   helper fields needed. Areas/lengths are ellipsoidal; results state units and ellipsoid.
+   fields_calculate writes a field (checked and read back; overwrite=true to replace,
+   virtual=true for a live field), fields_add/rename/delete change fields, fields_join joins
+   a table by key (heed key_format / duplicate_keys), fields_spatial_join joins by location.
 10. Data in and out: layers_add opens files (CSV with coordinates, GeoPackage/KML/NetCDF
    sublayers by name; meshes with their result files; LAS/LAZ/COPC point clouds, which it
    indexes and summarises - Z range, classes), layers_add_virtual makes a live SQL view over

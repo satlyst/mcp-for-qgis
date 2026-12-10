@@ -191,7 +191,7 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         index_dir: str | None = None,
         wait_s: float = 120.0,
     ) -> ToolResult[LayerInfo]:
-        """Add a layer from a file, a GDAL/OGR data source, or a provider URI.
+        """Add a vector, raster, mesh or point-cloud layer from a file, data source or URI.
 
         Local paths are checked before anything changes. Remote sources (``https://``,
         ``/vsicurl/``) are opened directly without downloading. CSV/TSV files become point
