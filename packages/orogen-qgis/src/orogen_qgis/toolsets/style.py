@@ -596,20 +596,18 @@ def _range(
     result: ToolResult[Any],
 ) -> tuple[float, float]:
     """The colour scale's min and max, from the arguments or the data."""
-    from qgis.core import QgsRasterBandStats
-
     provider = layer.dataProvider()
     if lo is None or hi is None:
-        if stretch == "percent":
-            dlo, dhi = provider.cumulativeCut(band, 0.02, 0.98, layer.extent(), 250_000)
-        else:
-            stats = provider.bandStatistics(
-                band, enum(QgsRasterBandStats, "Stats", "All"), layer.extent(), 250_000
-            )
-            if stretch == "stddev":
-                dlo, dhi = stats.mean - 2 * stats.stdDev, stats.mean + 2 * stats.stdDev
-            else:
-                dlo, dhi = stats.minimumValue, stats.maximumValue
+        # Keyword form: picks the QGIS >= 3.40 overload (default: all statistics).
+        stats = provider.bandStatistics(band, extent=layer.extent(), sampleSize=250_000)
+        dlo, dhi = stats.minimumValue, stats.maximumValue
+        if stretch == "stddev":
+            dlo, dhi = stats.mean - 2 * stats.stdDev, stats.mean + 2 * stats.stdDev
+        elif stretch == "percent" and dhi > dlo:
+            # Newer GDAL returns NaN for the cut of a constant band; keep min/max then.
+            clo, chi = provider.cumulativeCut(band, 0.02, 0.98, layer.extent(), 250_000)
+            if math.isfinite(clo) and math.isfinite(chi) and chi > clo:
+                dlo, dhi = clo, chi
         lo = dlo if lo is None else lo
         hi = dhi if hi is None else hi
     if not (math.isfinite(lo) and math.isfinite(hi)):
