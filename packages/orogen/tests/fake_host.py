@@ -7,7 +7,8 @@ from __future__ import annotations
 import os
 import sys
 import time
-from typing import Literal
+import uuid
+from typing import Any, Literal
 
 from orogen_protocol import (
     CallContext,
@@ -81,13 +82,146 @@ class Layers(Toolset):
         return ["dem"]
 
     @tool(destructive=False)
-    def add(self, source: str) -> dict[str, str]:
+    def add(self, source: str, name: str | None = None) -> dict[str, str]:
         """Add a layer from a file.
 
         Args:
             source: Absolute path.
+            name: Layer name.
         """
-        return {"added": source}
+        if name is None:
+            return {"added": source}
+        with open(os.environ.get("FAKE_HOST_LOG", os.devnull), "a") as log:
+            log.write(f"layers.add {name} {source}\n")
+        return {"added": source, "id": f"{name}_id", "name": name}
+
+
+class Project(Toolset):
+    name = "project"
+    description = "Project tools."
+
+    @tool(destructive=False)
+    def set_crs(self, crs: str, ellipsoid: str | None = None) -> dict[str, str | None]:
+        """Set the project CRS.
+
+        Args:
+            crs: CRS id.
+            ellipsoid: Ellipsoid acronym.
+        """
+        return {"crs": crs, "ellipsoid": ellipsoid}
+
+
+class Processing(Toolset):
+    """Mimics processing.plan / processing.run closely enough to drive the job engine.
+
+    ``parameters``: ``SECONDS`` (run time), ``FAIL`` (raise), ``MEMORY`` (not portable),
+    ``OUTPUT`` (absolute path; default: <output_dir>/OUTPUT.txt), ``BAD`` (invalid).
+    """
+
+    name = "processing"
+    description = "Fake processing."
+
+    @tool(read_only=True)
+    def plan(
+        self,
+        algorithm: str,
+        parameters: dict[str, Any],
+        *,
+        output_dir: str | None = None,
+        output_names: dict[str, str] | None = None,
+        overwrite: bool = False,
+    ) -> ToolResult[dict[str, Any]]:
+        """Plan a fake run.
+
+        Args:
+            algorithm: Algorithm id.
+            parameters: Parameters.
+            output_dir: Folder for temporary outputs.
+            output_names: Layer names.
+            overwrite: Allow replacing files.
+        """
+        if "BAD" in parameters:
+            raise ToolError("Invalid parameters: BAD is not a parameter.", code="invalid_arguments")
+        final = parameters.get("OUTPUT") or os.path.join(output_dir or "/tmp", "OUTPUT.txt")
+        if os.path.exists(final) and not overwrite:
+            raise ToolError(f"'{final}' already exists.", code="already_exists")
+        staging = os.path.join(os.path.dirname(final), ".orogen-" + uuid.uuid4().hex[:8])
+        staged = os.path.join(staging, os.path.basename(final))
+        result: ToolResult[dict[str, Any]] = ToolResult(
+            data={
+                "algorithm": algorithm,
+                "parameters": {**parameters, "OUTPUT": staged},
+                "outputs": [
+                    {
+                        "name": "OUTPUT",
+                        "final": final,
+                        "staged": staged,
+                        "layer_name": (output_names or {}).get("OUTPUT", "result"),
+                        "temporary": "OUTPUT" not in parameters,
+                    }
+                ],
+                "staging_dirs": [staging],
+                "project_crs": "EPSG:32644",
+                "ellipsoid": "EPSG:7030",
+                "portable": "MEMORY" not in parameters,
+                "reason": "INPUT is an in-memory layer" if "MEMORY" in parameters else None,
+            }
+        )
+        result.warn("distance_in_degrees", "Planned in degrees.", Severity.CRITICAL)
+        return result
+
+    @tool(destructive=False)
+    def run(
+        self,
+        algorithm: str,
+        parameters: dict[str, Any],
+        ctx: CallContext,
+        *,
+        add_to_project: bool = True,
+        output_names: dict[str, str] | None = None,
+        overwrite: bool = False,
+    ) -> ToolResult[dict[str, Any]]:
+        """Run a fake algorithm.
+
+        Args:
+            algorithm: Algorithm id.
+            parameters: Parameters.
+            add_to_project: Add outputs.
+            output_names: Layer names.
+            overwrite: Allow replacing files.
+        """
+        if parameters.get("CHILD"):  # like GRASS: the real work happens in a subprocess
+            import subprocess
+            import tempfile
+
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            marker = os.path.join(tempfile.gettempdir(), "scratch.txt")
+            with open(marker, "w") as fh:
+                fh.write(str(child.pid))
+            with open(str(parameters["CHILD"]), "w") as fh:
+                fh.write(f"{child.pid} {marker}")
+        seconds = float(parameters.get("SECONDS", 0))
+        steps = 10
+        for i in range(steps):
+            ctx.report_progress(100.0 * i / steps, 100.0, "working")
+            time.sleep(seconds / steps)
+        if parameters.get("FAIL"):
+            raise ToolError(f"{algorithm} failed.", code="algorithm_failed")
+        out = str(parameters.get("OUTPUT", ""))
+        if out and not out.startswith("memory"):
+            with open(out, "w") as fh:
+                fh.write("data")
+            with open(out + ".aux.xml", "w") as fh:
+                fh.write("<aux/>")
+        result: ToolResult[dict[str, Any]] = ToolResult(
+            data={
+                "algorithm": algorithm,
+                "outputs": [{"name": "OUTPUT", "kind": "vector", "value": out}],
+                "foreground": "MEMORY" in parameters,
+            }
+        )
+        result.warn("empty_output", "Output has 0 features.", Severity.WARNING)
+        return result
 
 
 def main() -> None:
@@ -97,6 +231,8 @@ def main() -> None:
     reg = ToolRegistry()
     reg.register(Demo())
     reg.register(Layers())
+    reg.register(Project())
+    reg.register(Processing())
     disp = HostDispatcher(reg, {"name": "fake-host", "mode": "test", "qgis_version": "0"})
     serve_stream(disp, sys.stdin.buffer, sys.stdout.buffer)
 

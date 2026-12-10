@@ -34,6 +34,21 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--qgis-python", help="Python interpreter with PyQGIS + orogen-qgis.")
     serve.add_argument("--mode", choices=("progressive", "eager"), default="progressive")
     serve.add_argument("--call-timeout", type=float, default=600.0, help="Seconds per tool call.")
+    serve.add_argument(
+        "--workers",
+        type=int,
+        default=2,
+        help="Background QGIS worker processes for Processing jobs (0: run on the main host).",
+    )
+    serve.add_argument(
+        "--job-wait",
+        type=float,
+        default=45.0,
+        help="Seconds processing_run waits before returning a job handle.",
+    )
+    serve.add_argument(
+        "--job-timeout", type=float, default=6 * 3600.0, help="Seconds a job may run."
+    )
     serve.add_argument("--log-level", default=os.environ.get("OROGEN_LOG_LEVEL", "INFO"))
 
     doctor = sub.add_parser("doctor", help="Check the QGIS installation and the host.")
@@ -70,7 +85,10 @@ def _serve(args: Any) -> int:
             log.error("QGIS Python %s rejected: %s", p.python, "; ".join(p.problems))
         python = args.qgis_python or sys.executable  # start anyway; errors reach the agent
     host = HostClient(host_command(python), call_timeout=args.call_timeout)
-    asyncio.run(_run_stdio(OrogenApp(host), args.mode))
+    app = OrogenApp(
+        host, workers=args.workers, job_wait=args.job_wait, job_timeout=args.job_timeout
+    )
+    asyncio.run(_run_stdio(app, args.mode))
     return 0
 
 

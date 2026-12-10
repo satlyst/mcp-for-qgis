@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
+# Copyright (c) 2026 Satlyst. All rights reserved.
+"""The job engine against fake hosts: inline results, handles, cancel, queueing, atomic outputs."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mcp import Client
+
+from orogen.app import OrogenApp
+from orogen.mcp_server import build_server
+
+from .conftest import fake_host
+
+pytestmark = pytest.mark.anyio
+
+
+def codes(result: dict[str, Any]) -> list[str]:
+    return [w["code"] for w in result.get("warnings", [])]
+
+
+@pytest.fixture
+async def jobs_app(tmp_path: Path) -> AsyncIterator[OrogenApp]:
+    application = OrogenApp(
+        fake_host(FAKE_HOST_LOG=str(tmp_path / "host.log")),
+        workers=1,
+        job_wait=5,
+        worker_idle=60,
+    )
+    await application.start()
+    yield application
+    await application.close()
+
+
+def run_args(tmp_path: Path, **params: Any) -> dict[str, Any]:
+    return {
+        "algorithm": "fake:alg",
+        "parameters": {"OUTPUT": str(tmp_path / "out.txt"), **params},
+        "output_names": {"OUTPUT": "catchment"},
+    }
+
+
+async def test_short_run_returns_its_result_inline(jobs_app: OrogenApp, tmp_path: Path) -> None:
+    seen: list[tuple[float, float | None, str | None]] = []
+    res = await jobs_app.call(
+        "processing.run",
+        run_args(tmp_path, SECONDS=0.3),
+        progress=lambda p, t, m: seen.append((p, t, m)),
+    )
+    assert res["is_error"] is False, res
+    out = res["data"]["outputs"][0]
+    # Moved out of the staging folder, sidecars included; nothing staged is left behind.
+    assert out["value"] == str(tmp_path / "out.txt")
+    assert (tmp_path / "out.txt").read_text() == "data"
+    assert (tmp_path / "out.txt.aux.xml").exists()
+    assert not list(tmp_path.glob(".orogen-*"))
+    # Added to the interactive project under the requested name.
+    assert out["layer_id"] == "catchment_id"
+    assert "layers.add catchment" in (tmp_path / "host.log").read_text()
+    # Pre-run warnings from the plan come first, then the run's own.
+    assert codes(res)[:2] == ["distance_in_degrees", "empty_output"]
+    assert res["data"]["job_id"].startswith("j")
+    assert seen and seen[-1][2] == "working"
+
+
+async def test_long_run_returns_a_handle_then_the_result(
+    jobs_app: OrogenApp, tmp_path: Path
+) -> None:
+    handle = await jobs_app.call("processing.run", {**run_args(tmp_path, SECONDS=1.0), "wait": 0})
+    assert handle["is_error"] is False
+    assert handle["complete"] is False
+    assert codes(handle) == ["distance_in_degrees", "job_running"]
+    job_id = handle["data"]["job_id"]
+    assert not (tmp_path / "out.txt").exists()  # nothing appears before success
+
+    early = await jobs_app.call("jobs.status", {"job_id": job_id})
+    assert early["data"]["state"] in ("queued", "running")
+    done = await jobs_app.call("jobs.status", {"job_id": job_id, "wait": 20})
+    assert done["complete"] is True
+    assert done["data"]["outputs"][0]["value"] == str(tmp_path / "out.txt")
+
+    listed = await jobs_app.call("jobs.list", {})
+    assert listed["data"]["jobs"][0] == {**listed["data"]["jobs"][0], "state": "succeeded"}
+
+
+async def test_cancel_kills_the_worker_and_leaves_nothing(
+    jobs_app: OrogenApp, tmp_path: Path
+) -> None:
+    handle = await jobs_app.call("processing.run", {**run_args(tmp_path, SECONDS=30), "wait": 0.5})
+    job_id = handle["data"]["job_id"]
+    assert handle["data"]["state"] == "running"
+    assert list(tmp_path.glob(".orogen-*"))  # staging exists while running
+
+    cancelled = await jobs_app.call("jobs.cancel", {"job_id": job_id})
+    assert cancelled["data"]["state"] == "cancelled"
+    assert cancelled["data"]["elapsed_seconds"] < 10
+    assert not (tmp_path / "out.txt").exists()
+    assert not list(tmp_path.glob(".orogen-*"))
+    status = await jobs_app.call("jobs.status", {"job_id": job_id})
+    assert status["is_error"] and status["error"]["code"] == "cancelled"
+    assert jobs_app.jobs is not None and jobs_app.jobs.pool.running == 0
+
+    # The pool recovers: the next job gets a fresh worker.
+    again = await jobs_app.call("processing.run", run_args(tmp_path, SECONDS=0.1))
+    assert again["is_error"] is False, again
+
+
+async def test_jobs_queue_for_a_free_worker(jobs_app: OrogenApp, tmp_path: Path) -> None:
+    first = await jobs_app.call(
+        "processing.run",
+        {**run_args(tmp_path, SECONDS=1.5), "wait": 0.3},
+    )
+    second = await jobs_app.call(
+        "processing.run",
+        {
+            "algorithm": "fake:alg",
+            "parameters": {"OUTPUT": str(tmp_path / "two.txt"), "SECONDS": 0.1},
+            "wait": 0.2,
+        },
+    )
+    assert first["data"]["state"] == "running"
+    assert second["data"]["state"] == "queued"
+    assert "waiting for a free worker" in second["warnings"][-1]["message"]
+    cancelled = await jobs_app.call("jobs.cancel", {"job_id": second["data"]["job_id"]})
+    assert cancelled["data"]["state"] == "cancelled"
+    assert not list(tmp_path.glob(".orogen-*two*"))
+    done = await jobs_app.call("jobs.status", {"job_id": first["data"]["job_id"], "wait": 20})
+    assert done["is_error"] is False
+    assert not (tmp_path / "two.txt").exists()
+
+
+async def test_failures_and_bad_parameters(jobs_app: OrogenApp, tmp_path: Path) -> None:
+    bad = await jobs_app.call("processing.run", run_args(tmp_path, BAD=1))
+    assert bad["error"]["code"] == "invalid_arguments"
+    assert jobs_app.jobs is not None and jobs_app.jobs.jobs() == []  # nothing started
+
+    failed = await jobs_app.call("processing.run", run_args(tmp_path, FAIL=True))
+    assert failed["error"]["code"] == "algorithm_failed"
+    assert codes(failed) == ["distance_in_degrees"]  # plan warnings still shown
+    assert not (tmp_path / "out.txt").exists()
+    assert not list(tmp_path.glob(".orogen-*"))
+
+    wrong_wait = await jobs_app.call("processing.run", {**run_args(tmp_path), "wait": -1})
+    assert wrong_wait["error"]["code"] == "invalid_arguments"
+    missing = await jobs_app.call("jobs.status", {"job_id": "nope"})
+    assert missing["error"]["code"] == "not_found"
+    invalid = await jobs_app.call("jobs.status", {"job_id": "x", "wait": 9999})
+    assert invalid["error"]["code"] == "invalid_arguments"
+
+
+async def test_in_memory_inputs_run_in_the_foreground(jobs_app: OrogenApp, tmp_path: Path) -> None:
+    res = await jobs_app.call("processing.run", run_args(tmp_path, MEMORY=True))
+    assert res["is_error"] is False
+    assert res["data"]["foreground"] is True
+    assert "ran_in_foreground" in codes(res)
+
+
+async def test_output_that_appears_during_the_run_is_not_clobbered(
+    jobs_app: OrogenApp, tmp_path: Path
+) -> None:
+    handle = await jobs_app.call("processing.run", {**run_args(tmp_path, SECONDS=0.8), "wait": 0})
+    (tmp_path / "out.txt").write_text("someone else's file")
+    done = await jobs_app.call("jobs.status", {"job_id": handle["data"]["job_id"], "wait": 20})
+    assert done["error"]["code"] == "already_exists"
+    assert (tmp_path / "out.txt").read_text() == "someone else's file"
+    assert not list(tmp_path.glob(".orogen-*"))
+
+
+async def test_job_timeout_kills_the_worker(tmp_path: Path) -> None:
+    application = OrogenApp(fake_host(), workers=1, job_wait=10, job_timeout=0.5)
+    await application.start()
+    try:
+        res = await application.call("processing.run", run_args(tmp_path, SECONDS=30))
+        assert res["error"]["code"] == "job_timeout"
+        assert application.jobs is not None and application.jobs.pool.running == 0
+        assert not list(tmp_path.glob(".orogen-*"))
+    finally:
+        await application.close()
+
+
+async def test_temporary_outputs_are_removed_when_the_server_stops(tmp_path: Path) -> None:
+    application = OrogenApp(fake_host(), workers=1)
+    await application.start()
+    res = await application.call(
+        "processing.run", {"algorithm": "fake:alg", "parameters": {"SECONDS": 0}}
+    )
+    temp = Path(res["data"]["outputs"][0]["value"])
+    assert temp.exists() and "processing_orogen_" in str(temp)
+    await application.close()
+    assert not temp.exists()
+
+
+async def test_mcp_surface_lists_jobs_and_the_wait_argument(jobs_app: OrogenApp) -> None:
+    async with Client(build_server(jobs_app)) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        assert "jobs_status" in tools
+        assert "wait" in tools["processing_run"].input_schema["properties"]
+        described = await client.call_tool(
+            "describe_tools", {"names": ["jobs.cancel", "jobs.list"]}
+        )
+        assert described.is_error is False
+        found = await client.call_tool("search_tools", {"query": "cancel job"})
+        names = [t["name"] for t in found.structured_content["data"]["tools"]]
+        assert names[0] == "jobs.cancel"
+
+
+async def test_progress_reaches_the_mcp_client(jobs_app: OrogenApp, tmp_path: Path) -> None:
+    updates: list[tuple[float, float | None, str | None]] = []
+
+    async def on_progress(p: float, total: float | None, message: str | None) -> None:
+        updates.append((p, total, message))
+
+    async with Client(build_server(jobs_app)) as client:
+        res = await client.call_tool(
+            "processing_run", run_args(tmp_path, SECONDS=0.5), progress_callback=on_progress
+        )
+        assert res.is_error is False
+        await asyncio.sleep(0.1)
+    assert len(updates) >= 3
+    assert updates[-1][2] == "working"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX")
+async def test_cancel_kills_child_processes_and_scratch_files(
+    jobs_app: OrogenApp, tmp_path: Path
+) -> None:
+    """Real-data test 03: r.watershed kept running after its worker was killed."""
+    info = tmp_path / "child.txt"
+    handle = await jobs_app.call(
+        "processing.run", {**run_args(tmp_path, SECONDS=30, CHILD=str(info)), "wait": 1.0}
+    )
+    pid_text, marker = info.read_text().split()
+    pid = int(pid_text)
+    assert Path(marker).exists()  # scratch file in the worker's private temp folder
+    await jobs_app.call("jobs.cancel", {"job_id": handle["data"]["job_id"]})
+    await asyncio.sleep(0.3)
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert not Path(marker).exists()
+
+
+async def test_stale_sidecar_does_not_block_the_output(jobs_app: OrogenApp, tmp_path: Path) -> None:
+    """Real-data test 03: an old acc.tfw blocked a new acc.tif."""
+    (tmp_path / "out.txt.aux.xml").write_text("stale")
+    res = await jobs_app.call("processing.run", run_args(tmp_path))
+    assert res["is_error"] is False, res
+    assert (tmp_path / "out.txt.aux.xml").read_text() == "<aux/>"
+    assert "replaced_sidecars" in codes(res)

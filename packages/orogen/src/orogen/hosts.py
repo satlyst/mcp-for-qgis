@@ -16,7 +16,10 @@ import contextlib
 import itertools
 import logging
 import os
+import shutil
+import signal
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 from orogen import __version__
@@ -52,6 +55,8 @@ class HostClient:
         env: Extra environment variables for the host.
         start_timeout: Seconds to wait for the handshake.
         call_timeout: Default seconds to wait for a tool call.
+        temp_dir: Private temporary folder for the host (QGIS and GRASS scratch files). It is
+            deleted when the host stops, even if it was killed. ``None`` uses the system one.
     """
 
     def __init__(
@@ -61,9 +66,11 @@ class HostClient:
         env: Mapping[str, str] | None = None,
         start_timeout: float = 120.0,
         call_timeout: float = 600.0,
+        temp_dir: str | None = None,
     ) -> None:
         self.command = command
         self.env = dict(env or {})
+        self.temp_dir = temp_dir
         self.start_timeout = start_timeout
         self.call_timeout = call_timeout
         self.host_info: dict[str, Any] = {}
@@ -124,6 +131,9 @@ class HostClient:
 
     async def _spawn(self) -> None:
         env = {**os.environ, "PYTHONNOUSERSITE": "1", **self.env}
+        if self.temp_dir:
+            Path(self.temp_dir).mkdir(parents=True, exist_ok=True)
+            env.update(TMPDIR=self.temp_dir, TEMP=self.temp_dir, TMP=self.temp_dir)
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 *self.command,
@@ -132,6 +142,8 @@ class HostClient:
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
                 limit=framing.MAX_FRAME_BYTES,
+                # Own process group, so killing the host also kills GRASS/GDAL child processes.
+                start_new_session=os.name == "posix",
             )
         except OSError as exc:
             raise HostError(f"Could not start the QGIS host {self.command[0]!r}: {exc}") from exc
@@ -153,7 +165,7 @@ class HostClient:
             try:
                 await asyncio.wait_for(proc.wait(), timeout=10)
             except asyncio.TimeoutError:
-                proc.kill()
+                _kill_tree(proc)
                 await proc.wait()
         for task in self._tasks:
             task.cancel()
@@ -162,6 +174,22 @@ class HostClient:
                 await task
         self._tasks = []
         self._proc = None
+        if self.temp_dir:
+            shutil.rmtree(self.temp_dir, ignore_errors=True)
+        # The reader may have been cancelled before it could fail outstanding requests.
+        self._fail_pending(
+            HostError(f"The QGIS host stopped (code {proc.returncode}).", stderr=self.stderr_tail())
+        )
+
+    async def kill(self) -> None:
+        """Kill the host at once (cancellation, runaway job), then clean up."""
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
+            _kill_tree(proc)
+            await proc.wait()
+        elif proc is not None:
+            _kill_tree(proc)  # the host is gone, but its children may not be
+        await self.stop()
 
     # ------------------------------------------------------------------ requests
 
@@ -294,6 +322,15 @@ class HostClient:
             if not future.done():
                 future.set_exception(exc)
         self._pending.clear()
+
+
+def _kill_tree(proc: asyncio.subprocess.Process) -> None:
+    """Kill a host and every process it started (GRASS modules, GDAL utilities)."""
+    if os.name == "posix":
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
 
 
 def _error_code(value: Any) -> ErrorCode:

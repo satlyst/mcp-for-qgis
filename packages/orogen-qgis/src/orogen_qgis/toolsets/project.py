@@ -215,14 +215,20 @@ class ProjectToolset(Toolset):
         return result
 
     @tool(destructive=False, idempotent=True)
-    def set_crs(self, crs: str) -> ToolResult[ProjectInfo]:
+    def set_crs(self, crs: str, ellipsoid: str | None = None) -> ToolResult[ProjectInfo]:
         """Set the project CRS (affects rendering and new layers; does not reproject data).
+
+        The project ellipsoid (used for $area, $length and ellipsoidal distances) follows the
+        CRS unless ``ellipsoid`` is given.
 
         Args:
             crs: Authority id (e.g. EPSG:32644) or WKT.
+            ellipsoid: Ellipsoid acronym (e.g. EPSG:7030), or "NONE" for planar measures.
         """
         project = _project()
         project.setCrs(parse_crs(crs), True)  # ellipsoid follows, as in QGIS desktop
+        if ellipsoid:
+            project.setEllipsoid(ellipsoid)
         project.setDirty(True)
         result = ToolResult(data=_info(project))
         crs_warnings(result, crs_info(project.crs()), "The project")

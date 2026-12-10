@@ -305,3 +305,20 @@ def test_exact_name_ranks_first(registry: Any) -> None:
                             ("hillshade", "native:hillshade")):  # fmt: skip
         hits = registry.call("processing.search", {"query": query, "limit": 3})["data"]
         assert hits[0]["id"] == expected, (query, [h["id"] for h in hits])
+
+
+def test_unambiguous_enum_prefix_is_accepted(registry: Any, project: Any, data_dir: Path) -> None:
+    """Real-data test 03: "Bilinear" was refused although only one option starts with it."""
+    base = {"INPUT": str(data_dir / "dem_utm.tif"), "TARGET_CRS": "EPSG:4326"}
+    planned = registry.call(
+        "processing.plan",
+        {"algorithm": "gdal:warpreproject", "parameters": {**base, "RESAMPLING": "bilinear"}},
+    )
+    assert planned["is_error"] is False, planned
+    assert planned["data"]["parameters"]["RESAMPLING"] == 1
+    assert "enum_matched" in codes(planned)
+    vague = registry.call(
+        "processing.plan",
+        {"algorithm": "gdal:warpreproject", "parameters": {**base, "RESAMPLING": "Cubic"}},
+    )
+    assert vague["error"]["code"] == "invalid_arguments"  # two options start with "Cubic"

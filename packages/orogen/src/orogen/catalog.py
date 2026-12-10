@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -61,26 +62,59 @@ class Catalog:
         self._toolsets: dict[str, ToolsetEntry] = {}
         self._tools: dict[str, ToolSpec] = {}
         self._mcp_names: dict[str, str] = {}
+        self._local: list[ToolsetEntry] = []
+        self._patches: dict[str, Callable[[ToolSpec], ToolSpec]] = {}
+        self._host_tools = 0
         if toolsets:
             self.load(toolsets)
 
     def load(self, toolsets: list[dict[str, Any]]) -> None:
-        """Replace the catalogue with the wire-form toolsets from ``tools.list``."""
+        """Replace the host's tools with the wire-form toolsets from ``tools.list``.
+
+        Server-side toolsets (:meth:`add_local`) and patches (:meth:`patch`) are kept.
+        """
         self._toolsets.clear()
         self._tools.clear()
         self._mcp_names.clear()
-        for ts in toolsets:
-            specs = tuple(ToolSpec.from_dict(t) for t in ts.get("tools", []))
-            entry = ToolsetEntry(
-                ts["name"], ts.get("version", ""), ts.get("description", ""), specs
+        entries = [
+            ToolsetEntry(
+                ts["name"],
+                ts.get("version", ""),
+                ts.get("description", ""),
+                tuple(ToolSpec.from_dict(t) for t in ts.get("tools", [])),
             )
-            self._toolsets[entry.name] = entry
-            for spec in specs:
-                self._tools[spec.qualified_name] = spec
-                self._mcp_names[mcp_name(spec.qualified_name)] = spec.qualified_name
+            for ts in toolsets
+        ]
+        self._host_tools = sum(len(e.tools) for e in entries)
+        for entry in [*entries, *self._local]:
+            self._index(entry)
+
+    def add_local(self, entry: ToolsetEntry) -> None:
+        """Add a toolset implemented by the server itself (e.g. jobs)."""
+        self._local.append(entry)
+        if self._host_tools:
+            self._index(entry)
+
+    def patch(self, name: str, fn: Callable[[ToolSpec], ToolSpec]) -> None:
+        """Adjust a host tool's spec whenever it is loaded (e.g. add a server-side argument)."""
+        self._patches[name] = fn
+        if name in self._tools:
+            self._tools[name] = fn(self._tools[name])
+
+    def _index(self, entry: ToolsetEntry) -> None:
+        specs = tuple(
+            self._patches[s.qualified_name](s) if s.qualified_name in self._patches else s
+            for s in entry.tools
+        )
+        entry = ToolsetEntry(entry.name, entry.version, entry.description, specs)
+        self._toolsets[entry.name] = entry
+        for spec in specs:
+            self._tools[spec.qualified_name] = spec
+            self._mcp_names[mcp_name(spec.qualified_name)] = spec.qualified_name
 
     def __len__(self) -> int:
-        return len(self._tools)
+        """Number of host tools (0 means the host's tools are not loaded)."""
+        return self._host_tools
 
     def toolsets(self) -> list[ToolsetEntry]:
         """Toolsets sorted by name."""
