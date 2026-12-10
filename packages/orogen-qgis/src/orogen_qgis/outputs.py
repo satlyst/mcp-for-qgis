@@ -245,7 +245,7 @@ def _read_band(path: str) -> Any:
     mask = ~np.isfinite(data) if data.dtype.kind == "f" else np.zeros(data.shape, bool)
     if nodata is not None:
         mask |= data == nodata
-    return np.ma.masked_array(data, mask=mask)  # type: ignore[no-untyped-call]
+    return np.ma.masked_array(data, mask=mask)  # type: ignore[no-untyped-call,unused-ignore]
 
 
 def check_hydrology(

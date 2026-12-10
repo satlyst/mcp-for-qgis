@@ -77,7 +77,7 @@ explicit_package_bases = true
 
 [[tool.mypy.overrides]]
 # PyQGIS ships no complete type stubs; host code is checked, QGIS calls are untyped.
-module = ["qgis", "qgis.*", "processing", "processing.*", "osgeo", "osgeo.*"]
+module = ["qgis", "qgis.*", "processing", "processing.*", "osgeo", "osgeo.*", "numpy", "numpy.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
 
