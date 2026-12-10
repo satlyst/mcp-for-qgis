@@ -1,0 +1,25 @@
+# Architecture decision records
+
+Significant decisions are recorded here as short ADRs ([MADR](https://adr.github.io/madr/) style).
+An ADR is immutable once accepted. To change a decision, add a new ADR that supersedes it.
+
+| ADR | Title | Status |
+|---|---|---|
+| [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
+| [0002](0002-supported-qgis-and-python-versions.md) | Supported QGIS and Python versions | Accepted |
+| [0003](0003-licence-gpl-2.0-or-later.md) | Licence: GPL-2.0-or-later | Superseded by 0011 |
+| [0004](0004-project-name.md) | Project name: Orogen | Accepted |
+| [0005](0005-process-architecture.md) | Process architecture: one server, headless and live backends | Superseded by 0012 |
+| [0006](0006-mcp-sdk.md) | MCP SDK: official `mcp` Python SDK | Accepted |
+| [0007](0007-progressive-disclosure.md) | Progressive disclosure (tool search) as the default MCP surface | Accepted |
+| [0008](0008-safety-model.md) | Safety model | Accepted |
+| [0009](0009-threading-and-long-running-jobs.md) | Threading and long-running jobs | Accepted, amended by 0012 |
+| [0010](0010-build-order.md) | Build order: headless first | Superseded by 0016 |
+| [0011](0011-licensing-open-core.md) | Licensing: open core (proprietary server, GPL host, MIT protocol) | Accepted (legal review pending) |
+| [0012](0012-process-architecture-v2.md) | Process architecture v2: QGIS always runs in host processes | Accepted |
+| [0013](0013-results-contract.md) | Results contract: units, warnings, completeness | Accepted |
+| [0014](0014-clean-room-build.md) | Build from scratch (clean-room policy) | Accepted |
+| [0015](0015-repository-and-tooling.md) | Repository layout and engineering tooling | Accepted |
+| [0016](0016-build-order-v2.md) | Build order v2: correctness and robustness before breadth | Accepted |
+
+Template: copy [`template.md`](template.md).
