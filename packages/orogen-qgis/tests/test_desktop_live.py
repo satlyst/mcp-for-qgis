@@ -25,6 +25,8 @@ from typing import Any
 
 import pytest
 
+pytestmark = pytest.mark.qgis
+
 HARNESS = Path(__file__).with_name("desktop_harness.py")
 UPP_TOLERANCE = 2.5  # pixels of slack when comparing clicked coordinates
 
