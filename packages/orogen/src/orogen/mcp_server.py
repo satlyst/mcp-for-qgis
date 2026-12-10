@@ -69,8 +69,10 @@ How to work:
    raster_sample (values at points), crs_transform and crs_suggest_projected (pick a metric
    CRS before measuring). Coordinates in EPSG:4326 are [longitude, latitude].
 10. Data in and out: layers_add opens files (CSV with coordinates, GeoPackage/KML/NetCDF
-   sublayers by name), layers.add_web adds XYZ/WMS/WMTS/WFS/ArcGIS layers (WFS is checked
-   for completeness), layers.export writes vectors and GeoTIFF/COG.
+   sublayers by name), layers.add_web adds XYZ/WMS/WMTS/WFS/OGC API Features/ArcGIS
+   layers (WFS and OGC API are checked for completeness) and WCS/ArcGIS map/vector-tile
+   layers for display only; for values from a WCS or ImageServer use web_download_coverage
+   (native grid, nodata and units checked). layers.export writes vectors and GeoTIFF/COG.
 11. Maps for people: layout.create_map builds a whole page (title, map, legend, scale bar,
    north arrow, credits) in one call; layout.export writes PDF/PNG/SVG and returns a preview
    image - look at it before handing the map over.

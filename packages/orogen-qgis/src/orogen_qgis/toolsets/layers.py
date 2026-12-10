@@ -20,7 +20,7 @@ from orogen_qgis.delimited import is_delimited, plan_delimited
 from orogen_qgis.describe import LayerInfo, describe_layer, layer_kind, redact
 from orogen_qgis.export import ExportResult, export_layer
 from orogen_qgis.paths import existing_file, is_remote
-from orogen_qgis.web import check_wfs_complete, plan_web_layer
+from orogen_qgis.web import check_oapif_complete, check_wfs_complete, plan_web_layer
 
 RASTER_SUFFIXES = {
     ".tif", ".tiff", ".vrt", ".img", ".jp2", ".asc", ".nc", ".hdf", ".h5", ".dem", ".bil",
@@ -288,7 +288,17 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
     @tool(destructive=False, open_world=True)
     def add_web(
         self,
-        service: Literal["xyz", "wms", "wmts", "wfs", "arcgis_feature"],
+        service: Literal[
+            "xyz",
+            "wms",
+            "wmts",
+            "wfs",
+            "arcgis_feature",
+            "oapif",
+            "wcs",
+            "arcgis_map",
+            "vector_tiles",
+        ],
         url: str | None = None,
         *,
         layer: str | None = None,
@@ -297,34 +307,51 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         image_format: str | None = None,
         page_size: int | None = None,
         max_features: int | None = None,
+        style_url: str | None = None,
         check_complete: bool = True,
     ) -> ToolResult[LayerInfo]:
-        """Add a web layer: XYZ tiles, WMS, WMTS, WFS or an ArcGIS feature service.
+        """Add a web layer: tiles, WMS/WMTS, WFS, OGC API Features, WCS, ArcGIS or vector tiles.
 
-        Without ``layer``, WMS/WMTS/WFS list the service's layers. WFS layers are fetched to
-        the end and compared with the server's count (``wfs_incomplete`` is critical).
-        Basemaps carry an attribution that must appear on maps.
+        Without ``layer``, WMS/WMTS/WFS/OGC API Features/WCS list the service's layers. WFS and
+        OGC API Features layers are fetched to the end and compared with the server's count
+        (``wfs_incomplete`` / ``oapif_incomplete`` are critical). WCS, ArcGIS map/image and
+        vector-tile layers are for display only (``display_only``): use
+        ``web.download_coverage`` for values. Basemaps carry an attribution that must appear
+        on maps.
 
         Args:
-            service: xyz, wms, wmts, wfs or arcgis_feature.
-            url: Service URL (the GetCapabilities base, or an XYZ template with {z}/{x}/{y}).
-            layer: Layer name in the service; for xyz a preset: osm, opentopomap,
-                esri_imagery, esri_topo.
+            service: xyz, wms, wmts, wfs, arcgis_feature (a FeatureServer/MapServer layer),
+                oapif (OGC API Features), wcs, arcgis_map (MapServer/ImageServer, rendered)
+                or vector_tiles ({z}/{x}/{y}.pbf template or ArcGIS VectorTileServer).
+            url: Service URL (the GetCapabilities base, OGC API landing page, or a template
+                with {z}/{x}/{y}).
+            layer: Layer, collection or coverage name in the service; for xyz a preset: osm,
+                opentopomap, esri_imagery, esri_topo; for arcgis_map a sublayer id.
             name: Layer name in the project.
-            crs: CRS to request (WMS/WMTS/WFS).
+            crs: CRS to request (WMS/WMTS/WFS/OGC API Features/ArcGIS), or for WCS the
+                coverage's real CRS when the service's code is unknown to PROJ.
             image_format: Image format for WMS/WMTS, e.g. image/png or image/jpeg.
-            page_size: WFS features per request (default: the server's).
+            page_size: WFS / OGC API features per request (default: the server's).
             max_features: Fetch at most this many WFS features (the result is then partial).
-            check_complete: Count every WFS feature against the server's total.
+            style_url: vector_tiles: a MapLibre/Mapbox GL style JSON URL.
+            check_complete: Count every WFS / OGC API feature against the server's total.
         """
-        from qgis.core import QgsRasterLayer, QgsVectorLayer
+        from qgis.core import (
+            QgsCoordinateReferenceSystem,
+            QgsRasterLayer,
+            QgsVectorLayer,
+            QgsVectorTileLayer,
+        )
 
         plan = plan_web_layer(service, url, layer=layer, crs=crs, image_format=image_format,
-                              page_size=page_size, max_features=max_features)  # fmt: skip
+                              page_size=page_size, max_features=max_features,
+                              style_url=style_url)  # fmt: skip
         project = _project()
         display = unique_layer_name(project, name or plan.name)
-        if plan.provider in ("WFS", "arcgisfeatureserver"):
+        if plan.kind == "vector":
             lyr: Any = QgsVectorLayer(plan.uri, display, plan.provider)
+        elif plan.kind == "vector_tile":
+            lyr = QgsVectorTileLayer(plan.uri, display)
         else:
             lyr = QgsRasterLayer(plan.uri, display, plan.provider)
         if not lyr.isValid():
@@ -334,9 +361,27 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
                 code="open_failed",
                 hint="Check the URL, layer name and CRS the service supports.",
             )
+        if plan.set_crs:
+            lyr.setCrs(QgsCoordinateReferenceSystem(plan.set_crs))
+        style_failed = (
+            plan.kind == "vector_tile" and bool(style_url) and not lyr.loadDefaultStyle()[1]
+        )
         project.addMapLayer(lyr)
         project.setDirty(True)
         result = describe_layer(lyr)
+        if plan.set_crs:
+            result.warn(
+                "crs_alias",
+                f"The service's CRS code is unknown to PROJ; the layer uses {plan.set_crs}.",
+                Severity.INFO,
+            )
+        if style_failed:
+            result.warn("style_not_applied", f"The style at {style_url} could not be applied; "
+                        "QGIS's default style is used.", Severity.WARNING)  # fmt: skip
+        if plan.display_only:
+            if plan.provider == "arcgismapserver":  # colours: nodata does not apply
+                result.warnings = [w for w in result.warnings if w.code != "no_nodata"]
+            result.warn("display_only", plan.display_only, Severity.INFO)
         if plan.attribution:
             _set_attribution(lyr, plan.attribution)
             result.warn(
@@ -349,6 +394,8 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
             check_wfs_complete(lyr, url.split("?", 1)[0], layer, result)
             if max_features and any(w.code == "wfs_incomplete" for w in result.warnings):
                 result.complete = False
+        if service == "oapif" and check_complete and url:
+            check_oapif_complete(lyr, url, plan.name, result)
         return result
 
     @tool(destructive=False)
