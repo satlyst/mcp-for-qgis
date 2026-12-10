@@ -29,5 +29,6 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0022](0022-mesh-point-cloud-virtual-layers.md) | Mesh, point cloud and virtual layers | Accepted |
 | [0023](0023-attributes-and-expressions.md) | Attributes and expressions | Accepted |
 | [0024](0024-layout-atlas-themes-3d.md) | Layout polish, atlas, bookmarks, map themes and 3D views | Accepted |
+| [0025](0025-transports-resources-prompts-install.md) | Streamable HTTP, resources, prompts, skills and client setup | Accepted |
 
 Template: copy [`template.md`](template.md).
