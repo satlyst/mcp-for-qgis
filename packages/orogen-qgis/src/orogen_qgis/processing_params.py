@@ -1,0 +1,494 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""Processing parameters: describe them as JSON Schema and convert agent values for QGIS.
+
+Every algorithm gets a real, per-algorithm schema generated from its parameter definitions,
+so agents see enum options, units, defaults and which layer a field belongs to. The benchmark
+showed agents guessing enum indexes and passing distances in degrees by accident; both are
+caught here before anything runs.
+"""
+
+from __future__ import annotations
+
+import difflib
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from orogen_protocol import ToolError
+from orogen_qgis.paths import existing_file, writable_target
+
+TEMPORARY_OUTPUT = "TEMPORARY_OUTPUT"
+
+LAYER_TYPES = {"source", "vector", "raster", "layer", "mesh", "pointcloud"}
+DESTINATION_TYPES = {
+    "sink",
+    "vectorDestination",
+    "rasterDestination",
+    "fileDestination",
+    "folderDestination",
+    "pointCloudDestination",
+    "vectorTileDestination",
+}
+NUMBER_TYPES = {"number", "distance", "area", "volume", "duration", "scale"}
+STRING_TYPES = {
+    "string",
+    "expression",
+    "file",
+    "color",
+    "datetime",
+    "authcfg",
+    "layout",
+    "layoutitem",
+    "maptheme",
+    "providerconnection",
+    "databaseschema",
+    "databasetable",
+    "coordinateoperation",
+    "point",
+    "geometry",
+    "crs",
+}
+_HUGE = 1e300
+
+
+@dataclass
+class EnumOption:
+    """One choice of an enum parameter; pass either ``value`` (label) or ``index``."""
+
+    index: int
+    value: str
+
+
+@dataclass
+class ParameterInfo:
+    """One algorithm parameter.
+
+    Args:
+        name: Key to use in ``parameters`` (e.g. ``INPUT``).
+        type: QGIS parameter type (``source``, ``raster``, ``enum``, ``distance``, ...).
+        description: What it is.
+        optional: May be omitted.
+        default: Value used when omitted.
+        advanced: An advanced setting most runs leave alone.
+        options: Choices for ``enum`` parameters.
+        multiple: Accepts a list.
+        units: Units of a distance/area, or how they are determined.
+        parent: Parameter this one depends on (the layer a field or distance belongs to).
+        is_output: An output destination (file path or omitted for a temporary output).
+    """
+
+    name: str
+    type: str
+    description: str
+    optional: bool
+    default: Any = None
+    advanced: bool = False
+    options: list[EnumOption] = field(default_factory=list)
+    multiple: bool = False
+    units: str | None = None
+    parent: str | None = None
+    is_output: bool = False
+
+
+def has_flag(param: Any, name: str) -> bool:
+    """True if a parameter carries the named flag (``Optional``, ``Hidden``, ``Advanced``)."""
+    from qgis.core import Qgis
+
+    flags_enum = getattr(Qgis, "ProcessingParameterFlag", None)
+    if flags_enum is not None:
+        return bool(param.flags() & getattr(flags_enum, name))
+    from qgis.core import QgsProcessingParameterDefinition as Def
+
+    return bool(param.flags() & getattr(Def, f"Flag{name}"))
+
+
+def is_hidden(param: Any) -> bool:
+    """Hidden parameters are internal to QGIS and never shown to agents."""
+    return has_flag(param, "Hidden")
+
+
+def _jsonable_default(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (list, tuple)) and all(
+        isinstance(v, (bool, int, float, str)) for v in value
+    ):
+        return list(value)
+    return None
+
+
+def _units(param: Any) -> str | None:
+    kind = param.type()
+    if kind == "distance":
+        parent = param.parentParameterName()
+        unit = param.defaultUnit()
+        name = getattr(unit, "name", str(unit))
+        if name and name.lower() not in ("unknown", "unknowndistanceunit"):
+            return name.lower()
+        return f"units of the CRS of {parent}" if parent else "map units"
+    if kind == "area":
+        parent = param.parentParameterName() if hasattr(param, "parentParameterName") else ""
+        return f"square units of the CRS of {parent}" if parent else "square map units"
+    if kind == "duration":
+        unit = param.defaultUnit()
+        return str(getattr(unit, "name", unit)).lower()
+    return None
+
+
+def describe_parameter(param: Any) -> ParameterInfo:
+    """Describe a ``QgsProcessingParameterDefinition``."""
+    kind = param.type()
+    text = param.description() or param.name()
+    help_text = param.help() if hasattr(param, "help") else ""
+    if help_text:
+        text = f"{text}. {help_text}"
+    info = ParameterInfo(
+        name=param.name(),
+        type=kind,
+        description=text,
+        optional=has_flag(param, "Optional"),
+        default=_jsonable_default(param.defaultValue()),
+        advanced=has_flag(param, "Advanced"),
+        units=_units(param),
+        is_output=kind in DESTINATION_TYPES,
+    )
+    if kind == "enum":
+        info.options = [EnumOption(i, str(v)) for i, v in enumerate(param.options())]
+        info.multiple = bool(param.allowMultiple())
+    elif kind in ("field", "band"):
+        info.multiple = bool(param.allowMultiple())
+        info.parent = param.parentLayerParameterName() or None
+    elif kind in ("distance", "area"):
+        info.parent = param.parentParameterName() or None
+    elif kind == "multilayer":
+        info.multiple = True
+    if info.is_output:
+        info.optional = True  # omitted outputs become temporary files
+    info.default = _normalise_default(param, info)
+    return info
+
+
+def _normalise_default(param: Any, info: ParameterInfo) -> Any:
+    """Make QGIS's declared default fit the parameter's own schema (GRASS mixes types)."""
+    value = info.default
+    if value is None:
+        return None
+    if info.type == "number" and _is_integer_param(param):
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, str):
+            try:
+                return int(float(value))
+            except ValueError:
+                return None
+    if info.type in NUMBER_TYPES and isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    if info.type == "range" and isinstance(value, str):
+        try:
+            lo, hi = (float(v) for v in value.split(","))
+        except ValueError:
+            return None
+        return [lo, hi]
+    if info.type == "boolean" and not isinstance(value, bool):
+        return None
+    if info.type == "enum":
+        return _enum_default(info, value)
+    if info.type in STRING_TYPES and not isinstance(value, str):
+        return str(value) if isinstance(value, (int, float)) else None
+    return value
+
+
+def _enum_default(info: ParameterInfo, value: Any) -> Any:
+    labels = [o.value for o in info.options]
+
+    def one(v: Any) -> str | None:
+        if isinstance(v, str) and v.strip().isdigit():
+            v = int(v)
+        if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < len(labels):
+            return labels[v]
+        return v if isinstance(v, str) and v in labels else None
+
+    if info.multiple:
+        items = [one(v) for v in (value if isinstance(value, list) else str(value).split(","))]
+        return None if any(i is None for i in items) else items
+    if isinstance(value, list):
+        if len(value) != 1:
+            return None
+        value = value[0]
+    return one(value)
+
+
+def _is_integer_param(param: Any) -> bool:
+    return "Integer" in str(getattr(param.dataType(), "name", ""))
+
+
+def parameter_schema(param: Any, info: ParameterInfo) -> dict[str, Any]:
+    """JSON Schema for one parameter's value."""
+    kind = info.type
+    desc = info.description
+    schema: dict[str, Any]
+    if kind in LAYER_TYPES:
+        schema = {"type": "string"}
+        desc += ". Layer id or name in the project, or an absolute path / data source."
+    elif kind == "multilayer":
+        schema = {"type": "array", "items": {"type": "string"}}
+        desc += ". Layer ids/names or paths."
+    elif kind in NUMBER_TYPES:
+        integer = kind == "number" and _is_integer_param(param)
+        schema = {"type": "integer" if integer else "number"}
+        lo, hi = param.minimum(), param.maximum()
+        if lo is not None and abs(lo) < _HUGE:
+            schema["minimum"] = lo
+        if hi is not None and abs(hi) < _HUGE:
+            schema["maximum"] = hi
+        if info.units:
+            desc += f" (in {info.units})"
+    elif kind == "boolean":
+        schema = {"type": "boolean"}
+    elif kind == "enum":
+        labels = [o.value for o in info.options]
+        one: dict[str, Any] = {
+            "anyOf": [
+                {"type": "string", "enum": labels},
+                {"type": "integer", "minimum": 0, "maximum": max(len(labels) - 1, 0)},
+            ]
+        }
+        schema = {"type": "array", "items": one} if info.multiple else one
+        desc += ". Options: " + ", ".join(labels)
+    elif kind in ("field", "band"):
+        item = {"type": "string"} if kind == "field" else {"type": "integer", "minimum": 1}
+        schema = {"anyOf": [item, {"type": "array", "items": item}]} if info.multiple else item
+        if info.parent:
+            what = "Field name" if kind == "field" else "Band number"
+            desc += f". {what} of {info.parent}."
+    elif kind == "extent":
+        schema = {
+            "anyOf": [
+                {"type": "string"},
+                {
+                    "type": "object",
+                    "properties": {
+                        "xmin": {"type": "number"},
+                        "ymin": {"type": "number"},
+                        "xmax": {"type": "number"},
+                        "ymax": {"type": "number"},
+                        "crs": {"type": "string"},
+                    },
+                    "required": ["xmin", "ymin", "xmax", "ymax"],
+                    "additionalProperties": False,
+                },
+            ]
+        }
+        desc += ". 'xmin,xmax,ymin,ymax [EPSG:xxxx]', an object, or a layer id/name."
+    elif kind == "range":
+        schema = {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}
+    elif kind == "matrix":
+        schema = {"type": "array"}
+    elif kind in DESTINATION_TYPES:
+        schema = {"type": "string"}
+        desc += ". Absolute output path; omit for a temporary output."
+    elif kind in STRING_TYPES:
+        schema = {"type": "string"}
+        if kind == "crs":
+            desc += ". EPSG code such as 'EPSG:32644', WKT, or a layer id/name."
+    else:
+        schema = {}  # unusual QGIS type: accept any JSON value
+    schema["description"] = desc
+    if info.default is not None and not info.is_output:
+        schema["default"] = info.default
+    return schema
+
+
+def algorithm_schema(alg: Any) -> tuple[list[ParameterInfo], dict[str, Any]]:
+    """Parameter descriptions and the input JSON Schema for an algorithm."""
+    infos: list[ParameterInfo] = []
+    props: dict[str, Any] = {}
+    required: list[str] = []
+    for param in alg.parameterDefinitions():
+        if is_hidden(param):
+            continue
+        info = describe_parameter(param)
+        infos.append(info)
+        props[info.name] = parameter_schema(param, info)
+        if not info.optional and info.default is None:
+            required.append(info.name)
+    schema: dict[str, Any] = {"type": "object", "properties": props, "additionalProperties": False}
+    if required:
+        schema["required"] = required
+    return infos, schema
+
+
+# --- converting agent values into QGIS parameter values ---------------------------------
+
+
+def _find_layer(ref: str) -> Any:
+    from qgis.core import QgsProject
+
+    project = QgsProject.instance()
+    layer = project.mapLayer(ref)
+    if layer is not None:
+        return layer
+    matches = project.mapLayersByName(ref) or [
+        lyr for lyr in project.mapLayers().values() if lyr.name().lower() == ref.lower()
+    ]
+    if len(matches) > 1:
+        ids = [lyr.id() for lyr in matches]
+        raise ToolError(
+            f"{len(matches)} layers are named '{ref}'.",
+            code="ambiguous_layer",
+            hint=f"Use a layer id instead: {', '.join(ids)}",
+            details={"ids": ids},
+        )
+    return matches[0] if matches else None
+
+
+def _looks_like_path(value: str) -> bool:
+    return value.startswith(("/", "~", "\\\\")) or (len(value) > 2 and value[1:3] in (":\\", ":/"))
+
+
+def resolve_layer_value(name: str, value: str) -> Any:
+    """A layer parameter value: a project layer, or a checked path, or a provider URI as-is."""
+    layer = _find_layer(value)
+    if layer is not None:
+        return layer
+    path_part = value.split("|", 1)[0]
+    if _looks_like_path(path_part):
+        existing_file(path_part, f"input for {name}")
+        return value
+    if "://" in value or "=" in value or value.startswith(("/vsi", "memory:")):
+        return value
+    from qgis.core import QgsProject
+
+    names = sorted(lyr.name() for lyr in QgsProject.instance().mapLayers().values())
+    close = difflib.get_close_matches(value, names, n=3)
+    hint = (
+        f"Did you mean {', '.join(repr(c) for c in close)}?"
+        if close
+        else (
+            f"Layers in the project: {', '.join(names[:25])}"
+            if names
+            else "The project has no layers."
+        )
+    )
+    raise ToolError(
+        f"{name}: no layer named '{value}' in the project, and it is not a file path.",
+        code="not_found",
+        hint=hint + " Paths must be absolute.",
+        details={"parameter": name, "layers": names[:100]},
+    )
+
+
+def resolve_enum(info: ParameterInfo, value: Any) -> int:
+    """Turn an enum label or index into the index QGIS expects."""
+    labels = [o.value for o in info.options]
+    if isinstance(value, bool):
+        value = int(value)
+    if isinstance(value, int):
+        if 0 <= value < len(labels):
+            return value
+    elif isinstance(value, str):
+        if value in labels:
+            return labels.index(value)
+        lowered = [lbl.lower() for lbl in labels]
+        if value.lower() in lowered:
+            return lowered.index(value.lower())
+    raise ToolError(
+        f"{info.name}: {value!r} is not one of the options.",
+        code="invalid_arguments",
+        hint="Options (label or index): "
+        + ", ".join(f"{i}={lbl!r}" for i, lbl in enumerate(labels)),
+        details={"parameter": info.name, "options": labels},
+    )
+
+
+def check_fields(info: ParameterInfo, value: Any, parent_layer: Any) -> None:
+    """Fail early when a field does not exist in the parent layer."""
+    if parent_layer is None or not hasattr(parent_layer, "fields"):
+        return
+    available = [f.name() for f in parent_layer.fields()]
+    wanted = value if isinstance(value, list) else [value]
+    for fld in wanted:
+        if fld and fld not in available:
+            close = difflib.get_close_matches(str(fld), available, n=3)
+            raise ToolError(
+                f"{info.name}: layer '{parent_layer.name()}' has no field '{fld}'.",
+                code="invalid_arguments",
+                hint=(f"Did you mean {', '.join(repr(c) for c in close)}? " if close else "")
+                + f"Fields: {', '.join(available[:40])}",
+                details={"parameter": info.name, "fields": available},
+            )
+
+
+def extent_value(value: Any) -> Any:
+    """Accept an extent object and turn it into the string form QGIS parses."""
+    if isinstance(value, dict):
+        crs = f" [{value['crs']}]" if value.get("crs") else ""
+        return f"{value['xmin']},{value['xmax']},{value['ymin']},{value['ymax']}{crs}"
+    if isinstance(value, str):
+        layer = _find_layer(value)
+        if layer is not None:
+            return layer
+    return value
+
+
+def output_suffixes(param: Any) -> tuple[str, ...] | None:
+    """File suffixes an output destination accepts, or ``None`` if any suffix works."""
+    for method in ("supportedOutputRasterLayerExtensions", "supportedOutputVectorLayerExtensions"):
+        fn = getattr(param, method, None)
+        if fn is not None:
+            exts = tuple(f".{e.lower()}" for e in fn())
+            return exts or None
+    return None
+
+
+def destination_value(param: Any, info: ParameterInfo, value: Any, *, overwrite: bool) -> str:
+    """Check an output path before running; omitted outputs become temporary files."""
+    if value in (None, "", TEMPORARY_OUTPUT):
+        return TEMPORARY_OUTPUT
+    text = str(value)
+    if text.startswith(("memory:", "ogr:", "postgres:", "postgis:")):
+        return text
+    if info.type == "folderDestination":
+        p = Path(text).expanduser()
+        if not p.is_absolute():
+            raise ToolError(
+                f"{info.name}: the folder path must be absolute.", code="invalid_arguments"
+            )
+        return str(p)
+    suffixes = output_suffixes(param)
+    if suffixes is None:
+        suffix = Path(text).suffix.lower()
+        suffixes = (suffix,) if suffix else ("",)
+    target = writable_target(
+        text, suffixes=suffixes, overwrite=overwrite, what=f"output {info.name}"
+    )
+    _refuse_if_open(target, info.name)
+    return str(target)
+
+
+def _refuse_if_open(target: Path, name: str) -> None:
+    """Never overwrite a file a project layer is reading (benchmark: stale layer after reuse)."""
+    from qgis.core import QgsProject
+
+    resolved = str(target.resolve())
+    for layer in QgsProject.instance().mapLayers().values():
+        src = layer.source().split("|", 1)[0]
+        try:
+            same = src and Path(src).exists() and str(Path(src).resolve()) == resolved
+        except OSError:
+            same = False
+        if same:
+            raise ToolError(
+                f"{name}: '{target}' is the data source of layer '{layer.name()}'. Overwriting it "
+                "would leave that layer showing stale or broken data.",
+                code="output_in_use",
+                hint="Write to a new file name, or remove the layer first (layers.remove).",
+                details={"layer_id": layer.id()},
+            )

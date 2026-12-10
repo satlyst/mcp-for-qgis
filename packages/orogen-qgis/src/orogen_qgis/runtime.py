@@ -12,6 +12,7 @@ from typing import Any
 from orogen_qgis import __version__
 
 _APP: Any = None
+_PROCESSING_READY = False
 
 
 def start_qgis() -> Any:
@@ -35,9 +36,31 @@ def start_qgis() -> Any:
     return app
 
 
+def ensure_processing() -> Any:
+    """Initialise the Processing framework once and return the algorithm registry.
+
+    Loads every installed provider (native, GDAL, GRASS, ...). Takes about 0.3 s, so it runs on
+    first use rather than at host start.
+    """
+    global _PROCESSING_READY  # noqa: PLW0603 - Processing is process-global in QGIS
+    start_qgis()
+    from qgis.core import QgsApplication
+
+    if not _PROCESSING_READY:
+        plugins = os.path.join(QgsApplication.pkgDataPath(), "python", "plugins")
+        if os.path.isdir(plugins) and plugins not in sys.path:
+            sys.path.append(plugins)
+        from processing.core.Processing import Processing
+
+        Processing.initialize()
+        _PROCESSING_READY = True
+    return QgsApplication.processingRegistry()
+
+
 def stop_qgis() -> None:
     """Shut QGIS down cleanly (idempotent)."""
-    global _APP  # noqa: PLW0603
+    global _APP, _PROCESSING_READY  # noqa: PLW0603
+    _PROCESSING_READY = False
     if _APP is None:
         return
     from qgis.core import QgsProject

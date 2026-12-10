@@ -26,6 +26,13 @@ _SYNONYMS = {
     "srs": ("crs",),
     "delete": ("remove",),
     "show": ("list", "info"),
+    "algorithm": ("processing",),
+    "analysis": ("processing",),
+    "analyse": ("processing", "run"),
+    "analyze": ("processing", "run"),
+    "geoprocessing": ("processing",),
+    "execute": ("run",),
+    "toolbox": ("processing",),
 }
 
 

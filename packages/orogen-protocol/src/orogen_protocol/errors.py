@@ -43,7 +43,7 @@ class ToolError(Exception):
 
     Args:
         message: What went wrong, in plain words ("No layer named 'rivers'").
-        code: Short machine-readable code, e.g. ``"not_found"``, ``"invalid_argument"``.
+        code: Short machine-readable code, e.g. ``"not_found"``, ``"invalid_arguments"``.
         hint: What the agent should do next ("Layers are: dem, roads").
         details: Extra structured data (valid choices, offending values).
     """

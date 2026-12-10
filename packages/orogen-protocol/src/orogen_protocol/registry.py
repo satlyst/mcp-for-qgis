@@ -202,7 +202,7 @@ class ToolRegistry:
                     f"Invalid arguments for {bt.spec.qualified_name}: {len(problems)} problem(s).",
                     code="invalid_arguments",
                     hint="Fix every listed problem and call again. "
-                    "Use describe_tool to see the schema.",
+                    "Use describe_tools to see the schema.",
                     details={"problems": problems},
                 )
             )
