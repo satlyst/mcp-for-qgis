@@ -43,7 +43,7 @@ def test_headless_host_roundtrip(data_dir: Path) -> None:
     assert [r["id"] for r in replies] == [1, 2, 3, 4, 5]  # nothing else leaked onto stdout
     host = replies[0]["result"]["host"]
     assert host["mode"] == "headless"
-    assert host["qgis_version"].startswith("3.")
+    assert host["qgis_version_int"] >= 34000  # supported: QGIS 3.40+ including 4.x
     tool_names = {t["name"] for ts in replies[1]["result"]["toolsets"] for t in ts["tools"]}
     assert "layers.add" in tool_names
     assert replies[2]["result"]["data"]["crs"]["authid"] == "EPSG:32644"
