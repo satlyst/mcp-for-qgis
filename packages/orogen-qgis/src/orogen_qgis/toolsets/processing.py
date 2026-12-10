@@ -27,11 +27,13 @@ from orogen_qgis.outputs import (
     TERRAIN_ALGORITHMS,
     OutputSummary,
     check_file_output,
+    check_hydrology,
     check_value_ranges,
     summarise_layer,
 )
 from orogen_qgis.processing_params import (
     LAYER_TYPES,
+    RISKY_DEFAULTS,
     TEMPORARY_OUTPUT,
     ParameterInfo,
     algorithm_schema,
@@ -83,6 +85,7 @@ class AlgorithmInfo:
         parameters: Parameters with types, options, units and defaults.
         outputs: What the algorithm produces.
         input_schema: JSON Schema that ``processing.run``'s ``parameters`` must satisfy.
+        help_url: Full documentation, when known.
     """
 
     id: str
@@ -93,6 +96,7 @@ class AlgorithmInfo:
     parameters: list[ParameterInfo]
     outputs: list[OutputInfo]
     input_schema: dict[str, Any]
+    help_url: str | None = None
 
 
 @dataclass
@@ -199,7 +203,7 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
                 continue
             if prov in PROVIDER_PREFERENCE:
                 score += (len(PROVIDER_PREFERENCE) - PROVIDER_PREFERENCE.index(prov)) * 0.01
-            summary = _plain(alg.shortDescription() or "").split("\n", 1)[0][:200]
+            summary = _summary(alg)
             scored.append(
                 (score, AlgorithmSummary(alg.id(), alg.displayName(), prov, alg.group(), summary))
             )
@@ -222,7 +226,8 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
             name=alg.displayName(),
             provider=alg.provider().id() if alg.provider() else "",
             group=alg.group(),
-            description=_plain(alg.shortHelpString() or alg.shortDescription() or "")[:3000],
+            description=_algorithm_help(alg),
+            help_url=_help_url(alg),
             parameters=params,
             outputs=[
                 OutputInfo(o.name(), o.type(), o.description()) for o in alg.outputDefinitions()
@@ -274,7 +279,7 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
             )
         result: ToolResult[RunResult] = ToolResult()
         values, layers = _convert(alg, infos, parameters, overwrite=overwrite)
-        _pre_run_warnings(alg, infos, values, layers, result)
+        _pre_run_warnings(alg, infos, given=parameters, values=values, layers=layers, result=result)
 
         context = QgsProcessingContext()
         context.setProject(QgsProject.instance())
@@ -310,10 +315,52 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
             names=output_names or {},
         )
         check_value_ranges(alg.id(), parameters, summaries, result)
+        check_hydrology(alg.id(), summaries, result)
         result.data = RunResult(
             alg.id(), list(summaries.values()), elapsed, [redact(line) for line in log]
         )
         return result
+
+
+def _command(alg: Any) -> str | None:
+    """The command-line tool a GDAL-provider algorithm wraps (``gdalbuildvrt``), if any."""
+    fn = getattr(alg, "commandName", None)
+    try:
+        name = fn() if callable(fn) else None
+    except (TypeError, RuntimeError):
+        return None
+    return str(name) if name else None
+
+
+def _help_url(alg: Any) -> str | None:
+    url = alg.helpUrl() if hasattr(alg, "helpUrl") else ""
+    if url:
+        return str(url)
+    cmd = _command(alg)
+    if cmd and alg.id().startswith("gdal:"):
+        return f"https://gdal.org/en/stable/programs/{cmd}.html"
+    return None
+
+
+def _summary(alg: Any) -> str:
+    text = _plain(alg.shortDescription() or "").split("\n", 1)[0][:200]
+    if text:
+        return text
+    cmd = _command(alg)
+    return f"Runs the GDAL command {cmd}." if cmd and alg.id().startswith("gdal:") else ""
+
+
+def _algorithm_help(alg: Any) -> str:
+    text = _plain(alg.shortHelpString() or alg.shortDescription() or "")[:3000]
+    if text:
+        return text
+    cmd, url = _command(alg), _help_url(alg)
+    parts = [f"{alg.displayName()} ({alg.group()})."]
+    if cmd:
+        parts.append(f"Wraps the command-line tool {cmd}; parameters map to its options.")
+    if url:
+        parts.append(f"Documentation: {url}")
+    return " ".join(parts)
 
 
 def _score(alg: Any, words: list[str]) -> float:
@@ -325,6 +372,11 @@ def _score(alg: Any, words: list[str]) -> float:
         "tags": (" ".join(alg.tags()).lower(), 2.0),
         "group": (alg.group().lower(), 1.0),
         "desc": ((alg.shortDescription() or "").lower(), 1.0),
+        "outputs": (
+            " ".join(f"{o.name()} {o.description()}" for o in alg.outputDefinitions()).lower(),
+            1.5,
+        ),
+        "params": (" ".join(p.description() for p in alg.parameterDefinitions()).lower(), 0.5),
     }
     score = 0.0
     for word in words:
@@ -396,6 +448,8 @@ def _enum_value(param: Any, info: ParameterInfo, value: Any) -> Any:
 def _pre_run_warnings(
     alg: Any,
     infos: list[ParameterInfo],
+    *,
+    given: dict[str, Any],
     values: dict[str, Any],
     layers: dict[str, Any],
     result: ToolResult[Any],
@@ -416,6 +470,16 @@ def _pre_run_warnings(
                 f"(about {abs(value) * 111:.0f} km at the equator), not metres. Reproject the "
                 "layer to a metric CRS first.",
                 Severity.CRITICAL if abs(value) >= 1 else Severity.WARNING,
+                parameter=info.name,
+            )
+
+    for info in infos:
+        if info.caution and info.name not in given:
+            severity = RISKY_DEFAULTS[(alg.id(), info.name)][0]
+            result.warn(
+                "risky_default",
+                f"{info.name} was left at its default ({info.default!r}). {info.caution}",
+                Severity(severity),
                 parameter=info.name,
             )
 
@@ -544,11 +608,23 @@ def _collect_outputs(
             check_file_output(name, value)
         summaries[name] = summary
     for summary, layer in to_add:  # only after every output passed its checks
+        layer.setName(_unique_name(project, layer.name()))
         project.addMapLayer(layer)
         summary.layer_id, summary.layer_name = layer.id(), layer.name()
     if to_add:
         project.setDirty(True)
     return summaries
+
+
+def _unique_name(project: Any, name: str) -> str:
+    """``name``, or ``name_2``, ``name_3``... so layers stay addressable by name."""
+    taken = {lyr.name() for lyr in project.mapLayers().values()}
+    if name not in taken:
+        return name
+    n = 2
+    while f"{name}_{n}" in taken:
+        n += 1
+    return f"{name}_{n}"
 
 
 def _default_layer_name(alg: Any, out: Any, value: Any, layer_outputs: list[Any]) -> str:

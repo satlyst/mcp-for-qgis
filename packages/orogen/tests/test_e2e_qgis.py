@@ -56,7 +56,7 @@ async def test_stdio_session_with_real_qgis(qgis_python: str, tmp_path: Path) ->
         assert "search_tools" in names and "layers_add" in names
 
         found = await client.call_tool("search_tools", {"query": "load vector file"})
-        assert found.structured_content["tools"][0]["name"] == "layers.add"
+        assert found.structured_content["data"]["tools"][0]["name"] == "layers.add"
 
         added = await client.call_tool("layers_add", {"source": str(points)})
         assert added.is_error is False, text_of(added)

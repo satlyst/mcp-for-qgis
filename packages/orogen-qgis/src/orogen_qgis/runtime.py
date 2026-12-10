@@ -12,6 +12,19 @@ from typing import Any
 from orogen_qgis import __version__
 
 _APP: Any = None
+
+# Cloud-optimised GDAL defaults: without them every /vsicurl/ open lists the remote "folder" and
+# small range requests are not merged. Measured 4-7x faster remote reads. Users' values win.
+GDAL_DEFAULTS = {
+    "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
+    "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.tiff,.vrt,.jp2,.json,.xml,.nc,.zarr,.gpkg,.fgb,"
+    ".parquet,.laz,.las,.copc.laz,.pmtiles,.geojson,.ovr,.msk",
+    "GDAL_HTTP_MULTIPLEX": "YES",
+    "GDAL_HTTP_VERSION": "2",
+    "GDAL_HTTP_MERGE_CONSECUTIVE_RANGES": "YES",
+    "VSI_CACHE": "TRUE",
+    "GDAL_CACHEMAX": "512",
+}
 _PROCESSING_READY = False
 
 
@@ -25,6 +38,8 @@ def start_qgis() -> Any:
     if _APP is not None:
         return _APP
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    for key, value in GDAL_DEFAULTS.items():
+        os.environ.setdefault(key, value)
     from qgis.core import QgsApplication
 
     prefix = os.environ.get("QGIS_PREFIX_PATH")

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from orogen_protocol import ToolError
-from orogen_qgis.paths import existing_file, writable_target
+from orogen_qgis.paths import existing_file, is_remote, writable_target
 
 TEMPORARY_OUTPUT = "TEMPORARY_OUTPUT"
 
@@ -77,6 +77,8 @@ class ParameterInfo:
         units: Units of a distance/area, or how they are determined.
         parent: Parameter this one depends on (the layer a field or distance belongs to).
         is_output: An output destination (file path or omitted for a temporary output).
+        caution: Why the default is risky, for parameters whose default often gives a wrong
+            result (see :data:`RISKY_DEFAULTS`).
     """
 
     name: str
@@ -90,6 +92,29 @@ class ParameterInfo:
     units: str | None = None
     parent: str | None = None
     is_output: bool = False
+    caution: str | None = None
+
+
+# (algorithm id, parameter) -> (severity when left at its default, explanation).
+# Defaults that silently give the wrong result for the common case (benchmark 01: a "mosaic"
+# that was really a band stack).
+RISKY_DEFAULTS: dict[tuple[str, str], tuple[str, str]] = {
+    ("gdal:buildvirtualraster", "SEPARATE"): (
+        "critical",
+        "SEPARATE defaults to true: each input becomes its own band (a band stack), not a "
+        "mosaic. Pass SEPARATE=false to mosaic tiles into one band.",
+    ),
+    ("gdal:warpreproject", "RESAMPLING"): (
+        "warning",
+        "RESAMPLING defaults to Nearest Neighbour. That is right for categories (land cover) but "
+        "makes continuous data (DEMs, reflectance, temperature) blocky; use Bilinear or Cubic.",
+    ),
+    ("gdal:cliprasterbymasklayer", "KEEP_RESOLUTION"): (
+        "warning",
+        "KEEP_RESOLUTION defaults to false, so the output pixel size can change. Pass "
+        "KEEP_RESOLUTION=true to keep the input resolution.",
+    ),
+}
 
 
 def has_flag(param: Any, name: str) -> bool:
@@ -167,7 +192,7 @@ def _units(param: Any) -> str | None:
     return None
 
 
-def describe_parameter(param: Any) -> ParameterInfo:
+def describe_parameter(param: Any, algorithm_id: str = "") -> ParameterInfo:
     """Describe a ``QgsProcessingParameterDefinition``."""
     kind = param_kind(param)
     text = param.description() or param.name()
@@ -197,6 +222,9 @@ def describe_parameter(param: Any) -> ParameterInfo:
     if info.is_output:
         info.optional = True  # omitted outputs become temporary files
     info.default = _normalise_default(param, info)
+    risky = RISKY_DEFAULTS.get((algorithm_id, info.name))
+    if risky is not None:
+        info.caution = risky[1]
     return info
 
 
@@ -331,6 +359,8 @@ def parameter_schema(param: Any, info: ParameterInfo) -> dict[str, Any]:
     schema["description"] = desc
     if info.default is not None and not info.is_output:
         schema["default"] = info.default
+    if info.caution:
+        schema["description"] = f"{desc}. CAUTION: {info.caution}"
     return schema
 
 
@@ -342,7 +372,7 @@ def algorithm_schema(alg: Any) -> tuple[list[ParameterInfo], dict[str, Any]]:
     for param in alg.parameterDefinitions():
         if is_hidden(param):
             continue
-        info = describe_parameter(param)
+        info = describe_parameter(param, alg.id())
         infos.append(info)
         props[info.name] = parameter_schema(param, info)
         if not info.optional and info.default is None:
@@ -387,6 +417,8 @@ def resolve_layer_value(name: str, value: str) -> Any:
     if layer is not None:
         return layer
     path_part = value.split("|", 1)[0]
+    if is_remote(path_part):
+        return value  # URLs and /vsicurl/-style paths cannot be checked on disk
     if _looks_like_path(path_part):
         existing_file(path_part, f"input for {name}")
         return value

@@ -5,7 +5,8 @@
 Rules (ADR-0011, ADR-0012):
 
 * orogen_protocol (MIT): standard library only. It is vendored into the QGIS plugin.
-* orogen_qgis (GPL): standard library, QGIS (qgis, processing, osgeo) and orogen_protocol.
+* orogen_qgis (GPL): standard library, QGIS (qgis, processing, osgeo), numpy (BSD; ships with
+  every QGIS install and backs GDAL's array API) and orogen_protocol.
   No third-party packages: it runs inside QGIS's own Python.
 * orogen (proprietary): anything permissively licensed, but never QGIS, Qt or orogen_qgis.
   It must not even import them in tests: talking to QGIS happens over the host protocol only.
@@ -21,7 +22,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 STDLIB = set(sys.stdlib_module_names)
-QGIS_SIDE = {"qgis", "processing", "osgeo", "PyQt5", "PyQt6", "sip"}
+QGIS_SIDE = {"qgis", "processing", "osgeo", "PyQt5", "PyQt6", "sip", "numpy"}
 
 RULES: dict[str, tuple[set[str] | None, set[str]]] = {
     # package dir: (allowed top-level modules besides stdlib, or None = any; forbidden modules)

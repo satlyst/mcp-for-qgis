@@ -271,10 +271,10 @@ def _describe(spec: Any) -> dict[str, Any]:
     return out
 
 
-def _ok(text: str, structured: dict[str, Any]) -> types.CallToolResult:
-    return types.CallToolResult(
-        content=[types.TextContent(text=text)], structured_content=structured
-    )
+def _ok(text: str, data: dict[str, Any]) -> types.CallToolResult:
+    """Meta-tool result in the same envelope as every other tool (ADR-0013)."""
+    envelope = {"is_error": False, "data": data, "warnings": [], "complete": True}
+    return types.CallToolResult(content=[types.TextContent(text=text)], structured_content=envelope)
 
 
 __all__ = [

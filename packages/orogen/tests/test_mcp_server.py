@@ -53,17 +53,17 @@ async def test_meta_tools(app: OrogenApp) -> None:
     async with Client(build_server(app)) as client:
         listed = await client.call_tool("list_toolsets", {})
         assert "- demo (" in text_of(listed)
-        assert listed.structured_content["toolsets"][0]["name"] == "demo"
+        assert listed.structured_content["data"]["toolsets"][0]["name"] == "demo"
 
         found = await client.call_tool("search_tools", {"query": "add layer file"})
-        assert found.structured_content["tools"][0]["name"] == "layers.add"
+        assert found.structured_content["data"]["tools"][0]["name"] == "layers.add"
         none = await client.call_tool("search_tools", {"query": "qqqq"})
         assert "No tools match" in text_of(none)
 
         described = await client.call_tool(
             "describe_tools", {"names": ["layers_add", "nope"], "toolset": "demo"}
         )
-        payload = described.structured_content
+        payload = described.structured_content["data"]
         names = [t["name"] for t in payload["tools"]]
         assert "layers.add" in names and "demo.slope" in names
         add = next(t for t in payload["tools"] if t["name"] == "layers.add")

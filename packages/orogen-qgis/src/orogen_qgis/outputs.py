@@ -128,10 +128,17 @@ def summarise_layer(summary: OutputSummary, layer: Any, result: ToolResult[Any])
             summary.pixel_size = layer.rasterUnitsPerPixelX()
         summary.bands = band_stats(layer)
         if summary.bands and all(b.valid_pixels == 0 for b in summary.bands):
+            sampled = any(b.sampled for b in summary.bands)
+            what = (
+                f"no valid pixel in a sample of {RASTER_STATS_SAMPLE:,}: it is empty or nearly "
+                "empty"
+                if sampled
+                else "only no-data pixels"
+            )
             result.warn(
                 "all_nodata",
-                f"Output {summary.name} contains only no-data pixels. The inputs probably do "
-                "not overlap, or a CRS or extent is wrong.",
+                f"Output {summary.name} has {what}. The inputs may not overlap, a CRS or "
+                "extent may be wrong, or (for a catchment) the outlet is off the stream.",
                 Severity.CRITICAL,
                 output=summary.name,
             )
@@ -210,3 +217,88 @@ def check_value_ranges(
             output=out_name,
             mean=band.mean,
         )
+
+
+# --- hydrology checks (real-data test on the Mandakini catchment, 2026-12-10) ------------
+
+# algorithm id -> outputs that are catchment masks (non-zero, non-no-data cells = catchment)
+CATCHMENT_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "grass:r.water.outlet": ("output",),
+    "grass:r.watershed": ("basin", "half_basin"),
+}
+MIN_CATCHMENT_CELLS = 100
+
+
+def _read_band(path: str) -> Any:
+    """Whole first band as a masked numpy array, or ``None`` if it cannot be read."""
+    try:
+        import numpy as np
+        from osgeo import gdal
+    except ImportError:  # pragma: no cover - GDAL's numpy bindings missing
+        return None
+    ds = gdal.Open(path)
+    if ds is None:
+        return None
+    band = ds.GetRasterBand(1)
+    data = band.ReadAsArray()
+    nodata = band.GetNoDataValue()
+    mask = ~np.isfinite(data) if data.dtype.kind == "f" else np.zeros(data.shape, bool)
+    if nodata is not None:
+        mask |= data == nodata
+    return np.ma.masked_array(data, mask=mask)  # type: ignore[no-untyped-call]
+
+
+def check_hydrology(
+    algorithm: str, summaries: dict[str, OutputSummary], result: ToolResult[Any]
+) -> None:
+    """Catch the silent hydrology failures: truncated catchments and outlets off the stream."""
+    for name in CATCHMENT_OUTPUTS.get(algorithm, ()):
+        summary = summaries.get(name)
+        if summary is None or not isinstance(summary.value, str):
+            continue
+        data = _read_band(summary.value)
+        if data is None:
+            continue
+        inside = data.filled(0) != 0
+        cells = int(inside.sum())
+        if algorithm == "grass:r.water.outlet" and cells < MIN_CATCHMENT_CELLS:
+            result.warn(
+                "tiny_catchment",
+                f"The catchment has only {cells} cell(s). The outlet is almost certainly not on "
+                "the stream: snap it to the cell with the highest flow accumulation within a few "
+                "hundred metres (and check it is the intended river, not a neighbour at a "
+                "confluence), then run again.",
+                Severity.CRITICAL,
+                output=name,
+                cells=cells,
+            )
+            continue
+        edges = {
+            "north": int(inside[0, :].sum()),
+            "south": int(inside[-1, :].sum()),
+            "west": int(inside[:, 0].sum()),
+            "east": int(inside[:, -1].sum()),
+        }
+        touching = {side: n for side, n in edges.items() if n}
+        if touching:
+            sides = ", ".join(f"{side} ({n} cells)" for side, n in touching.items())
+            result.warn(
+                "catchment_truncated",
+                f"The catchment reaches the edge of the input raster on the {sides}. It "
+                "continues beyond the DEM, so its area and statistics are too small. Extend the "
+                "DEM well past the watershed divide on those sides and run again.",
+                Severity.CRITICAL,
+                output=name,
+                edges=touching,
+            )
+    if algorithm == "grass:r.watershed":
+        acc = summaries.get("accumulation")
+        if acc is not None and acc.bands and acc.bands[0].min is not None and acc.bands[0].min < 0:
+            result.warn(
+                "flow_from_outside",
+                "Flow accumulation has negative values: those cells receive water from outside "
+                "the DEM (GRASS marks them negative). Any catchment that includes them is "
+                "incomplete; extend the DEM beyond the divide.",
+                Severity.WARNING,
+                output="accumulation",
+            )
