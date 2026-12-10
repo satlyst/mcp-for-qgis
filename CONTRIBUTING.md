@@ -1,0 +1,57 @@
+# Contributing to Orogen
+
+## Before you start
+
+- Orogen is **commercial software with open-source parts** ([ADR-0011](docs/adr/0011-licensing-open-core.md)).
+  Contributors from outside Satlyst must sign the Satlyst Contributor Licence Agreement (CLA, to be
+  drafted by counsel) before a contribution can be merged. Satlyst staff and contractors are
+  covered by their agreements.
+- **Write everything from scratch.** Do not copy code from other MCP servers (most are GPL) or
+  from Epic's Unreal Engine sources (EULA). Reading them for ideas is fine; copying is not.
+
+## Setup
+
+```bash
+scripts/dev/setup.sh
+uv run pre-commit install --hook-type pre-commit --hook-type commit-msg
+```
+
+You need QGIS 3.40+ installed (its Python provides PyQGIS). On Ubuntu see
+`scripts/dev/install-qgis-ubuntu.sh`; or use the Docker image in `docker/`.
+
+## Everyday commands
+
+| Task | Command |
+|---|---|
+| All tests | `uv run pytest` |
+| Unit tests only (no QGIS) | `uv run pytest -m "not qgis"` |
+| Lint + format | `uv run ruff check --fix . && uv run ruff format .` |
+| Types | `uv run mypy packages/orogen-protocol/src packages/orogen/src packages/orogen-qgis/src` |
+| Licence boundary | `uv run python scripts/ci/check_boundaries.py` |
+| Check QGIS setup | `uv run orogen doctor` |
+
+## Rules the CI enforces
+
+1. **Licence boundary.** `packages/orogen` never imports `qgis`, Qt, `osgeo` or `orogen_qgis`.
+   `orogen_protocol` imports only the standard library. `orogen_qgis` imports only the standard
+   library, QGIS and `orogen_protocol`.
+2. **No copyleft dependencies** in the server (`scripts/ci/check_licenses.py`).
+3. **SPDX header** for the package's licence at the top of every Python file.
+4. **Strict typing** (`mypy --strict`), ruff lint and format.
+5. **Coverage** of at least 85 % for the protocol and server packages.
+6. **Conventional Commits** with a DCO sign-off: `feat(layers): add point clouds` + `git commit -s`.
+
+## Writing a tool
+
+- Put it in a `Toolset` in `packages/orogen-qgis/src/orogen_qgis/toolsets/`, typed, with a
+  Google-style docstring (the schema and description are generated from both).
+- Set `read_only` / `destructive` / `idempotent` / `open_world` honestly.
+- **Check inputs before changing anything** (paths, CRS, overwrite).
+- **State units** in results and **attach warnings** for known traps (`ToolResult.warn`). Use
+  `critical` when the result is probably wrong.
+- Add unit tests and a QGIS integration test with a small synthetic dataset.
+
+## Releases
+
+Release notes and version bumps come from Conventional Commits via release-please. Versions follow
+SemVer; the tool API is unstable before 1.0.

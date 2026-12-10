@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONNOUSERSITE: "1"
+  UV_FROZEN: "1"
+
+jobs:
+  checks:
+    name: Lint, types, boundaries, unit tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - run: uv sync
+      - name: ruff
+        run: |
+          uv run ruff format --check .
+          uv run ruff check .
+      - name: mypy (strict)
+        run: uv run mypy packages/orogen-protocol/src packages/orogen/src packages/orogen-qgis/src
+      - name: Licence boundary (imports)
+        run: uv run python scripts/ci/check_boundaries.py
+      - name: SPDX headers
+        run: uv run python scripts/ci/check_spdx.py
+      - name: Dependency licences (no copyleft in the server)
+        run: uv run python scripts/ci/check_licenses.py
+      - name: Unit tests (no QGIS) with coverage gate
+        run: >
+          uv run pytest -m "not qgis"
+          --cov=orogen_protocol --cov=orogen --cov-report=xml --cov-report=term
+          --cov-fail-under=85
+      - uses: actions/upload-artifact@v4
+        if: matrix.python == '3.12'
+        with:
+          name: coverage-unit
+          path: coverage.xml
+
+  qgis:
+    name: Integration (QGIS ${{ matrix.qgis }})
+    runs-on: ubuntu-latest
+    needs: checks
+    strategy:
+      fail-fast: false
+      matrix:
+        # Support matrix (ADR-0002): oldest supported LTR, current LTR, newest release.
+        qgis: ["3.40", "3.44", "latest"]
+    container:
+      image: qgis/qgis:${{ matrix.qgis }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      XDG_RUNTIME_DIR: /tmp/runtime-root
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Venv on QGIS's Python (PyQGIS visible)
+        run: |
+          uv venv --python /usr/bin/python3 --system-site-packages .venv
+          uv sync
+      - name: QGIS integration + end-to-end tests
+        run: uv run pytest -m qgis --cov --cov-report=term
+
+  signoff:
+    name: Conventional commits + DCO sign-off
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: python3 scripts/ci/check_commit_msg.py --range "origin/${{ github.base_ref }}..HEAD"

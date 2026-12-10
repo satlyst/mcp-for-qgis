@@ -1,0 +1,275 @@
+# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
+# Copyright (c) 2026 Satlyst. All rights reserved.
+"""MCP adapter: exposes the Orogen catalogue through the official ``mcp`` SDK (low-level API).
+
+Two surfaces (ADR-0007):
+
+* **progressive** (default): a few meta-tools (``list_toolsets``, ``search_tools``,
+  ``describe_tools``, ``call_tool``) plus a handful of high-frequency tools. Schemas are fetched
+  on demand, so the client's context stays small however many tools exist.
+* **eager**: every tool is listed directly, for clients that prefer that.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from typing import Any, Literal
+
+import mcp_types as types
+from mcp.server.lowlevel import NotificationOptions, Server
+
+from orogen import __version__
+from orogen.app import OrogenApp
+from orogen.catalog import mcp_name
+from orogen.results import error_result, render_text, to_call_result
+
+Mode = Literal["progressive", "eager"]
+
+#: Tools listed directly in progressive mode because nearly every session needs them.
+DEFAULT_DIRECT = ("project.info", "layers.list", "layers.info", "layers.add")
+
+INSTRUCTIONS = """\
+Orogen drives QGIS for real GIS work: loading data, analysis, checking results, maps.
+
+How to work:
+1. Find tools with search_tools (keywords) or list_toolsets; then describe_tools to read the
+   exact schema before calling a tool you have not used yet in this session.
+2. Run tools with call_tool (or directly, if the tool is listed).
+3. Read WARNINGS at the top of every result before using it. Severity "critical" means the
+   result is probably wrong (e.g. degrees used as metres) - fix the cause, do not report it.
+4. Results state units (CRS units, raster scale/offset). Never assume metres.
+5. Paths must be absolute. Tools refuse to overwrite files or drop unsaved work unless told to.
+"""
+
+
+def _annotations(read_only: bool, destructive: bool, idempotent: bool, open_world: bool,
+                 title: str | None = None) -> types.ToolAnnotations:  # fmt: skip
+    return types.ToolAnnotations(
+        title=title,
+        read_only_hint=read_only,
+        destructive_hint=destructive and not read_only,
+        idempotent_hint=idempotent,
+        open_world_hint=open_world,
+    )
+
+
+META_TOOLS: tuple[types.Tool, ...] = (
+    types.Tool(
+        name="list_toolsets",
+        description="List Orogen's toolsets (groups of GIS tools) with one-line descriptions.",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        annotations=_annotations(True, False, True, False, "List toolsets"),
+    ),
+    types.Tool(
+        name="search_tools",
+        description="Find tools by keywords (e.g. 'add raster', 'project crs'). Returns names "
+        "and one-line summaries; then call describe_tools for full schemas.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Keywords describing the task."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        annotations=_annotations(True, False, True, False, "Search tools"),
+    ),
+    types.Tool(
+        name="describe_tools",
+        description="Full descriptions and JSON Schemas for tools, by name and/or a whole "
+        "toolset. Accepts qualified (layers.add) or MCP (layers_add) names.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "names": {"type": "array", "items": {"type": "string"}, "default": []},
+                "toolset": {"type": ["string", "null"], "default": None},
+            },
+            "additionalProperties": False,
+        },
+        annotations=_annotations(True, False, True, False, "Describe tools"),
+    ),
+    types.Tool(
+        name="call_tool",
+        description="Run any Orogen tool by name with its arguments object. Use describe_tools "
+        "first to get the schema. Check the tool's annotations: some change data.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Tool name, e.g. layers.add"},
+                "arguments": {"type": "object", "default": {}},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        annotations=_annotations(False, True, False, False, "Call a tool"),
+    ),
+)
+_META_NAMES = {t.name for t in META_TOOLS}
+
+
+def build_server(
+    app: OrogenApp, *, mode: Mode = "progressive", direct: Iterable[str] = DEFAULT_DIRECT
+) -> Server[Any]:
+    """Create the MCP server for ``app``."""
+    direct_set = set(direct)
+
+    def listed_specs() -> list[Any]:
+        specs = app.catalog.specs()
+        if mode == "eager":
+            return specs
+        return [s for s in specs if s.qualified_name in direct_set]
+
+    def to_mcp_tool(spec: Any) -> types.Tool:
+        return types.Tool(
+            name=mcp_name(spec.qualified_name),
+            title=spec.title,
+            description=spec.description,
+            input_schema=spec.input_schema,
+            annotations=_annotations(
+                spec.read_only, spec.destructive, spec.idempotent, spec.open_world, spec.title
+            ),
+        )
+
+    async def on_list_tools(
+        _ctx: Any, _params: types.PaginatedRequestParams | None
+    ) -> types.ListToolsResult:
+        return types.ListToolsResult(tools=[*META_TOOLS, *(to_mcp_tool(s) for s in listed_specs())])
+
+    async def on_call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+        args = dict(params.arguments or {})
+        if params.name in _META_NAMES:
+            return await _call_meta(app, params.name, args)
+        return to_call_result(await app.call(params.name, args))
+
+    return Server(
+        "orogen",
+        version=__version__,
+        title="Orogen for QGIS",
+        description="Lets AI agents do real GIS work in QGIS.",
+        instructions=INSTRUCTIONS,
+        on_list_tools=on_list_tools,
+        on_call_tool=on_call_tool,
+    )
+
+
+def initialization_options(server: Server[Any]) -> Any:
+    """Initialization options advertising ``tools/list_changed``."""
+    return server.create_initialization_options(NotificationOptions(tools_changed=True))
+
+
+async def _call_meta(app: OrogenApp, name: str, args: dict[str, Any]) -> types.CallToolResult:
+    if name == "call_tool":
+        tool_name = args.get("name")
+        arguments = args.get("arguments") or {}
+        if not isinstance(tool_name, str) or not isinstance(arguments, dict):
+            return to_call_result(
+                error_result(
+                    "invalid_arguments", "call_tool needs 'name' (string) and 'arguments' (object)."
+                )
+            )
+        return to_call_result(await app.call(tool_name, arguments))
+
+    if not len(app.catalog):
+        await app.call("project.info", {})  # triggers a (re)start attempt
+    if not len(app.catalog):
+        return to_call_result(
+            error_result(
+                "host_unavailable",
+                "No tools are available because the QGIS host is not running.",
+                "Run `orogen doctor` in a terminal.",
+                startup_error=app.startup_error,
+            )
+        )
+
+    if name == "list_toolsets":
+        rows = [
+            {"name": ts.name, "tools": len(ts.tools), "description": ts.description}
+            for ts in app.catalog.toolsets()
+        ]
+        text = "\n".join(f"- {r['name']} ({r['tools']} tools): {r['description']}" for r in rows)
+        return _ok(text, {"toolsets": rows})
+
+    if name == "search_tools":
+        query = str(args.get("query", ""))
+        limit = int(args.get("limit", 10))
+        hits = app.catalog.search(query, limit=max(1, min(limit, 50)))
+        rows = [_summary_row(s) for s in hits]
+        if not rows:
+            text = f"No tools match '{query}'. Try other words or list_toolsets."
+        else:
+            text = "\n".join(
+                f"- {r['name']}{' [read-only]' if r['read_only'] else ''}: {r['summary']}"
+                for r in rows
+            )
+        return _ok(text, {"tools": rows})
+
+    # describe_tools
+    names = list(args.get("names") or [])
+    toolset = args.get("toolset")
+    specs: list[Any] = []
+    unknown: list[str] = []
+    if toolset:
+        entry = app.catalog.toolset(str(toolset))
+        if entry is None:
+            known = ", ".join(ts.name for ts in app.catalog.toolsets())
+            return to_call_result(
+                error_result("unknown_toolset", f"No toolset '{toolset}'.", f"Toolsets: {known}")
+            )
+        specs.extend(entry.tools)
+    for n in names:
+        spec = app.catalog.get(str(n))
+        if spec is None:
+            unknown.append(n)
+        elif spec not in specs:
+            specs.append(spec)
+    if not specs and not unknown:
+        return to_call_result(error_result("invalid_arguments", "Give 'names' and/or 'toolset'."))
+    described = [_describe(s) for s in specs]
+    payload: dict[str, Any] = {"tools": described}
+    if unknown:
+        payload["unknown"] = [{"name": u, "did_you_mean": app.catalog.suggest(u)} for u in unknown]
+    return _ok(json.dumps(payload, indent=1), payload)
+
+
+def _summary_row(spec: Any) -> dict[str, Any]:
+    return {
+        "name": spec.qualified_name,
+        "summary": spec.summary,
+        "read_only": spec.read_only,
+        "destructive": spec.destructive and not spec.read_only,
+    }
+
+
+def _describe(spec: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "name": spec.qualified_name,
+        "mcp_name": mcp_name(spec.qualified_name),
+        "description": spec.description,
+        "input_schema": spec.input_schema,
+        "annotations": {
+            "read_only": spec.read_only,
+            "destructive": spec.destructive and not spec.read_only,
+            "idempotent": spec.idempotent,
+            "open_world": spec.open_world,
+        },
+    }
+    if spec.output_schema:
+        out["output_schema"] = spec.output_schema
+    return out
+
+
+def _ok(text: str, structured: dict[str, Any]) -> types.CallToolResult:
+    return types.CallToolResult(
+        content=[types.TextContent(text=text)], structured_content=structured
+    )
+
+
+__all__ = [
+    "DEFAULT_DIRECT",
+    "INSTRUCTIONS",
+    "build_server",
+    "initialization_options",
+    "render_text",
+]

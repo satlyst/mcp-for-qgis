@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytestmark = pytest.mark.qgis
+
+
+def ok(result: dict[str, Any]) -> dict[str, Any]:
+    assert result["is_error"] is False, result
+    return result
+
+
+def codes(result: dict[str, Any]) -> set[str]:
+    return {w["code"] for w in result["warnings"]}
+
+
+def test_every_tool_has_schema_and_docs(registry: Any) -> None:
+    names = {s.qualified_name for s in registry.specs()}
+    assert {"project.info", "project.new", "layers.add", "layers.info", "layers.list"} <= names
+    for spec in registry.specs():
+        assert spec.description
+        assert spec.input_schema["type"] == "object"
+
+
+def test_project_info_empty(registry: Any, project: Any) -> None:
+    data = ok(registry.call("project.info"))["data"]
+    assert data["layer_count"] == 0
+    assert data["file"] is None
+    assert data["crs"]["valid"] in (True, False)
+
+
+def test_add_utm_raster_reports_units(registry: Any, project: Any, data_dir: Path) -> None:
+    res = ok(registry.call("layers.add", {"source": str(data_dir / "dem_utm.tif")}))
+    data = res["data"]
+    assert data["kind"] == "raster"
+    assert data["name"] == "dem_utm"
+    assert data["crs"]["authid"] == "EPSG:32644"
+    assert data["crs"]["units"] == "meters"
+    assert data["crs"]["is_geographic"] is False
+    assert data["width"] == 10 and data["height"] == 8
+    assert data["pixel_size_x"] == pytest.approx(30)
+    assert data["bands"][0]["nodata"] == -9999
+    assert data["bands"][0]["data_type"] == "Float32"
+    assert codes(res) == set()  # nothing to warn about
+
+
+def test_scaled_geographic_raster_warns(registry: Any, project: Any, data_dir: Path) -> None:
+    res = ok(registry.call("layers.add", {"source": str(data_dir / "reflectance_wgs84.tif")}))
+    band = res["data"]["bands"][0]
+    assert band["scale"] == pytest.approx(0.0001)
+    assert band["offset"] == pytest.approx(-0.1)
+    assert {"geographic_crs", "scaled_raster", "no_nodata"} <= codes(res)
+
+
+def test_vector_points(registry: Any, project: Any, data_dir: Path) -> None:
+    res = ok(registry.call("layers.add", {"source": str(data_dir / "points.geojson"), "name": "P"}))
+    data = res["data"]
+    assert data["kind"] == "vector"
+    assert data["feature_count"] == 3
+    assert data["geometry_type"] == "Point"
+    assert [f["name"] for f in data["fields"]] == ["name", "elev"]
+    assert data["extent"]["xmin"] == pytest.approx(78.0)
+    assert "geographic_crs" in codes(res)
+
+
+def test_list_info_remove_and_resolution(registry: Any, project: Any, data_dir: Path) -> None:
+    ok(registry.call("layers.add", {"source": str(data_dir / "points.geojson"), "name": "pts"}))
+    ok(registry.call("layers.add", {"source": str(data_dir / "dem_utm.tif"), "name": "pts"}))
+    listed = ok(registry.call("layers.list"))["data"]
+    assert [x["name"] for x in listed] == ["pts", "pts"]
+    amb = registry.call("layers.info", {"layer": "pts"})
+    assert amb["error"]["code"] == "ambiguous_layer"
+    layer_id = listed[0]["id"]
+    assert ok(registry.call("layers.info", {"layer": layer_id}))["data"]["id"] == layer_id
+    missing = registry.call("layers.info", {"layer": "nope"})
+    assert missing["error"]["code"] == "not_found"
+    assert "pts" in missing["error"]["hint"]
+    removed = ok(registry.call("layers.remove", {"layer": layer_id}))["data"]
+    assert removed["removed_id"] == layer_id
+    assert ok(registry.call("layers.info", {"layer": "PTS"}))["data"]["name"] == "pts"
+
+
+def test_add_errors_are_atomic(registry: Any, project: Any, data_dir: Path) -> None:
+    missing = registry.call("layers.add", {"source": str(data_dir / "nope" / "x.tif")})
+    assert missing["error"]["code"] == "not_found"
+    assert str(data_dir) in missing["error"]["hint"]
+    rel = registry.call("layers.add", {"source": "relative.tif"})
+    assert rel["error"]["code"] == "invalid_argument"
+    junk = registry.call("layers.add", {"source": str(data_dir / "notes.txt"), "kind": "raster"})
+    assert junk["error"]["code"] == "open_failed"
+    assert ok(registry.call("project.info"))["data"]["layer_count"] == 0
+
+
+def test_project_save_new_open_cycle(
+    registry: Any, project: Any, data_dir: Path, tmp_path: Path
+) -> None:
+    ok(registry.call("layers.add", {"source": str(data_dir / "dem_utm.tif")}))
+    assert ok(registry.call("project.info"))["data"]["unsaved_changes"] is True
+    # refusing to drop unsaved work
+    refused = registry.call("project.new", {})
+    assert refused["error"]["code"] == "unsaved_changes"
+    # saving into a missing folder fails before touching the project (benchmark L-01)
+    bad = registry.call("project.save", {"path": str(tmp_path / "missing" / "p.qgz")})
+    assert bad["error"]["code"] == "not_found"
+    assert registry.call("project.save", {})["error"]["code"] == "no_file"
+    wrong_ext = registry.call("project.save", {"path": str(tmp_path / "p.txt")})
+    assert wrong_ext["error"]["code"] == "invalid_argument"
+    target = tmp_path / "p.qgz"
+    saved = ok(registry.call("project.save", {"path": str(target)}))["data"]
+    assert saved["file"] == str(target) and saved["unsaved_changes"] is False
+    assert registry.call("project.save", {"path": str(target)})["is_error"] is False  # same file
+    other = tmp_path / "q.qgz"
+    other.write_bytes(b"")
+    clobber = registry.call("project.save", {"path": str(other)})
+    assert clobber["error"]["code"] == "already_exists"
+    ok(registry.call("project.save", {}))
+    fresh = ok(registry.call("project.new", {"crs": "EPSG:32644", "title": "T"}))["data"]
+    assert fresh["layer_count"] == 0 and fresh["crs"]["authid"] == "EPSG:32644"
+    assert fresh["title"] == "T"
+    opened = ok(registry.call("project.open", {"path": str(target)}))
+    assert opened["data"]["layer_count"] == 1
+    assert registry.call("project.open", {"path": str(data_dir / "notes.txt")})["is_error"]
+
+
+def test_crs_tools(registry: Any, project: Any) -> None:
+    bad = registry.call("project.new", {"crs": "EPSG:999999"})
+    assert bad["error"]["code"] == "invalid_crs"
+    res = ok(registry.call("project.set_crs", {"crs": "EPSG:4326"}))
+    assert res["data"]["crs"]["is_geographic"] is True
+    assert "geographic_crs" in codes(res)
+    feet = ok(registry.call("project.set_crs", {"crs": "EPSG:2263"}))  # NY State Plane, US feet
+    assert "non_metric_units" in codes(feet)
+    proj = ok(registry.call("project.set_crs", {"crs": "+proj=utm +zone=44 +datum=WGS84"}))
+    assert proj["data"]["crs"]["units"] == "meters"
+
+
+def test_redact() -> None:
+    from orogen_qgis.describe import redact
+
+    uri = "/vsicurl/https://x.blob/a.tif?st=1&sig=abc%2F123&se=2&api_key=K"
+    assert redact(uri) == "/vsicurl/https://x.blob/a.tif?st=1&sig=REDACTED&se=2&api_key=REDACTED"
+    assert redact("dbname='x' password=hunter2 host=h") == "dbname='x' password=REDACTED host=h"

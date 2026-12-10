@@ -1,0 +1,20 @@
+name: Feature request
+description: A capability Orogen should have.
+labels: [enhancement, triage]
+body:
+  - type: textarea
+    id: task
+    attributes:
+      label: The GIS task you are trying to do
+      description: Describe the real-world job, not the tool you imagine.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What happens today
+  - type: textarea
+    id: done
+    attributes:
+      label: How we would know it works
+      description: A checkable outcome (a number, a file, a map) helps us add it to the eval suite.

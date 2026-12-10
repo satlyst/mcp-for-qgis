@@ -1,0 +1,108 @@
+# Workspace root. Not a package: each distribution lives under packages/.
+[project]
+name = "orogen-workspace"
+version = "0.0.0"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+orogen-protocol = { workspace = true }
+orogen-qgis = { workspace = true }
+orogen = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "orogen-protocol",
+    "orogen-qgis",
+    "orogen",
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "pytest-timeout>=2.3",
+    "anyio>=4.9",
+    "ruff>=0.14",
+    "mypy>=1.18",
+    "pre-commit>=4.0",
+    "packaging>=24",
+]
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["packages/orogen-protocol/src", "packages/orogen-qgis/src", "packages/orogen/src", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F", "I", "B", "UP", "SIM", "C4", "RUF", "PL", "PT", "RET", "TID", "TCH", "S", "N",
+    "D",
+]
+ignore = [
+    "D105", "D107",   # magic methods / __init__ docstrings
+    "D203", "D213",   # use D211 + D212
+    "PLR0913",        # tools legitimately take many arguments
+    "PLR2004",        # magic values in comparisons
+    "S101",           # assert (tests)
+    "TC001", "TC002", "TC003",
+    "PLC0415",        # deliberate lazy imports: QGIS (host) and the MCP SDK (CLI) load on demand
+    "PLR0911",        # many early returns are clearer than nesting (schema mapping, dispatch)
+]
+
+[tool.ruff.lint.pylint]
+max-branches = 20
+max-statements = 60
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["D", "S", "PLR", "N802", "PT018"]
+"scripts/**" = ["D", "S603", "S607", "T201"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.format]
+docstring-code-format = true
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unreachable = true
+mypy_path = ["packages/orogen-protocol/src", "packages/orogen-qgis/src", "packages/orogen/src"]
+explicit_package_bases = true
+
+[[tool.mypy.overrides]]
+# PyQGIS ships no complete type stubs; host code is checked, QGIS calls are untyped.
+module = ["qgis", "qgis.*", "processing", "processing.*", "osgeo", "osgeo.*"]
+ignore_missing_imports = true
+follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+module = ["orogen_qgis.*"]
+disallow_any_unimported = false
+warn_return_any = false
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+minversion = "8.0"
+addopts = "-ra --strict-markers --strict-config"
+testpaths = ["packages/orogen-protocol/tests", "packages/orogen-qgis/tests", "packages/orogen/tests"]
+timeout = 120
+markers = [
+    "qgis: needs a working PyQGIS install (integration test)",
+]
+filterwarnings = ["error::DeprecationWarning:orogen.*", "error::DeprecationWarning:orogen_protocol.*"]
+
+# ---------------------------------------------------------------- coverage
+[tool.coverage.run]
+branch = true
+source = ["orogen_protocol", "orogen", "orogen_qgis"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = ["if TYPE_CHECKING:", "raise NotImplementedError", "@overload", "\\.\\.\\."]

@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
+# Copyright (c) 2026 Satlyst. All rights reserved.
+"""End to end: an MCP client launches ``orogen serve`` over stdio, which runs real QGIS."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mcp import Client, StdioServerParameters
+
+from orogen.discovery import probe
+
+pytestmark = [pytest.mark.anyio, pytest.mark.qgis]
+
+
+@pytest.fixture(scope="module")
+def qgis_python() -> str:
+    result = probe(sys.executable)
+    if not result.ok:
+        pytest.skip("no PyQGIS + orogen-qgis in this interpreter: " + "; ".join(result.problems))
+    return sys.executable
+
+
+def text_of(result: Any) -> str:
+    return "\n".join(c.text for c in result.content if getattr(c, "type", "") == "text")
+
+
+async def test_stdio_session_with_real_qgis(qgis_python: str, tmp_path: Path) -> None:
+    points = tmp_path / "wells.geojson"
+    points.write_text(
+        json.dumps(
+            {
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": {"id": 1},
+                        "geometry": {"type": "Point", "coordinates": [79.5, 30.7]},
+                    }
+                ],
+            }
+        )
+    )
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "orogen", "serve", "--qgis-python", qgis_python, "--log-level", "WARNING"],
+        env={**os.environ, "PYTHONNOUSERSITE": "1"},
+    )
+    async with Client(params) as client:
+        names = [t.name for t in (await client.list_tools()).tools]
+        assert "search_tools" in names and "layers_add" in names
+
+        found = await client.call_tool("search_tools", {"query": "load vector file"})
+        assert found.structured_content["tools"][0]["name"] == "layers.add"
+
+        added = await client.call_tool("layers_add", {"source": str(points)})
+        assert added.is_error is False, text_of(added)
+        data = added.structured_content["data"]
+        assert data["kind"] == "vector" and data["feature_count"] == 1
+        assert data["crs"]["units"] == "degrees"
+        assert "geographic_crs" in text_of(added)
+
+        info = await client.call_tool("call_tool", {"name": "project.info"})
+        assert info.structured_content["data"]["layer_count"] == 1
+
+        saved = await client.call_tool(
+            "call_tool",
+            {"name": "project.save", "arguments": {"path": str(tmp_path / "nope" / "p.qgz")}},
+        )
+        assert saved.is_error and "does not exist" in text_of(saved)
