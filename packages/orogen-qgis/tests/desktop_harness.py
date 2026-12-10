@@ -25,6 +25,7 @@ import json
 import os
 import sys
 import threading
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ["OROGEN_DESKTOP_AUTOSTART"] = "1"
@@ -111,9 +112,11 @@ def main() -> int:
             setattr(stored, key, value)
         stored.save()
 
-    from orogen_qgis.desktop.plugin import OrogenPlugin
+    # Load through the plugin's real entry point, as QGIS and Plugin Reloader do.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qgis_plugin"))
+    import orogen_desktop
 
-    plugin = OrogenPlugin(iface)
+    plugin = orogen_desktop.classFactory(iface)
     plugin.initGui()
 
     # ---- the "user", scripted by the control file (re-read every 100 ms)
@@ -144,6 +147,7 @@ def main() -> int:
         dialog.findChild(QPushButton, "deny" if approve == "deny" else "allow").click()
 
     def user_actions() -> None:
+        nonlocal plugin
         done = state["done"]
         for action in control().get("actions", []):
             if action["id"] in done:  # type: ignore[operator]
@@ -168,6 +172,14 @@ def main() -> int:
             if line == "unload" and plugin.dock is not None:
                 plugin.unload()
                 print("UNLOADED", flush=True)
+            elif line == "reload":  # what Plugin Reloader does
+                plugin = reload_plugin(plugin)
+                print(f"READY {plugin.server.port} {plugin.server.instance_name}", flush=True)
+            elif line == "docks":
+                from qgis.PyQt.QtWidgets import QDockWidget
+
+                docks = iface.mainWindow().findChildren(QDockWidget, "OrogenDock")
+                print(f"DOCKS {len(docks)}", flush=True)
             elif line == "quit":
                 app.quit()
         state["stdin"] = []
@@ -217,6 +229,17 @@ def main() -> int:
             QTest.mouseClick(port, right, none, to_pixel(*points[-1]))
 
     plugin.registry._toolsets["ask"].started = play
+
+    def reload_plugin(old: object) -> object:
+        old.unload()  # type: ignore[attr-defined]
+        for name in [n for n in sys.modules if n.startswith("orogen_desktop")]:
+            del sys.modules[name]
+        import orogen_desktop as shell
+
+        new = shell.classFactory(iface)
+        new.initGui()
+        new.registry._toolsets["ask"].started = play
+        return new
 
     # ---- lifecycle: "unload" / "quit" on stdin, or stdin closing, handled on the GUI thread
     def watch_stdin() -> None:

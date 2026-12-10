@@ -6,8 +6,9 @@ Rules (ADR-0011, ADR-0012):
 
 * orogen_protocol (MIT): standard library only. It is vendored into the QGIS plugin.
 * orogen_qgis (GPL): standard library, QGIS (qgis, processing, osgeo), numpy (BSD; ships with
-  every QGIS install and backs GDAL's array API) and orogen_protocol.
-  No third-party packages: it runs inside QGIS's own Python.
+  every QGIS install and backs GDAL's array API), orogen_protocol and orogen_desktop (its own
+  QGIS plugin shell, GPL, in qgis_plugin/). No third-party packages: it runs inside QGIS's
+  own Python.
 * orogen (proprietary): anything permissively licensed, but never QGIS, Qt or orogen_qgis.
   It must not even import them in tests: talking to QGIS happens over the host protocol only.
 
@@ -27,8 +28,11 @@ QGIS_SIDE = {"qgis", "processing", "osgeo", "PyQt5", "PyQt6", "sip", "numpy"}
 RULES: dict[str, tuple[set[str] | None, set[str]]] = {
     # package dir: (allowed top-level modules besides stdlib, or None = any; forbidden modules)
     "packages/orogen-protocol": ({"orogen_protocol"}, set()),
-    "packages/orogen-qgis": ({"orogen_qgis", "orogen_protocol", *QGIS_SIDE}, set()),
-    "packages/orogen": (None, {"orogen_qgis", *QGIS_SIDE}),
+    "packages/orogen-qgis": (
+        {"orogen_qgis", "orogen_protocol", "orogen_desktop", *QGIS_SIDE},
+        set(),
+    ),
+    "packages/orogen": (None, {"orogen_qgis", "orogen_desktop", *QGIS_SIDE}),
 }
 TEST_ONLY = {"pytest", "mcp", "anyio"}  # allowed in tests of any package
 

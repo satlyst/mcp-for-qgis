@@ -18,6 +18,11 @@ def classFactory(iface: Any) -> Any:  # noqa: N802 - QGIS plugin API
     lib = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib")
     if os.path.isdir(lib) and lib not in sys.path:
         sys.path.insert(0, lib)
+    # Plugin Reloader drops only this package's modules. The plugin's code lives in
+    # orogen_qgis.desktop, so drop those too, or a reload would keep running the old code.
+    for name in [n for n in sys.modules if n == "orogen_qgis.desktop" or
+                 n.startswith("orogen_qgis.desktop.")]:  # fmt: skip
+        del sys.modules[name]
     from orogen_qgis.desktop.plugin import OrogenPlugin
 
     return OrogenPlugin(iface)
