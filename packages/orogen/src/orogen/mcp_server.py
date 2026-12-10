@@ -64,6 +64,7 @@ How to work:
    when a job succeeds.
 8. Look at your results: map_render returns an image of the layers (current state, no stale
    canvas). Check shapes and alignment by eye before reporting a map-based conclusion.
+   Style with style.vector / style.raster / style.labels; results list the legend classes.
 9. Read data, do not guess it: layers_features (filtered, paged attributes), layers_field_stats,
    raster_sample (values at points), crs_transform and crs_suggest_projected (pick a metric
    CRS before measuring). Coordinates in EPSG:4326 are [longitude, latitude].
