@@ -39,6 +39,11 @@ mesh files, so every count and value is known exactly.
   `readLayerXml`. Two details:
   - Renderer settings must be set first, because the XML re-reads them.
   - The data provider object is replaced, so references to it must be re-fetched.
+  - Result files must be attached through the layer (`addDatasets`), not the provider: the
+    layer keeps the list it re-attaches on reload. With the list in memory and in the XML,
+    **QGIS 3.40 attaches each file twice** (3.44 skips duplicates; found by CI). The tool
+    leaves the list out of the XML it reads back. A test reloads three times, then saves
+    and reopens the project.
 - **PDAL Processing algorithms** (`pdal:*`) need the `pdal_wrench` binary, which is absent
   on this build. The tools do not depend on them.
 

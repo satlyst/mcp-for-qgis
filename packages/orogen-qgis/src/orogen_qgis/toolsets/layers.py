@@ -797,11 +797,14 @@ def _finish_point_cloud(layer: Any, *, index_file: str | None, source: str, path
 
 
 def _attach_datasets(layer: Any, paths: list[str]) -> None:
-    """Attach mesh result files; addDataset only says False, so check the groups appear."""
-    dp = layer.dataProvider()
+    """Attach mesh result files; addDatasets only says False, so check the groups appear.
+
+    Through the layer, not the provider: the layer keeps the list of result files, which
+    it needs to re-attach them when it reloads (mesh.show, project save and load).
+    """
     for path in paths:
-        before = dp.datasetGroupCount()
-        if not dp.addDataset(path) or dp.datasetGroupCount() == before:
+        before = layer.datasetGroupCount()
+        if not layer.addDatasets(path) or layer.datasetGroupCount() == before:
             raise ToolError(
                 f"QGIS could not attach '{path}' to the mesh.",
                 code="dataset_failed",

@@ -319,9 +319,20 @@ def test_mesh_show_changes_what_renders(
     dry, wet = colours(0.0), colours(1.5)
     assert dry[0] == dry[1]  # depth 0 everywhere at t = 0
     assert wet[0] != wet[1] and wet != dry  # 1-6 m gradient at t = 1.5
+    assert colours(0.0) == dry  # third reload: QGIS 3.40 attached result files twice
     info = ok(registry.call("layers.info", {"layer": "m"}))
     assert info["mesh"]["shown_scalar"] == "Depth"
-    assert info["mesh"]["datasets"][1]["steps"] == 2  # result file still attached
+    assert [g["name"] for g in info["mesh"]["datasets"]] == ["Bed Elevation", "Depth"]
+
+    from qgis.core import QgsProject
+
+    proj = QgsProject.instance()
+    assert proj.write(str(tmp_path / "p.qgz"))
+    proj.clear()
+    assert proj.read(str(tmp_path / "p.qgz"))
+    info = ok(registry.call("layers.info", {"layer": "m"}))
+    assert [g["name"] for g in info["mesh"]["datasets"]] == ["Bed Elevation", "Depth"]
+    assert info["mesh"]["shown_scalar"] == "Depth"  # saved with the project
 
 
 # ----------------------------------------------------------------------------------------
