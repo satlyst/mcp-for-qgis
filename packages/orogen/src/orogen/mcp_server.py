@@ -74,7 +74,13 @@ How to work:
 11. Maps for people: layout.create_map builds a whole page (title, map, legend, scale bar,
    north arrow, credits) in one call; layout.export writes PDF/PNG/SVG and returns a preview
    image - look at it before handing the map over.
-12. If tools fail in ways that look environmental (missing algorithms, import errors, remote
+12. Hydrology: use the orogen:hydro_* algorithms (processing_search "watershed", "strahler",
+   "HAND"). orogen:hydro_basin_analysis does DEM -> catchment, streams with Strahler order,
+   longest flow path and morphometry in one run; the D8 raster from orogen:hydro_flow feeds
+   every other step. Extend the DEM past the divides. Snap outlets with SNAP_MODE
+   expected_area (known gauge area) or nearest_stream near confluences, and heed
+   outlet_near_confluence and catchment_contaminated warnings. Thresholds are in km².
+13. If tools fail in ways that look environmental (missing algorithms, import errors, remote
    reads failing), call system.diagnose (network=true for remote reads) and report its fixes.
 """
 

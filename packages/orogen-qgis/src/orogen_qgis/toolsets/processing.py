@@ -28,6 +28,7 @@ from orogen_qgis.outputs import (
     LAYER_OUTPUT_TYPES,
     TERRAIN_ALGORITHMS,
     OutputSummary,
+    apply_orogen_report,
     check_file_output,
     check_hydrology,
     check_output_extent,
@@ -414,6 +415,7 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
         check_value_ranges(alg.id(), parameters, summaries, result)
         check_output_extent(_input_layers(infos, values, context), summaries, result)
         check_hydrology(alg.id(), summaries, result)
+        apply_orogen_report(alg.id(), summaries, result)
         result.data = RunResult(
             alg.id(), list(summaries.values()), elapsed, [redact(line) for line in log]
         )
