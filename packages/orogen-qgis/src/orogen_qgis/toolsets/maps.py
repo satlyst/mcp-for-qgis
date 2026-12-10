@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from orogen_protocol import Image, Severity, ToolError, ToolResult, Toolset, tool
+from orogen_qgis.compat import enum
 from orogen_qgis.describe import Extent, crs_info, extent_of
 from orogen_qgis.paths import writable_target
 from orogen_qgis.toolsets.layers import resolve_layer
@@ -336,7 +337,12 @@ def _scaled(image: Any, side: int) -> Any:
 
     if max(image.width(), image.height()) <= side:
         return image
-    return image.scaled(side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    return image.scaled(
+        side,
+        side,
+        enum(Qt, "AspectRatioMode", "KeepAspectRatio"),
+        enum(Qt, "TransformationMode", "SmoothTransformation"),
+    )
 
 
 def _encode(image: Any, image_format: str) -> bytes:
@@ -344,7 +350,7 @@ def _encode(image: Any, image_format: str) -> bytes:
 
     data = QByteArray()
     buf = QBuffer(data)
-    buf.open(QIODevice.WriteOnly)
+    buf.open(enum(QIODevice, "OpenModeFlag", "WriteOnly"))
     if image_format == "jpeg":
         image.save(buf, "JPG", 85)
     else:
