@@ -51,7 +51,11 @@ def test_remote_inputs_are_not_checked_on_disk(qgis_app: Any) -> None:
 
 
 def test_risky_default_is_flagged(registry: Any, project: Any, data_dir: Path) -> None:
-    desc = ok(registry.call("processing.describe", {"algorithm": "gdal:buildvirtualraster"}))
+    desc = ok(
+        registry.call(
+            "processing.describe", {"algorithm": "gdal:buildvirtualraster", "schema": True}
+        )
+    )
     sep = next(p for p in desc["data"]["parameters"] if p["name"] == "SEPARATE")
     assert "band stack" in sep["caution"]
     assert "CAUTION" in desc["data"]["input_schema"]["properties"]["SEPARATE"]["description"]

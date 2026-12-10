@@ -121,6 +121,11 @@ META_TOOLS: tuple[types.Tool, ...] = (
             "properties": {
                 "names": {"type": "array", "items": {"type": "string"}, "default": []},
                 "toolset": {"type": ["string", "null"], "default": None},
+                "output_schema": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Also return each tool's output schema (long).",
+                },
             },
             "additionalProperties": False,
         },
@@ -298,7 +303,7 @@ async def _call_meta(
             specs.append(spec)
     if not specs and not unknown:
         return to_call_result(error_result("invalid_arguments", "Give 'names' and/or 'toolset'."))
-    described = [_describe(s) for s in specs]
+    described = [_describe(s, output=bool(args.get("output_schema"))) for s in specs]
     payload: dict[str, Any] = {"tools": described}
     if unknown:
         payload["unknown"] = [{"name": u, "did_you_mean": app.catalog.suggest(u)} for u in unknown]
@@ -314,7 +319,7 @@ def _summary_row(spec: Any) -> dict[str, Any]:
     }
 
 
-def _describe(spec: Any) -> dict[str, Any]:
+def _describe(spec: Any, *, output: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = {
         "name": spec.qualified_name,
         "mcp_name": mcp_name(spec.qualified_name),
@@ -327,7 +332,7 @@ def _describe(spec: Any) -> dict[str, Any]:
             "open_world": spec.open_world,
         },
     }
-    if spec.output_schema:
+    if output and spec.output_schema:
         out["output_schema"] = spec.output_schema
     return out
 

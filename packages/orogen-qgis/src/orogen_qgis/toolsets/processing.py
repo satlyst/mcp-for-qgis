@@ -10,6 +10,7 @@ measures every output afterwards.
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import re
 import time
@@ -89,9 +90,11 @@ class AlgorithmInfo:
         provider: Provider id (``native``, ``gdal``, ``grass``, ...).
         group: Toolbox group.
         description: Help text.
-        parameters: Parameters with types, options, units and defaults.
+        parameters: Parameters with types, options, units and defaults (fields that are empty,
+            false or null are left out).
         outputs: What the algorithm produces.
-        input_schema: JSON Schema that ``processing.run``'s ``parameters`` must satisfy.
+        input_schema: JSON Schema that ``processing.run``'s ``parameters`` must satisfy (only
+            with ``schema=true``).
         help_url: Full documentation, when known.
     """
 
@@ -100,9 +103,9 @@ class AlgorithmInfo:
     provider: str
     group: str
     description: str
-    parameters: list[ParameterInfo]
+    parameters: list[dict[str, Any]]
     outputs: list[OutputInfo]
-    input_schema: dict[str, Any]
+    input_schema: dict[str, Any] | None = None
     help_url: str | None = None
 
 
@@ -265,16 +268,16 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
         return [s for _, s in scored[: max(1, min(limit, 100))]]
 
     @tool(read_only=True, idempotent=True)
-    def describe(self, algorithm: str) -> ToolResult[AlgorithmInfo]:
+    def describe(self, algorithm: str, *, schema: bool = False) -> ToolResult[AlgorithmInfo]:
         """Describe an algorithm: parameters with types, enum options, units and defaults.
-
-        The returned ``input_schema`` is exactly what ``processing.run`` validates against.
 
         Args:
             algorithm: Algorithm id such as ``native:buffer``, or a bare name if unique.
+            schema: Also return ``input_schema``, the exact JSON Schema ``processing.run``
+                validates against (it repeats the parameter list, so it is off by default).
         """
         alg = find_algorithm(algorithm)
-        params, schema = algorithm_schema(alg)
+        params, json_schema = algorithm_schema(alg)
         info = AlgorithmInfo(
             id=alg.id(),
             name=alg.displayName(),
@@ -282,11 +285,11 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
             group=alg.group(),
             description=_algorithm_help(alg),
             help_url=_help_url(alg),
-            parameters=params,
+            parameters=[_compact(p) for p in params],
             outputs=[
                 OutputInfo(o.name(), o.type(), o.description()) for o in alg.outputDefinitions()
             ],
-            input_schema=schema,
+            input_schema=json_schema if schema else None,
         )
         result: ToolResult[AlgorithmInfo] = ToolResult(data=info)
         if _is_deprecated(alg):
@@ -384,7 +387,7 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
         started = time.monotonic()
         outputs, ran = alg.run(values, context, feedback)
         elapsed = round(time.monotonic() - started, 3)
-        log = list(feedback.orogen_lines)[-LOG_TAIL:]
+        log = clean_log(feedback.orogen_lines)[-LOG_TAIL:]
         if not ran or feedback.isCanceled():
             raise ToolError(
                 f"{alg.id()} failed"
@@ -395,14 +398,19 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
                 details={"log": [redact(line) for line in log]},
             )
 
-        summaries = _collect_outputs(
-            alg,
-            outputs or {},
-            context,
-            result,
-            add_to_project=add_to_project,
-            names=output_names or {},
-        )
+        try:
+            summaries = _collect_outputs(
+                alg,
+                outputs or {},
+                context,
+                result,
+                add_to_project=add_to_project,
+                names=output_names or {},
+            )
+        except ToolError as exc:
+            if exc.code == "output_missing":  # the log usually says why
+                exc.details = {**(exc.details or {}), "log": [redact(line) for line in log]}
+            raise
         check_value_ranges(alg.id(), parameters, summaries, result)
         check_output_extent(_input_layers(infos, values, context), summaries, result)
         check_hydrology(alg.id(), summaries, result)
@@ -469,11 +477,16 @@ def _score(alg: Any, words: list[str]) -> float:
         "params": (" ".join(p.description() for p in alg.parameterDefinitions()).lower(), 0.5),
     }
     score = 0.0
+    misses = 0
     for word in words:
         hit = max((w for text, w in fields.values() if word in text), default=0.0)
-        if hit == 0.0:
-            return 0.0  # every word must match somewhere
+        misses += hit == 0.0
         score += hit
+    # Every word must match, except one in a query of three or more ("merge raster virtual"
+    # finds Build virtual raster); a miss halves the score so full matches rank first.
+    if misses > (1 if len(words) >= 3 else 0):
+        return 0.0
+    score *= 0.5**misses
     # An algorithm whose whole name is the query ("slope" -> Slope) beats one that merely
     # mentions it ("DTM filter (slope-based)"); otherwise the more focused (shorter) name wins.
     # Filler words go on both sides, so "reproject a layer" matches "Reproject layer"
@@ -935,3 +948,32 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(k): _jsonable(v) for k, v in value.items()}
     return redact(str(value))
+
+
+def _compact(param: Any) -> dict[str, Any]:
+    """A parameter without its empty, false and null fields (describe output stays short)."""
+    out: dict[str, Any] = {}
+    for f in dataclasses.fields(param):
+        value = getattr(param, f.name)
+        if f.name in ("name", "type", "description", "optional") or value not in (
+            None,
+            [],
+            False,
+            "",
+        ):
+            out[f.name] = [dataclasses.asdict(o) for o in value] if f.name == "options" else value
+    return out
+
+
+_PROGRESS = re.compile(r"^[\d\s.%,:-]*(done\.?)?[\d\s.%-]*$", re.IGNORECASE)
+
+
+def clean_log(lines: Any, width: int = 300) -> list[str]:
+    """Log lines without progress counters ("0..3..6..100", "0.. 1.. 2..") and cut to width."""
+    out = []
+    for line in lines:
+        text = str(line).strip()
+        if not text or _PROGRESS.match(text):
+            continue
+        out.append(text if len(text) <= width else text[:width] + " ...")
+    return out

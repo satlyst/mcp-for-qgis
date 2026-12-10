@@ -84,9 +84,12 @@ def _validate(value: Any, schema: JsonSchema, path: str, errors: list[str]) -> N
         allowed = ", ".join(repr(v) for v in schema["enum"])
         hint = ""
         if isinstance(value, str):
-            close = difflib.get_close_matches(value, [str(v) for v in schema["enum"]], n=1)
+            options = [str(v) for v in schema["enum"]]
+            # "Min" -> Minimum/Minority (abbreviations), before spelling-alike guesses (Median)
+            close = [o for o in options if value and o.lower().startswith(value.lower())]
+            close = close or difflib.get_close_matches(value, options, n=1)
             if close:
-                hint = f" Did you mean {close[0]!r}?"
+                hint = f" Did you mean {' or '.join(repr(c) for c in close[:3])}?"
         errors.append(f"{path}: {_describe(value)} is not one of: {allowed}.{hint}")
         return
 

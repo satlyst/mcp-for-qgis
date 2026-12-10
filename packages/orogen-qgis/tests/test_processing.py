@@ -72,7 +72,9 @@ def test_search_finds_buffer_first(registry: Any) -> None:
 
 
 def test_describe_lists_enum_options_and_units(registry: Any) -> None:
-    data = ok(registry.call("processing.describe", {"algorithm": "native:buffer"}))["data"]
+    data = ok(registry.call("processing.describe", {"algorithm": "native:buffer", "schema": True}))[
+        "data"
+    ]
     params = {p["name"]: p for p in data["parameters"]}
     assert [o["value"] for o in params["END_CAP_STYLE"]["options"]] == ["Round", "Flat", "Square"]
     assert params["END_CAP_STYLE"]["default"] == "Round"

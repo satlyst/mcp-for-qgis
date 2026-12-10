@@ -84,3 +84,12 @@ def test_type_errors() -> None:
     assert validate(100, {"type": "number", "exclusiveMaximum": 100})
     assert validate([], {"type": "array", "minItems": 1})
     assert validate({"x": 1}, {}) == []
+
+
+def test_enum_hint_prefers_abbreviations() -> None:
+    """Benchmark 01 rerun: 'Min' was answered with 'Did you mean Median?'."""
+    schema = {"type": "string", "enum": ["Count", "Median", "Minimum", "Maximum", "Minority"]}
+    (problem,) = validate("Min", schema)
+    assert "Did you mean 'Minimum' or 'Minority'?" in problem
+    (problem,) = validate("Meen", schema)
+    assert "Did you mean 'Median'?" in problem
