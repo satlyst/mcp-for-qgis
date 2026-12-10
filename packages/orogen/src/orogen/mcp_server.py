@@ -27,7 +27,15 @@ from orogen.results import error_result, render_text, to_call_result
 Mode = Literal["progressive", "eager"]
 
 #: Tools listed directly in progressive mode because nearly every session needs them.
-DEFAULT_DIRECT = ("project.info", "layers.list", "layers.info", "layers.add")
+DEFAULT_DIRECT = (
+    "project.info",
+    "layers.list",
+    "layers.info",
+    "layers.add",
+    "processing.search",
+    "processing.describe",
+    "processing.run",
+)
 
 INSTRUCTIONS = """\
 Orogen drives QGIS for real GIS work: loading data, analysis, checking results, maps.
@@ -40,6 +48,9 @@ How to work:
    result is probably wrong (e.g. degrees used as metres) - fix the cause, do not report it.
 4. Results state units (CRS units, raster scale/offset). Never assume metres.
 5. Paths must be absolute. Tools refuse to overwrite files or drop unsaved work unless told to.
+6. For analysis use QGIS Processing: processing_search -> processing_describe (shows enum
+   options, units, defaults) -> processing_run. Pass layers by name and enum options by label.
+   Every output comes back measured (feature counts, raster statistics); check it.
 """
 
 

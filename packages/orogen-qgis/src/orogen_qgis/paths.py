@@ -26,7 +26,7 @@ def existing_file(path: str, what: str = "file") -> Path:
     if not p.is_absolute():
         raise ToolError(
             f"The {what} path must be absolute, got '{path}'.",
-            code="invalid_argument",
+            code="invalid_arguments",
             hint="Pass a full path such as /data/dem.tif.",
         )
     if not p.exists():
@@ -48,11 +48,13 @@ def writable_target(path: str, *, suffixes: tuple[str, ...], overwrite: bool, wh
     """
     p = Path(path).expanduser()
     if not p.is_absolute():
-        raise ToolError(f"The {what} path must be absolute, got '{path}'.", code="invalid_argument")
+        raise ToolError(
+            f"The {what} path must be absolute, got '{path}'.", code="invalid_arguments"
+        )
     if p.suffix.lower() not in suffixes:
         raise ToolError(
             f"The {what} must end with one of {', '.join(suffixes)}; got '{p.name}'.",
-            code="invalid_argument",
+            code="invalid_arguments",
         )
     if not p.parent.is_dir():
         raise ToolError(

@@ -1,0 +1,212 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""Summaries and post-conditions for analysis outputs.
+
+The benchmark's worst failures were results that looked fine: background jobs reporting success
+after GDAL failed, empty outputs, all-no-data rasters, slope near 90 degrees everywhere. Every
+output is therefore opened, measured and checked before the agent sees it.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from orogen_protocol import Severity, ToolError, ToolResult
+from orogen_qgis.describe import CrsInfo, Extent, crs_info, extent_of, layer_kind
+
+RASTER_STATS_SAMPLE = 250_000  # pixels; enough for stable min/max/mean on any size of raster
+
+
+@dataclass
+class BandStats:
+    """Statistics of one raster band, over valid (non-no-data) pixels."""
+
+    band: int
+    min: float | None
+    max: float | None
+    mean: float | None
+    stddev: float | None
+    valid_pixels: int
+    sampled: bool
+
+
+@dataclass
+class OutputSummary:
+    """One algorithm output, measured after the run.
+
+    Args:
+        name: Output name (e.g. ``OUTPUT``).
+        type: QGIS output type (``outputVector``, ``outputRaster``, ``outputNumber``, ...).
+        value: Path, layer id or plain value returned by the algorithm.
+        kind: ``vector``/``raster``/... for layer outputs.
+        layer_id: Id of the layer added to the project, if any.
+        layer_name: Its name.
+        crs: CRS of a layer output.
+        extent: Extent of a layer output.
+        feature_count: Features in a vector output.
+        geometry_type: Geometry type of a vector output.
+        width: Raster width in pixels.
+        height: Raster height in pixels.
+        pixel_size: Raster pixel size in CRS units.
+        bands: Per-band statistics of a raster output.
+    """
+
+    name: str
+    type: str
+    value: Any
+    kind: str | None = None
+    layer_id: str | None = None
+    layer_name: str | None = None
+    crs: CrsInfo | None = None
+    extent: Extent | None = None
+    feature_count: int | None = None
+    geometry_type: str | None = None
+    width: int | None = None
+    height: int | None = None
+    pixel_size: float | None = None
+    bands: list[BandStats] = field(default_factory=list)
+
+
+LAYER_OUTPUT_TYPES = {"outputVector", "outputRaster", "outputLayer", "outputPointCloud",
+                      "outputVectorTile"}  # fmt: skip
+FILE_OUTPUT_TYPES = {"outputFile", "outputHtml", "outputFolder"}
+
+
+def _finite(v: float) -> float | None:
+    return float(v) if v is not None and math.isfinite(v) else None
+
+
+def band_stats(layer: Any) -> list[BandStats]:
+    """Sampled statistics of every band (no-data excluded)."""
+    provider = layer.dataProvider()
+    # Keyword-only call: passing ``stats`` explicitly hits a deprecated overload in QGIS 3.40+;
+    # the default is already "all statistics".
+    total = int(layer.width()) * int(layer.height())
+    out = []
+    for band in range(1, layer.bandCount() + 1):
+        s = provider.bandStatistics(band, extent=layer.extent(), sampleSize=RASTER_STATS_SAMPLE)
+        count = int(s.elementCount)
+        out.append(
+            BandStats(
+                band=band,
+                min=_finite(s.minimumValue) if count else None,
+                max=_finite(s.maximumValue) if count else None,
+                mean=_finite(s.mean) if count else None,
+                stddev=_finite(s.stdDev) if count else None,
+                valid_pixels=count,
+                sampled=total > RASTER_STATS_SAMPLE,
+            )
+        )
+    return out
+
+
+def summarise_layer(summary: OutputSummary, layer: Any, result: ToolResult[Any]) -> None:
+    """Fill ``summary`` from a layer and warn about empty or all-no-data outputs."""
+    from qgis.core import QgsWkbTypes
+
+    summary.kind = layer_kind(layer)
+    summary.crs = crs_info(layer.crs())
+    summary.extent = extent_of(layer.extent(), layer.crs())
+    if summary.kind == "vector":
+        count = int(layer.featureCount())
+        summary.feature_count = count if count >= 0 else None
+        summary.geometry_type = QgsWkbTypes.displayString(layer.wkbType())
+        if count == 0:
+            result.warn(
+                "empty_output",
+                f"Output {summary.name} has no features. Check the inputs overlap, the "
+                "expression or the distance before building on it.",
+                Severity.WARNING,
+                output=summary.name,
+            )
+    elif summary.kind == "raster":
+        summary.width, summary.height = int(layer.width()), int(layer.height())
+        if summary.width:
+            summary.pixel_size = layer.rasterUnitsPerPixelX()
+        summary.bands = band_stats(layer)
+        if summary.bands and all(b.valid_pixels == 0 for b in summary.bands):
+            result.warn(
+                "all_nodata",
+                f"Output {summary.name} contains only no-data pixels. The inputs probably do "
+                "not overlap, or a CRS or extent is wrong.",
+                Severity.CRITICAL,
+                output=summary.name,
+            )
+
+
+def check_file_output(name: str, value: Any) -> None:
+    """A declared file output must exist after a successful run (never report false success)."""
+    if not isinstance(value, str) or not value or "://" in value:
+        return
+    path = Path(value.split("|", 1)[0])
+    if path.is_absolute() and not path.exists():
+        raise ToolError(
+            f"The algorithm reported success but its output {name} was not written ('{path}').",
+            code="output_missing",
+            hint="See the log in details; the provider (often GDAL or GRASS) failed silently.",
+            details={"output": name, "path": str(path)},
+        )
+
+
+# --- plausibility checks for well-known algorithms --------------------------------------
+
+# algorithm id -> (output name, min, max, what) for values that cannot be outside a range.
+VALUE_RANGES: dict[str, tuple[str, float, float, str]] = {
+    "native:slope": ("OUTPUT", 0.0, 90.0, "slope in degrees"),
+    "native:aspect": ("OUTPUT", 0.0, 360.0, "aspect in degrees"),
+    "native:hillshade": ("OUTPUT", 0.0, 255.0, "hillshade"),
+    "gdal:aspect": ("OUTPUT", -9999.0, 360.0, "aspect in degrees"),
+    "gdal:hillshade": ("OUTPUT", 0.0, 255.0, "hillshade"),
+}
+
+TERRAIN_ALGORITHMS = {
+    "native:slope", "native:aspect", "native:hillshade", "native:ruggednessindex",
+    "qgis:slope", "qgis:aspect", "qgis:hillshade", "qgis:ruggednessindex", "qgis:relief",
+    "native:relief", "gdal:slope", "gdal:aspect", "gdal:hillshade", "gdal:roughness",
+    "gdal:triterrainruggednessindex", "gdal:tpitopographicpositionindex",
+}  # fmt: skip
+
+
+def check_value_ranges(
+    algorithm: str, params: dict[str, Any], summaries: dict[str, OutputSummary],
+    result: ToolResult[Any],
+) -> None:  # fmt: skip
+    """Flag raster outputs whose values are physically impossible for the algorithm."""
+    rng = VALUE_RANGES.get(algorithm)
+    if algorithm == "gdal:slope":
+        upper = 1e9 if params.get("AS_PERCENT") else 90.0
+        rng = ("OUTPUT", 0.0, upper, "slope")
+    if rng is None:
+        return
+    out_name, lo, hi, what = rng
+    summary = summaries.get(out_name)
+    if summary is None or not summary.bands:
+        return
+    band = summary.bands[0]
+    if band.min is None or band.max is None:
+        return
+    tol = 1e-6
+    if band.min < lo - tol or band.max > hi + tol:
+        result.warn(
+            "implausible_values",
+            f"{what.capitalize()} should lie in [{lo:g}, {hi:g}] but the output ranges "
+            f"{band.min:g} to {band.max:g}. The result is wrong; check the no-data value and CRS.",
+            Severity.CRITICAL,
+            output=out_name,
+            min=band.min,
+            max=band.max,
+        )
+    slope_degrees = algorithm in ("native:slope", "gdal:slope") and not params.get("AS_PERCENT")
+    if slope_degrees and band.mean is not None and band.mean > 80:
+        result.warn(
+            "slope_near_vertical",
+            f"Mean slope is {band.mean:.1f} degrees: almost vertical everywhere. This is the "
+            "classic sign of a DEM in degrees (geographic CRS) with elevations in metres. "
+            "Reproject the DEM to a metric CRS and run again.",
+            Severity.CRITICAL,
+            output=out_name,
+            mean=band.mean,
+        )

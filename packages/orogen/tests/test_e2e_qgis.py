@@ -73,3 +73,16 @@ async def test_stdio_session_with_real_qgis(qgis_python: str, tmp_path: Path) ->
             {"name": "project.save", "arguments": {"path": str(tmp_path / "nope" / "p.qgz")}},
         )
         assert saved.is_error and "does not exist" in text_of(saved)
+
+        hits = await client.call_tool("processing_search", {"query": "buffer"})
+        assert hits.structured_content["data"][0]["id"] == "native:buffer"
+
+        buffered = await client.call_tool(
+            "processing_run",
+            {"algorithm": "native:buffer", "parameters": {"INPUT": "wells", "DISTANCE": 500}},
+        )
+        assert buffered.is_error is False, text_of(buffered)
+        text = text_of(buffered)
+        assert text.startswith("WARNINGS")  # the agent sees the unit problem first
+        assert "distance_in_degrees" in text
+        assert buffered.structured_content["data"]["outputs"][0]["feature_count"] == 1

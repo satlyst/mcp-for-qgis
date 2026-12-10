@@ -90,7 +90,7 @@ def test_add_errors_are_atomic(registry: Any, project: Any, data_dir: Path) -> N
     assert missing["error"]["code"] == "not_found"
     assert str(data_dir) in missing["error"]["hint"]
     rel = registry.call("layers.add", {"source": "relative.tif"})
-    assert rel["error"]["code"] == "invalid_argument"
+    assert rel["error"]["code"] == "invalid_arguments"
     junk = registry.call("layers.add", {"source": str(data_dir / "notes.txt"), "kind": "raster"})
     assert junk["error"]["code"] == "open_failed"
     assert ok(registry.call("project.info"))["data"]["layer_count"] == 0
@@ -109,7 +109,7 @@ def test_project_save_new_open_cycle(
     assert bad["error"]["code"] == "not_found"
     assert registry.call("project.save", {})["error"]["code"] == "no_file"
     wrong_ext = registry.call("project.save", {"path": str(tmp_path / "p.txt")})
-    assert wrong_ext["error"]["code"] == "invalid_argument"
+    assert wrong_ext["error"]["code"] == "invalid_arguments"
     target = tmp_path / "p.qgz"
     saved = ok(registry.call("project.save", {"path": str(target)}))["data"]
     assert saved["file"] == str(target) and saved["unsaved_changes"] is False
