@@ -53,7 +53,8 @@ def _layer(spec: dict[str, Any]) -> Any:
     return layer
 
 
-def _terrain(settings: Any, dem: Any, crs: Any, project: Any, vertical_scale: float) -> None:
+def _terrain(settings: Any, dem: Any, crs: Any, project: Any, *, vertical_scale: float,
+             extent: Any) -> None:  # fmt: skip
     import qgis._3d as q3d
 
     if hasattr(q3d, "QgsDemTerrainSettings") and hasattr(settings, "setTerrainSettings"):
@@ -67,31 +68,44 @@ def _terrain(settings: Any, dem: Any, crs: Any, project: Any, vertical_scale: fl
         terrain.setMaximumScreenError(1.5)
         settings.setTerrainSettings(terrain)
         return
-    _terrain_from_xml(settings, dem, project, vertical_scale)
+    _terrain_from_xml(settings, dem, crs, project, vertical_scale=vertical_scale, extent=extent)
 
 
-def _terrain_from_xml(settings: Any, dem: Any, project: Any, vertical_scale: float) -> None:
+def _terrain_from_xml(settings: Any, dem: Any, crs: Any, project: Any, *,
+                      vertical_scale: float, extent: Any) -> None:  # fmt: skip
     """Set the terrain through the settings' XML (QGIS < 3.42).
 
     QGIS 3.40 exposes no terrain setter to Python, but ``readXml`` builds the DEM terrain
-    generator from ``<terrain><generator type="dem" layer=...>``.
+    generator from ``<terrain><generator type="dem" layer=...>``. The XML is written here
+    from scratch: a new settings object has no generator yet, and its ``writeXml`` crashes
+    (measured on 3.40). ``readXml`` drops the default lights unless the XML lists them, so
+    they are copied back.
     """
     from qgis.core import QgsReadWriteContext
     from qgis.PyQt.QtXml import QDomDocument
 
+    lights = [light.clone() for light in settings.lightSources()]
     doc = QDomDocument()
-    elem = settings.writeXml(doc, QgsReadWriteContext())
-    terrain = elem.firstChildElement("terrain")
-    if terrain.isNull():
-        terrain = doc.createElement("terrain")
-        elem.appendChild(terrain)
-    terrain.setAttribute("exaggeration", str(vertical_scale))
-    terrain.setAttribute("max-terrain-error", "1.5")
-    terrain.setAttribute("terrain-rendering-enabled", "1")
-    generator = terrain.firstChildElement("generator")
-    if generator.isNull():
-        generator = doc.createElement("generator")
-        terrain.appendChild(generator)
+    root = doc.createElement("qgis3d")
+    doc.appendChild(root)
+    centre = extent.center()
+    origin = doc.createElement("origin")
+    for key, value in (("x", centre.x()), ("y", centre.y()), ("z", 0.0)):
+        origin.setAttribute(key, repr(float(value)))
+    root.appendChild(origin)
+    box = doc.createElement("extent")
+    for key, value in (("xMin", extent.xMinimum()), ("yMin", extent.yMinimum()),
+                       ("xMax", extent.xMaximum()), ("yMax", extent.yMaximum())):  # fmt: skip
+        box.setAttribute(key, repr(float(value)))
+    root.appendChild(box)
+    crs_elem = doc.createElement("crs")
+    crs.writeXml(crs_elem, doc)
+    root.appendChild(crs_elem)
+    terrain = doc.createElement("terrain")
+    for key, value in (("exaggeration", str(vertical_scale)), ("max-terrain-error", "1.5"),
+                       ("terrain-rendering-enabled", "1"), ("texture-size", "512")):  # fmt: skip
+        terrain.setAttribute(key, value)
+    generator = doc.createElement("generator")
     if dem is None:
         generator.setAttribute("type", "flat")
     else:
@@ -99,8 +113,12 @@ def _terrain_from_xml(settings: Any, dem: Any, project: Any, vertical_scale: flo
         generator.setAttribute("layer", dem.id())
         generator.setAttribute("resolution", "64")
         generator.setAttribute("skirt-height", "10")
-    settings.readXml(elem, QgsReadWriteContext())
+    terrain.appendChild(generator)
+    root.appendChild(terrain)
+    settings.readXml(root, QgsReadWriteContext())
     settings.resolveReferences(project)
+    if lights and hasattr(settings, "setLightSources"):
+        settings.setLightSources(lights)
 
 
 def render(spec: dict[str, Any]) -> float:
@@ -131,9 +149,11 @@ def render(spec: dict[str, Any]) -> float:
     settings.setTransformContext(project.transformContext())
     extent = QgsRectangle(*spec["extent"])
     settings.setExtent(extent)
-    settings.setLayers(layers)
+    _terrain(
+        settings, dem, crs, project, vertical_scale=float(spec["vertical_scale"]), extent=extent
+    )
+    settings.setLayers(layers)  # after the terrain: the XML route resets the layers
     settings.setBackgroundColor(QColor(spec["background"]))
-    _terrain(settings, dem, crs, project, float(spec["vertical_scale"]))
 
     width, height = int(spec["width"]), int(spec["height"])
     dpi = 96.0
