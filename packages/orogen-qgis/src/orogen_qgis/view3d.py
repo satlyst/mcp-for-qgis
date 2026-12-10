@@ -151,14 +151,15 @@ def run(spec: dict[str, Any], folder: Path, timeout: float) -> float:
                 continue
             break
     if report is None or not report.get("ok"):
-        detail = (report or {}).get("error") or _tail(stderr) or f"exit {proc.returncode}"
+        # xvfb-run sends the program's stderr to stdout: look in both
+        output = f"{stdout}\n{stderr}"
+        detail = (report or {}).get("error") or _tail(output) or f"exit {proc.returncode}"
         raise ToolError(
             f"The 3D render failed: {detail}",
             code="render_failed",
             details={
                 "exit_code": proc.returncode,
-                "stderr": stderr[-1500:],
-                "stdout": stdout[-500:],
+                "output": _crash(output),
             },
         )
     return float(report.get("seconds", 0.0))
@@ -180,6 +181,13 @@ def _kill(proc: subprocess.Popen[str]) -> None:
 def scratch() -> Path:
     """A private folder for one render; the caller removes it."""
     return Path(tempfile.mkdtemp(prefix="orogen-3d-"))
+
+
+def _crash(text: str) -> str:
+    """The child's output from a fatal error on (else its end), without the module list."""
+    start = text.find("Fatal Python error")
+    part = text[start:] if start >= 0 else text[-2000:]
+    return part.split("Extension modules:")[0][:4000]
 
 
 def _tail(text: str, lines: int = 3) -> str:
