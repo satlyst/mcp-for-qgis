@@ -1,0 +1,611 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""Layout polish (fitted frame, scale bar off the data, raster legend), atlas, bookmarks,
+map themes and 3D views. Checked against independent numbers: the extent's shape, the
+outlet's page position, the renderer's stretch, each feature's box, pixel colours.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytestmark = pytest.mark.qgis
+
+#: A tall basin in UTM 44N: 1.8 km wide, 3.6 km high.
+X0, Y0, PX, COLS, ROWS = 300_000.0, 3_400_000.0, 30.0, 60, 120
+
+
+def ok(result: dict[str, Any]) -> dict[str, Any]:
+    assert result["is_error"] is False, result
+    return result
+
+
+def codes(result: dict[str, Any]) -> set[str]:
+    return {w["code"] for w in result["warnings"]}
+
+
+def err(result: dict[str, Any]) -> str:
+    assert result["is_error"] is True, result
+    return str(result["error"]["code"])
+
+
+def memory(
+    name: str,
+    geometry: str,
+    features: list[tuple[str | None, dict[str, Any]]],
+    *,
+    crs: str = "EPSG:32644",
+    fields: tuple[str, ...] = (),
+) -> Any:
+    """A memory layer in the project: features are (WKT or None, attributes)."""
+    from qgis.core import QgsFeature, QgsGeometry, QgsProject, QgsVectorLayer
+
+    uri = f"{geometry}?crs={crs}" + "".join(f"&field={f}:string" for f in fields)
+    layer = QgsVectorLayer(uri, name, "memory")
+    feats = []
+    for wkt, attrs in features:
+        feat = QgsFeature(layer.fields())
+        feat.setAttributes([attrs.get(f) for f in fields])
+        if wkt:
+            feat.setGeometry(QgsGeometry.fromWkt(wkt))
+        feats.append(feat)
+    assert layer.dataProvider().addFeatures(feats)[0]
+    layer.updateExtents()
+    QgsProject.instance().addMapLayer(layer)
+    return layer
+
+
+def layout_item(layout: str, item: str) -> Any:
+    from qgis.core import QgsProject
+
+    return QgsProject.instance().layoutManager().layoutByName(layout).itemById(item)
+
+
+@pytest.fixture
+def basin(registry: Any, project: Any, tmp_path: Path) -> Any:
+    """A DEM masked to an elliptic basin (nodata outside, unit "m") and its outlet point."""
+    import numpy as np
+    from osgeo import gdal, osr
+
+    yy, xx = np.mgrid[0:ROWS, 0:COLS]
+    inside = ((xx - COLS / 2) / (COLS / 2)) ** 2 + ((yy - ROWS / 2) / (ROWS / 2)) ** 2 <= 1
+    z = 900.0 + 6.0 * (ROWS - yy) + 0.5 * xx  # rises to the north
+    z[~inside] = -9999
+    path = tmp_path / "dem.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(str(path), COLS, ROWS, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform((X0, PX, 0, Y0, 0, -PX))
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(32644)
+    ds.SetProjection(srs.ExportToWkt())
+    band = ds.GetRasterBand(1)
+    band.SetNoDataValue(-9999)
+    band.SetUnitType("m")
+    band.WriteArray(z.astype("float32"))
+    ds = None
+    ok(registry.call("project.set_crs", {"crs": "EPSG:32644"}))
+    ok(registry.call("layers.add", {"source": str(path), "name": "dem"}))
+    # the outlet at the basin's south-west rim, where benchmark 01's scale bar sat
+    memory("outlet", "Point", [(f"POINT({X0 + 330} {Y0 - ROWS * PX + 420})", {})])
+    return registry
+
+
+def frame_mm(layout: str) -> tuple[float, float, float, float]:
+    item = layout_item(layout, "map")
+    pos, size = item.positionWithUnits(), item.sizeWithUnits()
+    return pos.x(), pos.y(), size.width(), size.height()
+
+
+def page_xy(layout: str, x: float, y: float) -> tuple[float, float]:
+    """Page position (mm) of a map coordinate."""
+    fx, fy, fw, fh = frame_mm(layout)
+    ext = layout_item(layout, "map").extent()
+    return (
+        fx + (x - ext.xMinimum()) / ext.width() * fw,
+        fy + (ext.yMaximum() - y) / ext.height() * fh,
+    )
+
+
+def box_of(layout: str, item_id: str) -> tuple[float, float, float, float]:
+    item = layout_item(layout, item_id)
+    pos, size = item.positionWithUnits(), item.sizeWithUnits()
+    return pos.x(), pos.y(), size.width(), size.height()
+
+
+def overlaps(a: tuple[float, ...], b: tuple[float, ...]) -> bool:
+    return a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
+
+
+# ------------------------------------------------------------------------- layout polish
+
+
+def test_frame_takes_the_extent_shape(basin: Any) -> None:
+    """M1: a tall basin on a landscape page shows no blank strips of unrequested area."""
+    ok(
+        basin.call(
+            "layout.create_map",
+            {"name": "fit", "layers": ["outlet", "dem"], "extent": "dem", "title": "Basin"},
+        )
+    )
+    fx, _, fw, fh = frame_mm("fit")
+    pad = max(COLS, ROWS) * PX * 0.05  # FRAME_PAD around the layer
+    want_w, want_h = COLS * PX + 2 * pad, ROWS * PX + 2 * pad
+    assert fw / fh == pytest.approx(want_w / want_h, rel=1e-3)
+    ext = layout_item("fit", "map").extent()
+    assert ext.width() == pytest.approx(want_w, rel=1e-3)  # exactly the asked extent
+    assert ext.height() == pytest.approx(want_h, rel=1e-3)
+    legend = box_of("fit", "legend")
+    assert 0 < legend[0] - (fx + fw) <= 5  # the legend sits next to the narrow map
+    # the old behaviour, on request: the frame fills the space and shows extra area
+    ok(
+        basin.call(
+            "layout.create_map",
+            {"name": "fill", "layers": ["outlet", "dem"], "extent": "dem", "fit_frame": False},
+        )
+    )
+    assert layout_item("fill", "map").extent().width() > 1.5 * want_w
+
+
+def test_scalebar_and_arrow_avoid_the_data(basin: Any) -> None:
+    """M4: the scale bar never sits on the data when the page has room for it elsewhere."""
+    ok(
+        basin.call(
+            "layout.create_map",
+            {"name": "m4", "layers": ["outlet", "dem"], "extent": "dem", "legend": False},
+        )
+    )
+    fx, fy, fw, fh = frame_mm("m4")
+    frame = (fx, fy, fw, fh)
+    bar, arrow = box_of("m4", "scalebar"), box_of("m4", "north_arrow")
+    assert not overlaps(bar, frame) and not overlaps(arrow, frame)  # beside the narrow map
+    assert bar[1] + bar[3] == pytest.approx(fy + fh, abs=0.5)  # level with the map's foot
+    assert not overlaps(bar, arrow)
+    # wide extent on a portrait page: room under the map
+    ok(
+        basin.call(
+            "layout.create_map",
+            {
+                "name": "under",
+                "layers": ["dem"],
+                "legend": False,
+                "orientation": "portrait",
+                "extent": {"xmin": X0, "ymin": Y0 - 1200, "xmax": X0 + 1800, "ymax": Y0},
+            },
+        )
+    )
+    fx, fy, fw, fh = frame_mm("under")
+    assert box_of("under", "scalebar")[1] >= fy + fh
+    # no room outside (the frame fills the page) and data over the whole left half: the bar
+    # takes the empty bottom-right corner, the arrow the empty top-right one
+    memory(
+        "landuse",
+        "Polygon",
+        [
+            (
+                f"POLYGON(({X0 - 5000} {Y0 - 9000},{X0 + 900} {Y0 - 9000},"
+                f"{X0 + 900} {Y0 + 5000},{X0 - 5000} {Y0 + 5000},"
+                f"{X0 - 5000} {Y0 - 9000}))",
+                {},
+            )
+        ],
+    )
+    res = ok(
+        basin.call(
+            "layout.create_map",
+            {
+                "name": "full",
+                "fit_frame": False,
+                "legend": False,
+                "extent": "dem",
+                "layers": ["outlet", "dem", "landuse"],
+            },
+        )
+    )
+    assert not codes(res) & {"scalebar_over_data", "north_arrow_over_data"}
+    fx, fy, fw, fh = frame_mm("full")
+    bar, arrow = box_of("full", "scalebar"), box_of("full", "north_arrow")
+    assert bar[0] > fx + fw / 2 and bar[1] > fy + fh / 2  # bottom-right
+    assert arrow[0] > fx + fw / 2 and arrow[1] < fy + fh / 2  # top-right
+    ox, oy = page_xy("full", X0 + 330, Y0 - ROWS * PX + 420)
+    assert not overlaps(bar, (ox - 1.5, oy - 1.5, 3.0, 3.0))
+
+
+def test_raster_legend_reads_like_a_map_legend(basin: Any) -> None:
+    """M3: no "Band 1 (Gray)"; rounded ends with units, clipped ends marked."""
+    from qgis.core import QgsColorRampLegendNode, QgsMapLayerLegendUtils, QgsProject
+
+    dem = QgsProject.instance().mapLayersByName("dem")[0]
+    ce = dem.renderer().contrastEnhancement()
+    ce.setMinimumValue(1000.4)  # a stretch inside the data range (918 to 1625 m)
+    ce.setMaximumValue(1499.6)
+    ok(basin.call("layout.create_map", {"name": "leg", "layers": ["outlet", "dem"]}))
+    legend = layout_item("leg", "legend")
+    node = next(n for n in legend.model().rootGroup().findLayers() if n.name() == "dem")
+    nodes = legend.model().layerLegendNodes(node)
+    assert len(nodes) == 1 and isinstance(nodes[0], QgsColorRampLegendNode)
+    order = QgsMapLayerLegendUtils.legendNodeOrder(node)
+    settings = QgsMapLayerLegendUtils.legendNodeColorRampSettings(node, order[0])
+    # the data runs past both ends of the cut, so both ends are marked
+    assert settings.minimumLabel() == "≤ 1,000 m"
+    assert settings.maximumLabel() == "≥ 1,500 m"
+    assert node.customProperty("legend/title-label") == "dem (m)"  # unit from the file
+    # the layer itself is untouched: same name, no labels written into its style
+    assert dem.name() == "dem" and dem.renderer().legendSettings().minimumLabel() == ""
+    # a full min-max stretch has nothing clipped; legend_units overrides the file's unit
+    ce.setMinimumValue(dem.dataProvider().bandStatistics(1).minimumValue)
+    ce.setMaximumValue(dem.dataProvider().bandStatistics(1).maximumValue)
+    res = ok(
+        basin.call(
+            "layout.create_map",
+            {"name": "leg2", "layers": ["dem"], "legend_units": {"dem": "m a.s.l.", "nope": "x"}},
+        )
+    )
+    assert "legend_units_unused" in codes(res)
+    legend = layout_item("leg2", "legend")
+    node = legend.model().rootGroup().findLayers()[0]
+    order = QgsMapLayerLegendUtils.legendNodeOrder(node)
+    settings = QgsMapLayerLegendUtils.legendNodeColorRampSettings(node, order[0])
+    assert settings.minimumLabel() == f"{ce.minimumValue():,.0f} m a.s.l."
+    assert settings.maximumLabel() == f"{ce.maximumValue():,.0f} m a.s.l."
+
+
+# ------------------------------------------------------------------------------- atlas
+
+
+@pytest.fixture
+def districts(registry: Any, project: Any) -> Any:
+    ok(registry.call("project.set_crs", {"crs": "EPSG:32644"}))
+    sq = "POLYGON(({0} {1},{2} {1},{2} {3},{0} {3},{0} {1}))".format
+    memory(
+        "districts",
+        "Polygon",
+        [
+            (sq(300000, 3400000, 310000, 3410000), {"name": "Alpha", "grp": "A"}),
+            (sq(320000, 3400000, 322000, 3404000), {"name": "Beta", "grp": "A"}),
+            (sq(305000, 3420000, 315000, 3425000), {"name": "Gamma/Delta", "grp": "B"}),
+            (None, {"name": "Nowhere", "grp": "B"}),
+        ],
+        fields=("name", "grp"),
+    )
+    return registry
+
+
+def test_atlas_pages_follow_their_features(districts: Any, tmp_path: Path) -> None:
+    from qgis.core import QgsProject, QgsRectangle
+
+    res = ok(
+        districts.call(
+            "layout.create_atlas",
+            {"name": "atlas", "coverage": "districts", "sort_by": '"name"', "credits": "Test"},
+        )
+    )
+    data = res["data"]
+    assert data["pages"] == 3 and data["skipped_no_geometry"] == 1
+    assert data["page_names"] == ["Alpha", "Beta", "Gamma/Delta"]
+    assert "atlas_features_skipped" in codes(res)
+    boxes = {
+        "Alpha": QgsRectangle(300000, 3400000, 310000, 3410000),
+        "Beta": QgsRectangle(320000, 3400000, 322000, 3404000),
+        "Gamma/Delta": QgsRectangle(305000, 3420000, 315000, 3425000),
+    }
+    lay = QgsProject.instance().layoutManager().layoutByName("atlas")
+    atlas, map_item = lay.atlas(), lay.itemById("map")
+    title = lay.itemById("title")
+    atlas.beginRender()
+    try:
+        for i in range(atlas.count()):
+            atlas.seekTo(i)
+            name = atlas.nameForPage(i)
+            ext, feature = map_item.extent(), boxes[name]
+            assert ext.contains(feature)  # the whole feature, plus the 10 % margin
+            assert (
+                ext.width() >= feature.width() * 1.2 - 1
+                or ext.height() >= feature.height() * 1.2 - 1
+            )
+            assert ext.width() < feature.width() * 3 + 2 * feature.height() * 3  # zoomed in
+            assert title.currentText() == name
+    finally:
+        atlas.endRender()
+
+    out = tmp_path / "pages"
+    exp = ok(
+        districts.call("layout.export_atlas", {"layout": "atlas", "path": str(out), "dpi": 72})
+    )
+    files = sorted(p.name for p in out.iterdir())
+    assert files == ["001_Alpha.png", "002_Beta.png", "003_Gamma_Delta.png"]  # no path split
+    assert exp["data"]["files"] == 3 and exp["images"]
+    scales = [p["scale"] for p in exp["data"]["page_list"]]
+    assert scales[1] < scales[0]  # Beta is smaller, so drawn at a larger scale
+    again = districts.call("layout.export_atlas", {"layout": "atlas", "path": str(out)})
+    assert err(again) == "already_exists"
+
+    pdf = tmp_path / "atlas.pdf"
+    ok(
+        districts.call(
+            "layout.export_atlas",
+            {"layout": "atlas", "path": str(pdf), "dpi": 72, "preview": False},
+        )
+    )
+    assert len(re.findall(rb"/Type\s*/Page[^s]", pdf.read_bytes())) == 3
+    single = ok(
+        districts.call(
+            "layout.export",
+            {"layout": "atlas", "path": str(tmp_path / "one.png"), "dpi": 72, "preview": False},
+        )
+    )
+    assert "atlas_layout" in codes(single)
+
+
+def test_atlas_refuses_what_would_go_wrong(districts: Any) -> None:
+    call = districts.call
+    assert (
+        err(
+            call(
+                "layout.create_atlas",
+                {"name": "x", "coverage": "districts", "filter": '"nope" = 1'},
+            )
+        )
+        == "invalid_expression"
+    )
+    assert (
+        err(
+            call(
+                "layout.create_atlas",
+                {"name": "x", "coverage": "districts", "filter": "\"grp\" = 'Z'"},
+            )
+        )
+        == "invalid_arguments"
+    )
+    memory("sites", "Point", [("POINT(301000 3401000)", {}), ("POINT(321000 3402000)", {})])
+    assert err(call("layout.create_atlas", {"name": "x", "coverage": "sites"})) == (
+        "invalid_arguments"
+    )
+    res = ok(call("layout.create_atlas", {"name": "pts", "coverage": "sites", "scale": 25000}))
+    assert res["data"]["scaling"] == "fixed" and res["data"]["pages"] == 2
+    from qgis.core import QgsPointXY, QgsProject
+
+    lay = QgsProject.instance().layoutManager().layoutByName("pts")
+    atlas, map_item = lay.atlas(), lay.itemById("map")
+    atlas.beginRender()
+    try:
+        for i, (x, y) in enumerate(((301000, 3401000), (321000, 3402000))):
+            atlas.seekTo(i)
+            assert map_item.scale() == pytest.approx(25000, rel=1e-6)
+            centre = map_item.extent().center()
+            assert centre.distance(QgsPointXY(x, y)) < 1  # centred on its point
+    finally:
+        atlas.endRender()
+    assert err(call("layout.export_atlas", {"layout": "nope", "path": "/tmp/x.pdf"})) == (
+        "not_found"
+    )
+
+
+# ---------------------------------------------------------------------- bookmarks, themes
+
+
+def red_share(image: Any) -> tuple[float, float]:
+    """Shares of strongly red and strongly blue pixels."""
+    red = blue = n = 0
+    for x in range(0, image.width(), 4):
+        for y in range(0, image.height(), 4):
+            c = image.pixelColor(x, y)
+            n += 1
+            red += c.red() > 180 and c.green() < 80 and c.blue() < 80
+            blue += c.blue() > 180 and c.red() < 80 and c.green() < 80
+    return red / n, blue / n
+
+
+def decode(result: dict[str, Any]) -> Any:
+    import base64
+
+    from qgis.PyQt.QtGui import QImage
+
+    img = QImage()
+    img.loadFromData(base64.b64decode(result["images"][0]["data"]))
+    return img
+
+
+def test_themes_keep_their_look(registry: Any, project: Any) -> None:
+    call = registry.call
+    ok(call("project.set_crs", {"crs": "EPSG:32644"}))
+    for name, x in (("zones", 300000), ("roads", 302000)):
+        memory(
+            name,
+            "Polygon",
+            [
+                (
+                    f"POLYGON(({x} 3400000,{x + 1500} 3400000,{x + 1500} "
+                    f"3401500,{x} 3401500,{x} 3400000))",
+                    {},
+                )
+            ],
+        )
+    from qgis.core import QgsProject
+    from qgis.PyQt.QtGui import QColor
+
+    zones = QgsProject.instance().mapLayersByName("zones")[0]
+    zones.renderer().symbol().setColor(QColor(255, 0, 0))
+    res = ok(call("themes.create", {"name": "red zones", "layers": ["zones"]}))
+    assert res["data"]["layers"] == ["zones"] and res["data"]["pinned"] is True
+    ok(call("themes.create", {"name": "loose", "layers": ["zones"], "pin_styles": False}))
+    zones.renderer().symbol().setColor(QColor(0, 0, 255))  # restyle after saving the themes
+    zones.triggerRepaint()
+    root = QgsProject.instance().layerTreeRoot()
+    assert root.findLayer(zones.id()).isVisible()  # creating themes changed no visibility
+
+    pinned = decode(ok(call("map.render", {"theme": "red zones", "width": 300, "extent": "zones"})))
+    loose = decode(ok(call("map.render", {"theme": "loose", "width": 300, "extent": "zones"})))
+    assert red_share(pinned)[0] > 0.5 and red_share(pinned)[1] == 0  # the saved red
+    assert red_share(loose)[1] > 0.5  # QGIS's own theme follows the restyle
+    assert zones.renderer().symbol().color().name() == "#0000ff"  # render changed nothing
+
+    ok(call("themes.apply", {"name": "red zones"}))
+    roads = QgsProject.instance().mapLayersByName("roads")[0]
+    assert not root.findLayer(roads.id()).isVisible()
+    assert zones.renderer().symbol().color().name() == "#ff0000"
+    names = [t["name"] for t in ok(call("themes.list", {}))["data"]]
+    assert sorted(names) == ["loose", "red zones"]
+    assert err(call("themes.create", {"name": "loose"})) == "already_exists"
+    ok(call("themes.remove", {"name": "red zones"}))
+    assert all(s != "theme: red zones" for s in zones.styleManager().styles())
+    assert err(call("map.render", {"theme": "red zones"})) == "not_found"
+    lay = ok(call("layout.create_map", {"name": "themed", "theme": "loose"}))
+    assert lay["data"]["layers"] == [] or lay["data"]["layers"] == ["zones"]
+    from qgis.core import QgsProject as P
+
+    item = P.instance().layoutManager().layoutByName("themed").itemById("map")
+    assert item.followVisibilityPreset() and item.followVisibilityPresetName() == "loose"
+
+
+def test_bookmarks_are_named_extents(registry: Any, project: Any) -> None:
+    call = registry.call
+    ok(call("project.set_crs", {"crs": "EPSG:32644"}))
+    memory("pts", "Point", [("POINT(79.07 30.73)", {})], crs="EPSG:4326")
+    bm = ok(
+        call(
+            "bookmarks.add",
+            {
+                "name": "Kedarnath",
+                "group": "sites",
+                "extent": {
+                    "xmin": 79.0,
+                    "ymin": 30.7,
+                    "xmax": 79.1,
+                    "ymax": 30.8,
+                    "crs": "EPSG:4326",
+                },
+            },
+        )
+    )
+    assert bm["data"]["crs"] == "EPSG:4326" and bm["data"]["extent"]["xmax"] == 79.1
+    assert err(call("bookmarks.add", {"name": "kedarnath", "extent": "pts"})) == "already_exists"
+    res = ok(call("map.render", {"extent": "Kedarnath", "width": 200}))
+    ext = res["data"]["extent"]
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsCoordinateTransform,
+        QgsProject,
+        QgsRectangle,
+    )
+
+    want = QgsCoordinateTransform(
+        QgsCoordinateReferenceSystem("EPSG:4326"),
+        QgsCoordinateReferenceSystem("EPSG:32644"),
+        QgsProject.instance(),
+    ).transformBoundingBox(QgsRectangle(79.0, 30.7, 79.1, 30.8))
+    assert ext["xmin"] <= want.xMinimum() and ext["xmax"] >= want.xMaximum()
+    assert ext["xmax"] - ext["xmin"] < want.width() * 1.2  # framed on the bookmark
+    lay = ok(call("layout.create_map", {"name": "b", "extent": "Kedarnath", "legend": False}))
+    got = lay["data"]["extent"]
+    assert got["xmin"] == pytest.approx(want.xMinimum(), abs=1)  # fitted frame: exact
+    assert got["ymax"] == pytest.approx(want.yMaximum(), abs=1)
+    assert len(ok(call("bookmarks.list", {}))["data"]) == 1
+    assert err(call("map.render", {"extent": "Nowhere"})) == "not_found"
+    from qgis.core import QgsBookmark, QgsReferencedRectangle
+
+    dup = QgsBookmark()  # a duplicate made outside Orogen (QGIS allows it)
+    dup.setName("Kedarnath")
+    dup.setExtent(
+        QgsReferencedRectangle(QgsRectangle(0, 0, 1, 1), QgsCoordinateReferenceSystem("EPSG:4326"))
+    )
+    dup_id, _ = QgsProject.instance().bookmarkManager().addBookmark(dup)
+    assert err(call("map.render", {"extent": "Kedarnath"})) == "ambiguous"
+    assert err(call("bookmarks.remove", {"name": "Kedarnath"})) == "ambiguous"
+    QgsProject.instance().bookmarkManager().removeBookmark(dup_id)
+    ok(call("bookmarks.remove", {"name": "Kedarnath"}))
+    assert ok(call("bookmarks.list", {}))["data"] == []
+    from qgis.core import QgsApplication
+
+    # only project bookmarks: the user's own (profile) bookmarks are never written
+    assert all(b.name() != "Kedarnath" for b in QgsApplication.bookmarkManager().bookmarks())
+
+
+# -------------------------------------------------------------------------------- 3D
+
+
+def is_red(c: Any) -> bool:
+    return bool(c.red() > 200 and c.green() < 60 and c.blue() < 60)
+
+
+def have_gl() -> bool:
+    return bool(shutil.which("xvfb-run") or os.environ.get("DISPLAY"))
+
+
+@pytest.mark.skipif(not have_gl(), reason="needs xvfb-run or a display")
+def test_3d_view_looks_where_asked(registry: Any, project: Any, tmp_path: Path) -> None:
+    import numpy as np
+    from osgeo import gdal, osr
+
+    yy, xx = np.mgrid[0:200, 0:200]
+    z = 1000 + 800 * np.exp(-((xx - 100) ** 2 + (yy - 100) ** 2) / (2 * 40**2))
+    path = tmp_path / "hill.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(str(path), 200, 200, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform((X0, 30, 0, Y0, 0, -30))
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(32644)
+    ds.SetProjection(srs.ExportToWkt())
+    ds.GetRasterBand(1).WriteArray(z.astype("float32"))
+    ds = None
+    call = registry.call
+    ok(call("project.set_crs", {"crs": "EPSG:32644"}))
+    ok(call("layers.add", {"source": str(path), "name": "hill"}))
+    memory("sw", "Point", [(f"POINT({X0 + 600} {Y0 - 6000 + 600})", {})])
+    from qgis.core import QgsMarkerSymbol, QgsProject
+
+    sw = QgsProject.instance().mapLayersByName("sw")[0]
+    sw.renderer().setSymbol(
+        QgsMarkerSymbol.createSimple({"color": "255,0,0", "size": "10", "outline_style": "no"})
+    )
+    before = set(Path(tempfile.gettempdir()).glob("orogen-3d-*"))
+
+    def red_centre(azimuth: float) -> tuple[float, float]:
+        res = ok(
+            call(
+                "map.render_3d",
+                {
+                    "dem": "hill",
+                    "layers": ["sw", "hill"],
+                    "azimuth": azimuth,
+                    "pitch": 50,
+                    "width": 480,
+                    "height": 320,
+                    "timeout": 240,
+                },
+            )
+        )
+        assert res["data"]["center_elevation"] > 1000 and res["data"]["seconds"] >= 0
+        img = decode(res)
+        pts = [
+            (x / img.width(), y / img.height())
+            for x in range(0, img.width(), 2)
+            for y in range(0, img.height(), 2)
+            if is_red(img.pixelColor(x, y))
+        ]
+        assert len(pts) > 5, "the red marker is not in the view"
+        return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+
+    x, y = red_centre(0)  # looking north: the south-west corner is near and to the left
+    assert x < 0.5 and y > 0.5
+    x, y = red_centre(180)  # looking south: it is far and to the right
+    assert x > 0.5 and y < 0.5
+    x, y = red_centre(90)  # looking east: it is near and to the right
+    assert x > 0.5 and y > 0.5
+    saved = tmp_path / "view.png"
+    ok(call("map.render_3d", {"dem": "hill", "width": 200, "height": 150, "path": str(saved)}))
+    from qgis.PyQt.QtGui import QImage
+
+    image = QImage(str(saved))
+    assert (image.width(), image.height()) == (200, 150)
+    assert len({image.pixel(x, y) for x in range(0, 200, 5) for y in range(0, 150, 5)}) > 5
+    assert set(Path(tempfile.gettempdir()).glob("orogen-3d-*")) == before  # cleaned up
+    bare = ok(call("map.render_3d", {"dem": "hill", "layers": ["sw"], "width": 200, "height": 150}))
+    assert "terrain_transparent" in codes(bare)
+    assert err(call("map.render_3d", {"dem": "hill", "pitch": 95})) == "invalid_arguments"
+    assert err(call("map.render_3d", {"dem": "hill", "crs": "EPSG:4326"})) == "invalid_crs"
+    assert err(call("map.render_3d", {"dem": "sw"})) == "invalid_arguments"

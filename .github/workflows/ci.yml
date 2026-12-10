@@ -86,6 +86,9 @@ jobs:
         run: |
           uv venv --python /usr/bin/python3 --system-site-packages .venv
           uv sync
+      - name: Xvfb for the 3D view tests (QGIS 3D needs OpenGL)
+        run: |
+          command -v xvfb-run || (apt-get update && apt-get install -y --no-install-recommends xvfb xauth)
       - name: QGIS integration + end-to-end tests
         run: uv run pytest -m qgis --cov --cov-report=term
 
