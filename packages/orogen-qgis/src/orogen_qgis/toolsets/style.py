@@ -557,6 +557,9 @@ def _graduated(
     renderer.updateClasses(layer, classes)
     renderer.updateColorRamp(ramp.clone())
     ranges = renderer.ranges()
+    if ranges:
+        _tidy_labels(renderer, ranges[0].lowerValue(), ranges[-1].upperValue(), len(ranges))
+        ranges = renderer.ranges()
     if not ranges:
         raise ToolError(
             f"No classes could be made from '{name}' (all empty or one value?).",
@@ -578,6 +581,19 @@ def _graduated(
     out.field = name
     out.min, out.max = ranges[0].lowerValue(), ranges[-1].upperValue()
     return renderer
+
+
+def _tidy_labels(renderer: Any, lo: float, hi: float, n: int) -> None:
+    """Legend labels with the decimals the class width needs: 895 - 1,178, not 1,177.6667."""
+    import math
+
+    step = (hi - lo) / max(n, 1)
+    decimals = 0 if step <= 0 else max(0, min(6, 1 - math.floor(math.log10(step))))
+    method = renderer.classificationMethod()
+    if method is not None:
+        method.setLabelPrecision(decimals)
+        method.setLabelTrimTrailingZeroes(True)
+        renderer.updateRangeLabels()
 
 
 def _plain(value: Any) -> Any:

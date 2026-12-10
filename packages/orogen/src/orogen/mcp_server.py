@@ -71,7 +71,10 @@ How to work:
 10. Data in and out: layers_add opens files (CSV with coordinates, GeoPackage/KML/NetCDF
    sublayers by name), layers.add_web adds XYZ/WMS/WMTS/WFS/ArcGIS layers (WFS is checked
    for completeness), layers.export writes vectors and GeoTIFF/COG.
-11. If tools fail in ways that look environmental (missing algorithms, import errors, remote
+11. Maps for people: layout.create_map builds a whole page (title, map, legend, scale bar,
+   north arrow, credits) in one call; layout.export writes PDF/PNG/SVG and returns a preview
+   image - look at it before handing the map over.
+12. If tools fail in ways that look environmental (missing algorithms, import errors, remote
    reads failing), call system.diagnose (network=true for remote reads) and report its fixes.
 """
 
