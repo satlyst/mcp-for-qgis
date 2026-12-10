@@ -21,6 +21,7 @@ from orogen_protocol.registry import ToolRegistry
 from orogen_protocol.schema import Param
 from orogen_protocol.tooling import (
     CallContext,
+    Image,
     Severity,
     ToolResult,
     Toolset,
@@ -38,6 +39,7 @@ __all__ = [
     "PROTOCOL_VERSION",
     "CallContext",
     "ErrorCode",
+    "Image",
     "Param",
     "ProtocolError",
     "Severity",

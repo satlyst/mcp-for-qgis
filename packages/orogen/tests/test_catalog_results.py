@@ -100,3 +100,21 @@ def test_to_call_result() -> None:
     assert ok.structured_content == {"data": [1], "warnings": [], "complete": True}
     err = to_call_result(error_result("x", "y"))
     assert err.is_error is True and err.structured_content is None
+
+
+def test_images_become_mcp_image_blocks() -> None:
+    from orogen.results import to_call_result
+
+    result = {
+        "is_error": False,
+        "data": {"width": 2},
+        "warnings": [],
+        "complete": True,
+        "images": [{"mime_type": "image/png", "data": "iVBORw0KGgo="}],
+    }
+    call = to_call_result(result)
+    kinds = [c.type for c in call.content]
+    assert kinds == ["text", "image"]
+    assert call.content[1].mime_type == "image/png"
+    assert "iVBORw0KGgo" not in call.content[0].text  # never as text
+    assert call.structured_content is not None and "images" not in call.structured_content

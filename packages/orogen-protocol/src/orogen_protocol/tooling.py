@@ -22,6 +22,7 @@ Its JSON Schema, description and MCP annotations are generated from that definit
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import enum
 import math
@@ -76,6 +77,25 @@ class Warning:
         return out
 
 
+@dataclass(frozen=True)
+class Image:
+    """An image for the agent to look at, such as a rendered map.
+
+    Sent to MCP clients as a real image block, never as text.
+
+    Args:
+        data: Encoded image bytes.
+        mime_type: ``image/png`` or ``image/jpeg``.
+    """
+
+    data: bytes
+    mime_type: str = "image/png"
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the wire form (base64 data)."""
+        return {"mime_type": self.mime_type, "data": base64.b64encode(self.data).decode("ascii")}
+
+
 @dataclass
 class ToolResult(Generic[T]):
     """What a tool returns when it needs more than plain data.
@@ -88,12 +108,14 @@ class ToolResult(Generic[T]):
         text: Short human-readable summary. Defaults to the JSON of ``data``.
         warnings: Problems found that did not stop the tool.
         complete: ``False`` when the result is partial (truncated, sampled, paged).
+        images: Images for the agent to look at (rendered maps).
     """
 
     data: T | None = None
     text: str | None = None
     warnings: list[Warning] = field(default_factory=list)
     complete: bool = True
+    images: list[Image] = field(default_factory=list)
 
     def warn(
         self,

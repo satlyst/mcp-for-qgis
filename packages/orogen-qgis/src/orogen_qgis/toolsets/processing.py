@@ -29,6 +29,7 @@ from orogen_qgis.outputs import (
     OutputSummary,
     check_file_output,
     check_hydrology,
+    check_output_extent,
     check_value_ranges,
     summarise_layer,
 )
@@ -377,7 +378,7 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
         """
         alg = find_algorithm(algorithm)
         result: ToolResult[RunResult] = ToolResult()
-        values, context = _prepare(alg, parameters, result, overwrite=overwrite)[:2]
+        values, context, infos = _prepare(alg, parameters, result, overwrite=overwrite)
 
         feedback = _make_feedback(ctx)
         started = time.monotonic()
@@ -403,6 +404,7 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
             names=output_names or {},
         )
         check_value_ranges(alg.id(), parameters, summaries, result)
+        check_output_extent(_input_layers(infos, values, context), summaries, result)
         check_hydrology(alg.id(), summaries, result)
         result.data = RunResult(
             alg.id(), list(summaries.values()), elapsed, [redact(line) for line in log]
@@ -564,6 +566,25 @@ def _prepare(
             hint="processing.describe lists each parameter's type and options.",
         )
     return values, context, infos
+
+
+def _input_layers(infos: list[ParameterInfo], values: dict[str, Any], context: Any) -> list[Any]:
+    """Input layers of a run, whether given as project layers or as data sources."""
+    from qgis.core import QgsMapLayer, QgsProcessingUtils
+
+    layers = []
+    for info in infos:
+        if info.is_output or info.type not in ("raster", "layer", "multilayer"):
+            continue
+        value = values.get(info.name)
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, QgsMapLayer):
+                layers.append(item)
+            elif isinstance(item, str) and item:
+                layer = QgsProcessingUtils.mapLayerFromString(item, context)
+                if layer is not None:
+                    layers.append(layer)
+    return layers
 
 
 def _match_enum_labels(

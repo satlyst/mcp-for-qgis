@@ -254,3 +254,29 @@ def test_bad_toolset_definitions() -> None:
         with pytest.raises(SchemaError):
             reg.register(ts)
     assert len(reg) == 0
+
+
+def test_images_travel_as_base64() -> None:
+    import base64
+
+    from orogen_protocol import Image, ToolRegistry, ToolResult, Toolset, tool
+
+    class Pics(Toolset):
+        name = "pics"
+        description = "Pictures."
+
+        @tool(read_only=True)
+        def one(self) -> ToolResult[dict[str, int]]:
+            """Return an image."""
+            return ToolResult(data={"w": 1}, images=[Image(b"\x89PNG", "image/png")])
+
+        @tool(read_only=True)
+        def none(self) -> dict[str, int]:
+            """No image."""
+            return {"w": 0}
+
+    reg = ToolRegistry()
+    reg.register(Pics())
+    res = reg.call("pics.one", {})
+    assert base64.b64decode(res["images"][0]["data"]) == b"\x89PNG"
+    assert "images" not in reg.call("pics.none", {})

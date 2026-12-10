@@ -41,6 +41,7 @@ DEFAULT_DIRECT = (
     "processing.describe",
     "processing.run",
     "jobs.status",
+    "map.render",
 )
 
 INSTRUCTIONS = """\
@@ -60,6 +61,8 @@ How to work:
 7. Long runs continue in a background QGIS worker: if processing_run returns a job handle,
    call jobs_status(job_id, wait=60) until it finishes (or jobs_cancel). Outputs appear only
    when a job succeeds.
+8. Look at your results: map_render returns an image of the layers (current state, no stale
+   canvas). Check shapes and alignment by eye before reporting a map-based conclusion.
 """
 
 

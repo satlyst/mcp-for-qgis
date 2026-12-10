@@ -236,3 +236,32 @@ def test_planar_area_on_geographic_layer_is_critical(
         )
     )  # fmt: skip
     assert not {"planar_measure_in_degrees", "no_ellipsoid"} & set(severities(ellipsoidal))
+
+
+def test_clip_beyond_the_data_is_flagged(registry: Any, project: Any, data_dir: Path) -> None:
+    """Real-data test 04: a clip window past the tile edge padded the DEM with 0 m terrain."""
+    from qgis.core import QgsRasterLayer
+
+    dem = str(data_dir / "dem_utm.tif")
+    layer = QgsRasterLayer(dem, "d")
+    e = layer.extent()
+    wide = {"xmin": e.xMinimum() - e.width(), "xmax": e.xMaximum(),
+            "ymin": e.yMinimum(), "ymax": e.yMaximum(), "crs": "EPSG:32644"}  # fmt: skip
+    inside = {"xmin": e.xMinimum(), "xmax": e.center().x(),
+              "ymin": e.yMinimum(), "ymax": e.yMaximum(), "crs": "EPSG:32644"}  # fmt: skip
+    beyond = ok(
+        registry.call(
+            "processing.run",
+            {"algorithm": "gdal:cliprasterbyextent",
+             "parameters": {"INPUT": dem, "PROJWIN": wide}, "add_to_project": False},
+        )
+    )  # fmt: skip
+    assert "output_beyond_input" in severities(beyond)
+    fine = ok(
+        registry.call(
+            "processing.run",
+            {"algorithm": "gdal:cliprasterbyextent",
+             "parameters": {"INPUT": dem, "PROJWIN": inside}, "add_to_project": False},
+        )
+    )  # fmt: skip
+    assert "output_beyond_input" not in severities(fine)

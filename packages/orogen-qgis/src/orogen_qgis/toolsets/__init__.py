@@ -6,13 +6,20 @@ from __future__ import annotations
 
 from orogen_protocol import Toolset
 from orogen_qgis.toolsets.layers import LayersToolset
+from orogen_qgis.toolsets.maps import MapToolset
 from orogen_qgis.toolsets.processing import ProcessingToolset
 from orogen_qgis.toolsets.project import ProjectToolset
 
 
 def default_toolsets() -> list[Toolset]:
     """Instantiate every built-in toolset."""
-    return [ProjectToolset(), LayersToolset(), ProcessingToolset()]
+    return [ProjectToolset(), LayersToolset(), ProcessingToolset(), MapToolset()]
 
 
-__all__ = ["LayersToolset", "ProcessingToolset", "ProjectToolset", "default_toolsets"]
+__all__ = [
+    "LayersToolset",
+    "MapToolset",
+    "ProcessingToolset",
+    "ProjectToolset",
+    "default_toolsets",
+]
