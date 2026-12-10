@@ -11,6 +11,7 @@ from orogen_qgis.toolsets.maps import MapToolset
 from orogen_qgis.toolsets.processing import ProcessingToolset
 from orogen_qgis.toolsets.project import ProjectToolset
 from orogen_qgis.toolsets.raster import RasterToolset
+from orogen_qgis.toolsets.style import StyleToolset
 from orogen_qgis.toolsets.system import SystemToolset
 
 
@@ -24,6 +25,7 @@ def default_toolsets() -> list[Toolset]:
         RasterToolset(),
         CrsToolset(),
         SystemToolset(),
+        StyleToolset(),
     ]
 
 
@@ -34,6 +36,7 @@ __all__ = [
     "ProcessingToolset",
     "ProjectToolset",
     "RasterToolset",
+    "StyleToolset",
     "SystemToolset",
     "default_toolsets",
 ]
