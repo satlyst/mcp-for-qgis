@@ -56,29 +56,51 @@ def _layer(spec: dict[str, Any]) -> Any:
 def _terrain(settings: Any, dem: Any, crs: Any, project: Any, vertical_scale: float) -> None:
     import qgis._3d as q3d
 
-    if dem is None:
-        if hasattr(q3d, "QgsFlatTerrainSettings") and hasattr(settings, "setTerrainSettings"):
-            settings.setTerrainSettings(q3d.QgsFlatTerrainSettings())
-        else:  # QGIS < 3.42
-            gen = q3d.QgsFlatTerrainGenerator()
-            gen.setCrs(crs)
-            settings.setTerrainGenerator(gen)
-        return
     if hasattr(q3d, "QgsDemTerrainSettings") and hasattr(settings, "setTerrainSettings"):
+        if dem is None:
+            settings.setTerrainSettings(q3d.QgsFlatTerrainSettings())
+            return
         terrain = q3d.QgsDemTerrainSettings()
         terrain.setLayer(dem)
         terrain.setResolution(64)
         terrain.setVerticalScale(vertical_scale)
         terrain.setMaximumScreenError(1.5)
         settings.setTerrainSettings(terrain)
-    else:  # QGIS < 3.42
-        gen = q3d.QgsDemTerrainGenerator()
-        gen.setCrs(crs, project.transformContext())
-        gen.setLayer(dem)
-        gen.setResolution(64)
-        settings.setTerrainGenerator(gen)
-        settings.setTerrainVerticalScale(vertical_scale)
-        settings.setMaxTerrainScreenError(1.5)
+        return
+    _terrain_from_xml(settings, dem, project, vertical_scale)
+
+
+def _terrain_from_xml(settings: Any, dem: Any, project: Any, vertical_scale: float) -> None:
+    """Set the terrain through the settings' XML (QGIS < 3.42).
+
+    QGIS 3.40 exposes no terrain setter to Python, but ``readXml`` builds the DEM terrain
+    generator from ``<terrain><generator type="dem" layer=...>``.
+    """
+    from qgis.core import QgsReadWriteContext
+    from qgis.PyQt.QtXml import QDomDocument
+
+    doc = QDomDocument()
+    elem = settings.writeXml(doc, QgsReadWriteContext())
+    terrain = elem.firstChildElement("terrain")
+    if terrain.isNull():
+        terrain = doc.createElement("terrain")
+        elem.appendChild(terrain)
+    terrain.setAttribute("exaggeration", str(vertical_scale))
+    terrain.setAttribute("max-terrain-error", "1.5")
+    terrain.setAttribute("terrain-rendering-enabled", "1")
+    generator = terrain.firstChildElement("generator")
+    if generator.isNull():
+        generator = doc.createElement("generator")
+        terrain.appendChild(generator)
+    if dem is None:
+        generator.setAttribute("type", "flat")
+    else:
+        generator.setAttribute("type", "dem")
+        generator.setAttribute("layer", dem.id())
+        generator.setAttribute("resolution", "64")
+        generator.setAttribute("skirt-height", "10")
+    settings.readXml(elem, QgsReadWriteContext())
+    settings.resolveReferences(project)
 
 
 def render(spec: dict[str, Any]) -> float:
