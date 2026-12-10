@@ -230,6 +230,7 @@ class JobManager:
         timeout: float = 6 * 3600.0,
         root: Path | None = None,
         keep_outputs: bool = False,
+        output_base: Callable[[], str | None] | None = None,
     ) -> None:
         self.host_call = host_call
         #: Keep job outputs when closing: QGIS Desktop's project still uses them (ADR-0027).
@@ -239,6 +240,9 @@ class JobManager:
         self.timeout = timeout
         # "processing_" in the name lets project.save recognise these as temporary outputs.
         self.root = root or Path(tempfile.gettempdir()) / f"processing_orogen_{uuid.uuid4().hex}"
+        #: Where job outputs go instead of ``root``, asked per job: QGIS Desktop's own
+        #: Processing temp folder, which QGIS deletes when it exits (ADR-0027).
+        self.output_base = output_base
         self._jobs: dict[str, Job] = {}
         self._background: set[asyncio.Future[Any]] = set()
 
@@ -258,7 +262,7 @@ class JobManager:
         plan_args = {
             "algorithm": args.get("algorithm"),
             "parameters": args.get("parameters", {}),
-            "output_dir": str(self.root / job_id),
+            "output_dir": str(self._output_dir(job_id)),
             "output_names": args.get("output_names") or {},
             "overwrite": bool(args.get("overwrite", False)),
         }
@@ -372,7 +376,8 @@ class JobManager:
         """Cancel unfinished jobs, stop workers and delete temporary outputs.
 
         With ``keep_outputs`` (QGIS Desktop) the outputs stay: layers in the user's project
-        read them. Like QGIS's own temporary outputs they live in the system temp folder.
+        read them. With ``output_base`` they are in QGIS's Processing temp folder, which QGIS
+        deletes when it exits, as it does its own temporary outputs.
         """
         for job in self.jobs():
             if not job.done.is_set():
@@ -384,6 +389,10 @@ class JobManager:
                 self.root.rmdir()  # only if no job wrote anything
         else:
             shutil.rmtree(self.root, ignore_errors=True)
+
+    def _output_dir(self, job_id: str) -> Path:
+        base = self.output_base() if self.output_base else None
+        return Path(base) / f"orogen_{job_id}" if base else self.root / job_id
 
     # -------------------------------------------------------------- execution
 

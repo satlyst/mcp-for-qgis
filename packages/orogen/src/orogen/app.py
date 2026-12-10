@@ -115,8 +115,11 @@ class OrogenApp:
                 )
 
             pool = WorkerPool(make_worker, size=workers, idle_timeout=worker_idle)
-            self.jobs = JobManager(self.call_host, pool, wait=job_wait, timeout=job_timeout,
-                                   keep_outputs=host.kind == "desktop")  # fmt: skip
+            desktop = host.kind == "desktop"
+            self.jobs = JobManager(
+                self.call_host, pool, wait=job_wait, timeout=job_timeout, keep_outputs=desktop,
+                output_base=(lambda: host.host_info.get("temp_folder")) if desktop else None,
+            )  # fmt: skip
             self.catalog.add_local(JOBS_TOOLSET)
             self.catalog.patch("processing.run", with_wait_argument)
 
