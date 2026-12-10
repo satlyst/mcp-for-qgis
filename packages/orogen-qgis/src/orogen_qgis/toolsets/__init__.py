@@ -13,6 +13,7 @@ from orogen_qgis.toolsets.maps import MapToolset
 from orogen_qgis.toolsets.processing import ProcessingToolset
 from orogen_qgis.toolsets.project import ProjectToolset
 from orogen_qgis.toolsets.raster import RasterToolset
+from orogen_qgis.toolsets.stac import StacToolset
 from orogen_qgis.toolsets.style import StyleToolset
 from orogen_qgis.toolsets.system import SystemToolset
 from orogen_qgis.toolsets.web import WebToolset
@@ -32,6 +33,7 @@ def default_toolsets() -> list[Toolset]:
         LayoutToolset(),
         DatabaseToolset(),
         WebToolset(),
+        StacToolset(),
     ]
 
 
@@ -44,6 +46,7 @@ __all__ = [
     "ProcessingToolset",
     "ProjectToolset",
     "RasterToolset",
+    "StacToolset",
     "StyleToolset",
     "SystemToolset",
     "WebToolset",
