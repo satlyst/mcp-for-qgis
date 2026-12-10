@@ -600,13 +600,17 @@ def _add_legend(
     box: tuple[float, float, float, float],
     result: ToolResult[Any],
 ) -> None:  # fmt: skip
-    from qgis.core import QgsLayoutItemLegend
+    from qgis.core import Qgis, QgsLayoutItemLegend
 
     legend = QgsLayoutItemLegend(layout)
     legend.setId("legend")
     legend.setTitle("Legend")
     legend.setLinkedMap(map_item)
-    legend.setAutoUpdateModel(False)
+    sync = getattr(getattr(Qgis, "LegendSyncMode", None), "Manual", None)
+    if sync is not None and hasattr(legend, "setSyncMode"):  # QGIS 4 deprecates the old call
+        legend.setSyncMode(sync)
+    else:
+        legend.setAutoUpdateModel(False)
     # Edit the legend's own tree: a QgsLayerTree made here would be freed by Python while the
     # model still points at it (segfault on the next read).
     root = legend.model().rootGroup()
