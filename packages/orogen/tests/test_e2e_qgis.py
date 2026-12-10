@@ -158,3 +158,71 @@ async def test_http_session_with_real_qgis(qgis_python: str, tmp_path: Path) -> 
         proc.wait(timeout=60)
     assert proc.returncode == 0  # SIGTERM shuts down cleanly ...
     assert not list((tmp_path / "orogen").glob("http-*.json"))  # ... and removes the file
+
+
+async def test_safety_end_to_end(qgis_python: str, tmp_path: Path) -> None:
+    """Ask mode with approvals, a project policy, the changes log and python over real QGIS."""
+    import mcp_types as types
+
+    out = tmp_path / "out"
+    out.mkdir()
+    policy = tmp_path / "orogen.toml"
+    policy.write_text(f'[permissions]\nmode = "ask"\n[paths]\nallowed = ["{out}"]\n'
+                      '[layers]\nprotected = ["keep"]\n')  # fmt: skip
+    asked: list[str] = []
+
+    async def approve(_context: Any, params: Any) -> types.ElicitResult:
+        asked.append(params.message)
+        return types.ElicitResult(action="accept", content={"approve": True})
+
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m",
+            "orogen",
+            "serve",
+            "--qgis-python",
+            qgis_python,
+            "--log-level",
+            "WARNING",
+            "--policy",
+            str(policy),
+            "--allow-python",
+            "--workers",
+            "0",
+        ],
+        # tmp_path is inside the system temp folder, which is always writable: give the host
+        # its own temp folder so the allowed-paths rule can be seen refusing.
+        env={
+            **os.environ,
+            "PYTHONNOUSERSITE": "1",
+            "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+            "TMPDIR": str(tmp_path / "tmp"),
+        },
+    )
+    (tmp_path / "tmp").mkdir()
+    async with Client(params, elicitation_callback=approve) as client:
+        status = await client.call_tool("call_tool", {"name": "safety_status", "arguments": {}})
+        data = status.structured_content["data"]
+        assert data["mode"] == "ask" and data["python"] and data["policy_files"] == [str(policy)]
+
+        async def run(tool: str, **arguments: Any) -> Any:
+            return await client.call_tool("call_tool", {"name": tool, "arguments": arguments})
+
+        created = await run("layers_create", name="pts", geometry="point", crs="EPSG:4326",
+                            path=str(out / "pts.gpkg"))  # fmt: skip
+        assert not created.is_error, text_of(created)  # not destructive: no approval asked
+        assert asked == []
+        added = await run("features_add", layer="pts", features=[{"geometry": "POINT (1 2)"}])
+        assert not added.is_error, text_of(added)
+        assert len(asked) == 1 and "features_add" in asked[0]
+        change = added.structured_content["change"]
+        assert change["revertable"] and "CHANGE " in text_of(added)
+        outside = await run("layers_export", layer="pts", path=str(tmp_path / "x.gpkg"))
+        assert "path_not_allowed" in text_of(outside)
+        reverted = await run("changes_revert", change_id=change["id"])
+        assert not reverted.is_error, text_of(reverted)
+        listed = await run("features_delete", layer="pts", filter="TRUE", dry_run=True)
+        assert "no_match" in text_of(listed)  # the revert removed the feature
+        py = await run("python_execute", code="len(project.mapLayers())")
+        assert py.structured_content["data"]["result_json"] == 1

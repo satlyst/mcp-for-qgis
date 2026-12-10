@@ -79,6 +79,10 @@ def add_parser(sub: Any) -> None:
     p.add_argument("--name", default="orogen", help="Server name in the client.")
     p.add_argument("--qgis-python", help="Pin this QGIS Python (default: the one found now).")
     p.add_argument("--mode", choices=("progressive", "eager"), default="progressive")
+    p.add_argument("--permission", choices=("read-only", "ask", "allow"),
+                   help="Permission mode passed to orogen serve.")  # fmt: skip
+    p.add_argument("--allow-python", action="store_true",
+                   help="Pass --allow-python to orogen serve.")  # fmt: skip
     p.add_argument("--print", dest="dry_run", action="store_true", help="Show, do not write.")
     p.add_argument("--force", action="store_true", help="Replace a different existing entry.")
 
@@ -122,6 +126,10 @@ def launch_for(args: argparse.Namespace) -> Launch:
         )
     if args.mode != "progressive":
         serve += ["--mode", args.mode]
+    if getattr(args, "permission", None):
+        serve += ["--permission", args.permission]
+    if getattr(args, "allow_python", False):
+        serve += ["--allow-python"]
     return Launch("stdio", command=sys.executable, args=tuple(serve))
 
 

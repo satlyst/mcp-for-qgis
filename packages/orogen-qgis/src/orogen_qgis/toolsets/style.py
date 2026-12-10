@@ -17,6 +17,7 @@ from typing import Any, Literal
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.attributes import canonical_fields, vector_layer
 from orogen_qgis.compat import enum
+from orogen_qgis.paths import guard_write
 from orogen_qgis.toolsets.layers import resolve_layer
 
 #: Most categories a categorized style will create.
@@ -377,6 +378,7 @@ class StyleToolset(Toolset):
                             hint="Pass overwrite=true to replace it.")  # fmt: skip
         if not os.path.isdir(os.path.dirname(target)):
             raise ToolError(f"Folder {os.path.dirname(target)} does not exist.", code="not_found")
+        guard_write(target)
         message, ok = lyr.saveNamedStyle(target)
         if not ok:
             raise ToolError(f"Could not save the style: {message}", code="io_error")

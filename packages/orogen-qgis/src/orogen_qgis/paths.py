@@ -68,6 +68,23 @@ def writable_target(path: str, *, suffixes: tuple[str, ...], overwrite: bool, wh
             code="already_exists",
             hint="Choose a new file name, or pass overwrite=true if replacing it is intended.",
         )
+    guard_write(p)
+    return p
+
+
+def guard_write(path: str | Path) -> Path:
+    """Apply the write policy to ``path`` and note it in the change journal.
+
+    Every writer calls this (through :func:`writable_target` or directly) just before writing.
+
+    Raises:
+        ToolError: ``path_not_allowed`` or ``protected_layer`` (see :mod:`orogen_qgis.policy`).
+    """
+    from orogen_qgis import journal, policy
+
+    p = Path(path).expanduser()
+    policy.current().check_write(p)
+    journal.note_file(p, existed=p.exists())
     return p
 
 

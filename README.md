@@ -50,6 +50,37 @@ tools, Orogen offers workflow guides (`list_skills`, or as MCP prompts), and res
 project, layers and Processing algorithms (`orogen://project`, `orogen://layers/{layer}`,
 `orogen://algorithms/{id}`).
 
+## Editing, undo and permissions
+
+Every tool call that changes something is logged: `changes_list` shows what each call changed,
+and `changes_revert` undoes one call. It checks first that nothing later depends on the call. A
+call that fails part-way is rolled back. Feature edits (`features_add`, `features_update`,
+`features_delete`) refuse any value or geometry they cannot store exactly.
+
+The user decides what the agent may do, with flags or a TOML policy file:
+
+```bash
+uv run orogen serve --permission ask        # read-only | ask (approve destructive calls) | allow
+uv run orogen serve --allow-python          # enables python_execute (off by default)
+```
+
+```toml
+# ~/.config/orogen/policy.toml (user) or ./orogen.toml (project; it can only tighten)
+[permissions]
+mode = "ask"
+network = true
+[paths]
+allowed = ["~/gis/outputs"]        # writes elsewhere are refused (the temp folder is always allowed)
+[tools]
+blocked = ["db.execute"]
+[layers]
+protected = ["parcels*"]           # never edited, re-written or removed; styling still allowed
+```
+
+In ask mode, clients with MCP elicitation (Claude Code, for example) show an approval dialog.
+Other clients get a refusal telling the agent to ask the user. See
+[ADR-0026](docs/adr/0026-editing-journal-safety.md).
+
 ## Repository layout
 
 | Path | What | Licence |

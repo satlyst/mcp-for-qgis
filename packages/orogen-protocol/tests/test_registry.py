@@ -280,3 +280,74 @@ def test_images_travel_as_base64() -> None:
     res = reg.call("pics.one", {})
     assert base64.b64decode(res["images"][0]["data"]) == b"\x89PNG"
     assert "images" not in reg.call("pics.none", {})
+
+
+# --------------------------------------------------------------------------- middleware
+
+
+class Counter(Toolset):
+    name = "counter"
+    description = "A counter."
+
+    def __init__(self) -> None:
+        self.value = 0
+
+    @tool(destructive=False)
+    def bump(self, by: int = 1) -> int:
+        """Add to the counter.
+
+        Args:
+            by: Amount.
+        """
+        if by < 0:
+            raise ToolError("negative", code="invalid_arguments")
+        self.value += by
+        return self.value
+
+
+def test_middleware_order_and_result_replacement() -> None:
+    reg = ToolRegistry()
+    reg.register(Counter())
+    seen: list[str] = []
+
+    def outer(spec: ToolSpec, args: dict, call_next: object) -> dict:
+        seen.append(f"outer:{spec.qualified_name}:{args}")
+        result = call_next()  # type: ignore[operator]
+        result["outer"] = True
+        return result
+
+    def inner(spec: ToolSpec, args: dict, call_next: object) -> dict:
+        seen.append("inner")
+        return call_next()  # type: ignore[operator]
+
+    reg.add_middleware(outer)
+    reg.add_middleware(inner)
+    result = reg.call("counter.bump", {"by": 2})
+    assert result["data"] == 2 and result["outer"] is True
+    assert seen == ["outer:counter.bump:{'by': 2}", "inner"]
+    failed = reg.call("counter.bump", {"by": -1})  # a ToolError still passes through middleware
+    assert failed["is_error"] and failed["outer"] is True
+
+
+def test_invalid_arguments_skip_middleware() -> None:
+    reg = ToolRegistry()
+    reg.register(Counter())
+    calls: list[str] = []
+    reg.add_middleware(lambda spec, args, call_next: calls.append("x") or call_next())
+    result = reg.call("counter.bump", {"by": "two"})
+    assert result["is_error"] and result["error"]["code"] == "invalid_arguments"
+    assert calls == []
+
+
+def test_middleware_failure_is_an_error_result() -> None:
+    reg = ToolRegistry()
+    counter = Counter()
+    reg.register(counter)
+
+    def broken(spec: ToolSpec, args: dict, call_next: object) -> dict:
+        raise RuntimeError("bug")
+
+    reg.add_middleware(broken)
+    result = reg.call("counter.bump", {})
+    assert result["is_error"] and result["error"]["code"] == "internal_error"
+    assert "bug" in result["error"]["message"] and counter.value == 0

@@ -10,6 +10,7 @@ from typing import Any, Literal
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis import coverage
 from orogen_qgis.coverage import CoverageDownload
+from orogen_qgis.paths import guard_write
 
 
 def resolve_aoi(aoi: str | None, bbox: list[float] | None, aoi_crs: str | None) -> tuple[
@@ -113,6 +114,7 @@ class WebToolset(Toolset):
         if out.exists() and not overwrite:
             raise ToolError(f"'{out}' exists.", code="already_exists",
                             hint="Pass overwrite=true or another path.")  # fmt: skip
+        guard_write(out)
         if service == "wcs" and not coverage_id:
             listed = coverage.list_coverages(coverage._strip_ows_params(url))
             shown = ", ".join(c for c, _ in listed[:40]) + (" ..." if len(listed) > 40 else "")

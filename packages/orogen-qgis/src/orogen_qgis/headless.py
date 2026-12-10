@@ -17,8 +17,9 @@ from typing import BinaryIO
 
 from orogen_protocol.dispatcher import HostDispatcher, serve_stream
 from orogen_protocol.registry import ToolRegistry
-from orogen_qgis import runtime
+from orogen_qgis import policy, runtime, safety
 from orogen_qgis.toolsets import default_toolsets
+from orogen_qgis.toolsets.python import PythonToolset
 
 log = logging.getLogger("orogen_qgis")
 
@@ -41,6 +42,9 @@ def build_registry() -> ToolRegistry:
     registry = ToolRegistry()
     for toolset in default_toolsets():
         registry.register(toolset)
+    if policy.current().python:
+        registry.register(PythonToolset())
+    safety.install(registry)
     return registry
 
 
