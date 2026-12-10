@@ -175,5 +175,9 @@ def scratch() -> Path:
 
 
 def _tail(text: str, lines: int = 3) -> str:
-    keep = [ln for ln in text.splitlines() if ln.strip() and "proj_create" not in ln]
+    """The end of the child's stderr; for a crash, the fault and the innermost frames."""
+    keep = [ln.strip() for ln in text.splitlines() if ln.strip() and "proj_create" not in ln]
+    fault = next((i for i, ln in enumerate(keep) if ln.startswith("Fatal Python error")), None)
+    if fault is not None:
+        return " | ".join(keep[fault : fault + 6])
     return " | ".join(keep[-lines:])
