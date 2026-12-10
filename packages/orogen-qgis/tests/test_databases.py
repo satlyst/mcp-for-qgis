@@ -259,7 +259,8 @@ def test_gpkg_query_pages_and_is_read_only(gpkg: tuple[Any, str]) -> None:
         err(registry.call("db.query", {"connection": "work", "sql": "delete from basins"}))["code"]
         == "not_read_only"
     )
-    with pytest.raises(Exception, match="readonly"):  # the file handle itself refuses writes
+    # The file handle itself refuses writes (wording depends on the GDAL version).
+    with pytest.raises(Exception, match=r"(?i)read-?only"):
         db._gdal_read(db.resolve("work"), "delete from basins", 0, 10)
 
 

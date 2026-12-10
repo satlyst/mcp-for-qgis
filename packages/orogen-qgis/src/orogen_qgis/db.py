@@ -2234,6 +2234,25 @@ class ImportResult:
     renamed: dict[str, str] = field(default_factory=dict)
 
 
+#: Default geometry and key column names (what QGIS 3.44+ connections report).
+DEFAULT_COLUMNS = {"postgres": ("geom", "id"), "geopackage": ("geom", "pk"),
+                   "spatialite": ("geom", "pk")}  # fmt: skip
+
+
+def default_columns(conn: Conn) -> tuple[str, str]:
+    """The connection's default geometry and primary key column names.
+
+    The connection methods arrived in QGIS 3.44; older versions use the same defaults.
+    """
+    geom, pk = DEFAULT_COLUMNS.get(conn.spec.kind, ("geom", "id"))
+    qconn = conn.qconn
+    if hasattr(qconn, "defaultGeometryColumnName"):
+        geom = qconn.defaultGeometryColumnName() or geom
+    if hasattr(qconn, "defaultPrimaryKeyColumnName"):
+        pk = qconn.defaultPrimaryKeyColumnName() or pk
+    return geom, pk
+
+
 def import_layer(
     conn: Conn,
     layer: Any,
@@ -2286,12 +2305,9 @@ def import_layer(
     dest_crs = QgsCoordinateReferenceSystem(crs) if crs else layer.crs()
     if crs and not dest_crs.isValid():
         raise ToolError(f"Unknown CRS '{crs}'.", code="invalid_arguments")
-    geom_col = geometry_column or (
-        conn.qconn.defaultGeometryColumnName() if layer.isSpatial() else ""
-    )
-    if not layer.isSpatial():
-        geom_col = ""
-    pk = primary_key or conn.qconn.defaultPrimaryKeyColumnName() or "id"
+    default_geom, default_pk = default_columns(conn)
+    geom_col = (geometry_column or default_geom) if layer.isSpatial() else ""
+    pk = primary_key or default_pk
     uri, provider, options = _export_target(
         conn, schema, table, geom_col, pk, overwrite=overwrite, lowercase=lowercase
     )
