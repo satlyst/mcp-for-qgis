@@ -28,5 +28,6 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0021](0021-stac-physical-values.md) | STAC search and load with per-catalogue physical values | Accepted |
 | [0022](0022-mesh-point-cloud-virtual-layers.md) | Mesh, point cloud and virtual layers | Accepted |
 | [0023](0023-attributes-and-expressions.md) | Attributes and expressions | Accepted |
+| [0024](0024-layout-atlas-themes-3d.md) | Layout polish, atlas, bookmarks, map themes and 3D views | Accepted |
 
 Template: copy [`template.md`](template.md).

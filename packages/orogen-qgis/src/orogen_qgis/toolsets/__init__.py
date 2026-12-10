@@ -19,6 +19,7 @@ from orogen_qgis.toolsets.raster import RasterToolset
 from orogen_qgis.toolsets.stac import StacToolset
 from orogen_qgis.toolsets.style import StyleToolset
 from orogen_qgis.toolsets.system import SystemToolset
+from orogen_qgis.toolsets.views import BookmarksToolset, ThemesToolset
 from orogen_qgis.toolsets.web import WebToolset
 
 
@@ -40,10 +41,13 @@ def default_toolsets() -> list[Toolset]:
         MeshToolset(),
         ExpressionsToolset(),
         FieldsToolset(),
+        BookmarksToolset(),
+        ThemesToolset(),
     ]
 
 
 __all__ = [
+    "BookmarksToolset",
     "CrsToolset",
     "DatabaseToolset",
     "ExpressionsToolset",
@@ -58,6 +62,7 @@ __all__ = [
     "StacToolset",
     "StyleToolset",
     "SystemToolset",
+    "ThemesToolset",
     "WebToolset",
     "default_toolsets",
 ]

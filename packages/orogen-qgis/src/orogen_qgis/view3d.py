@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""3D views for map.render_3d: build the scene spec and render it in a child process.
+
+The host runs QGIS with the offscreen Qt platform, where a 3D render never finishes, and a
+broken OpenGL display kills the process outright (docs/research/layout-atlas-themes-3d-
+research.md). The child (``python -m orogen_qgis.scene3d``) runs under Xvfb with software
+OpenGL, has a timeout, and only ever writes one PNG.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from orogen_protocol import ToolError
+from orogen_qgis.scene3d import FOV_DEG
+
+#: Memory layers are written here as GeoPackages so the child can open them.
+MEMORY_PROVIDERS = ("memory",)
+#: Space around the extent when the camera distance is worked out (fraction).
+VIEW_PAD = 1.1
+
+
+def layer_spec(layer: Any, folder: Path) -> dict[str, Any]:
+    """How the child opens ``layer``: its source, provider and style.
+
+    Memory layers live only in this process, so they are copied to a GeoPackage first.
+    """
+    from qgis.core import QgsRasterLayer, QgsVectorFileWriter, QgsVectorLayer
+    from qgis.PyQt.QtXml import QDomDocument
+
+    doc = QDomDocument()
+    layer.exportNamedStyle(doc)
+    source, provider = layer.source(), layer.providerType()
+    if isinstance(layer, QgsVectorLayer) and provider in MEMORY_PROVIDERS:
+        target = folder / f"layer{len(list(folder.glob('*.gpkg')))}.gpkg"
+        options = QgsVectorFileWriter.SaveVectorOptions()
+        options.driverName = "GPKG"
+        written = QgsVectorFileWriter.writeAsVectorFormatV3(
+            layer, str(target), layer.transformContext(), options
+        )
+        if written[0] != QgsVectorFileWriter.WriterError.NoError:
+            raise ToolError(f"Could not copy memory layer '{layer.name()}' for the 3D view: "
+                            f"{written[1]}", code="io_error")  # fmt: skip
+        source, provider = str(target), "ogr"
+    elif not isinstance(layer, (QgsRasterLayer, QgsVectorLayer)):
+        raise ToolError(f"'{layer.name()}' cannot be draped in a 3D view (only raster and "
+                        "vector layers).", code="invalid_arguments")  # fmt: skip
+    return {
+        "source": source,
+        "provider": provider,
+        "name": layer.name(),
+        "kind": "raster" if isinstance(layer, QgsRasterLayer) else "vector",
+        "qml": doc.toString(),
+    }
+
+
+def camera_distance(extent: Any, width: int, height: int) -> float:
+    """Distance at which the whole extent fits the view (QGIS's 45° vertical field of view)."""
+    half = math.tan(math.radians(FOV_DEG / 2))
+    aspect = width / height
+    return VIEW_PAD * max(extent.width() / (2 * half * aspect), extent.height() / (2 * half))
+
+
+def mean_elevation(dem: Any, extent: Any, crs: Any) -> float:
+    """Mean DEM value over ``extent`` (in ``crs``), from a sample."""
+    from qgis.core import QgsCoordinateTransform, QgsProject
+
+    rect = extent
+    if dem.crs() != crs:
+        tr = QgsCoordinateTransform(crs, dem.crs(), QgsProject.instance())
+        rect = tr.transformBoundingBox(extent)
+    rect = rect.intersect(dem.extent())
+    if rect.isEmpty():
+        raise ToolError(f"The DEM '{dem.name()}' does not cover the extent.",
+                        code="invalid_arguments")  # fmt: skip
+    stats = dem.dataProvider().bandStatistics(1, extent=rect, sampleSize=250_000)
+    return float(stats.mean) if math.isfinite(stats.mean) else 0.0
+
+
+def launcher() -> tuple[list[str], dict[str, str]]:
+    """The command prefix and environment for a child that can use OpenGL.
+
+    Xvfb with software OpenGL when ``xvfb-run`` exists, else the current X display.
+
+    Raises:
+        ToolError: ``gl_unavailable`` when neither exists.
+    """
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "xcb"
+    env.pop("WAYLAND_DISPLAY", None)
+    xvfb = shutil.which("xvfb-run")
+    if xvfb:
+        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        return [xvfb, "-a", "-s", "-screen 0 1920x1080x24"], env
+    if env.get("DISPLAY"):
+        return [], env
+    raise ToolError(
+        "3D views need OpenGL: this host has no display and xvfb-run is not installed.",
+        code="gl_unavailable",
+        hint="Install Xvfb (Debian/Ubuntu: apt install xvfb) or run the host with a display.",
+    )
+
+
+def python() -> str:
+    """A Python interpreter that can import this package (QGIS builds name it otherwise)."""
+    name = os.path.basename(sys.executable).lower()
+    if name.startswith("python"):
+        return sys.executable
+    return shutil.which("python3") or sys.executable
+
+
+def run(spec: dict[str, Any], folder: Path, timeout: float) -> float:
+    """Render ``spec`` in a child process; return the render time in seconds.
+
+    Raises:
+        ToolError: ``render_timeout``, or ``render_failed`` with the child's message.
+    """
+    prefix, env = launcher()
+    spec_path = folder / "spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    cmd = [*prefix, python(), "-m", "orogen_qgis.scene3d", str(spec_path)]
+    # its own process group: on timeout xvfb-run, Xvfb and QGIS all go, none is orphaned
+    proc = subprocess.Popen(  # noqa: S603 - our interpreter, module and spec path
+        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )  # fmt: skip
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill(proc)
+        raise ToolError(
+            f"The 3D render did not finish in {timeout:g} s.",
+            code="render_timeout",
+            hint="Use a smaller image or extent, or raise timeout.",
+        ) from exc
+    report = None
+    for line in reversed(stdout.splitlines()):
+        if line.startswith("{"):
+            try:
+                report = json.loads(line)
+            except ValueError:
+                continue
+            break
+    if report is None or not report.get("ok"):
+        detail = (report or {}).get("error") or _tail(stderr) or f"exit {proc.returncode}"
+        raise ToolError(f"The 3D render failed: {detail}", code="render_failed")
+    return float(report.get("seconds", 0.0))
+
+
+def _kill(proc: subprocess.Popen[str]) -> None:
+    import signal
+
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:  # pragma: no cover - Windows
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    proc.communicate()
+
+
+def scratch() -> Path:
+    """A private folder for one render; the caller removes it."""
+    return Path(tempfile.mkdtemp(prefix="orogen-3d-"))
+
+
+def _tail(text: str, lines: int = 3) -> str:
+    keep = [ln for ln in text.splitlines() if ln.strip() and "proj_create" not in ln]
+    return " | ".join(keep[-lines:])

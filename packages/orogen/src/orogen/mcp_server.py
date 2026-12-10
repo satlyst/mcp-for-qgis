@@ -85,9 +85,16 @@ How to work:
    units checked). layers.export writes vectors and GeoTIFF/COG.
    Satellite scenes: stac_search (pick a date that covers the AOI) then stac_load with the
    item ids - it returns physical values (reflectance 0-1, kelvin) and masks cloud.
-11. Maps for people: layout.create_map builds a whole page (title, map, legend, scale bar,
-   north arrow, credits) in one call; layout.export writes PDF/PNG/SVG and returns a preview
-   image - look at it before handing the map over.
+11. Maps for people: layout_create_map builds a whole page (title, map, legend, scale bar,
+   north arrow, credits) in one call - the frame takes the extent's shape, the scale bar avoids
+   the data, raster legends get rounded values with units (legend_units={"dem": "m"});
+   layout_export writes PDF/PNG/SVG and returns a preview image - look at it before handing
+   the map over. One page per district/basin/site: layout_create_atlas (coverage layer, filter,
+   page_name; points need scale) then layout_export_atlas (.pdf = one file, folder = one file
+   per page). Named extents: bookmarks_add, then pass the name as extent anywhere. Named
+   layer sets with their styles: themes_create, then theme= in map_render or
+   layout_create_map. A 3D look at relief: map_render_3d(dem=..., azimuth = direction the
+   view looks toward, pitch, vertical_scale).
 12. Hydrology: use the orogen:hydro_* algorithms (processing_search "watershed", "strahler",
    "HAND"). orogen:hydro_basin_analysis does DEM -> catchment, streams with Strahler order,
    longest flow path and morphometry in one run; the D8 raster from orogen:hydro_flow feeds
