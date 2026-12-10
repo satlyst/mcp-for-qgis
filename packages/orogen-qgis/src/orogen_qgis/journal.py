@@ -136,11 +136,28 @@ def _style_categories() -> tuple[Any, Any]:
 
     from orogen_qgis.compat import enum
 
-    def cat(name: str) -> Any:
-        return enum(QgsMapLayer, "StyleCategory", name)
+    def combine(names: tuple[str, ...]) -> Any:
+        # OR named members: on PyQt6 (QGIS 4) "All & ~fields" decays to a plain int, which
+        # exportNamedStyle refuses. Members missing from older QGIS versions are skipped.
+        flags = None
+        for name in names:
+            try:
+                member = enum(QgsMapLayer, "StyleCategory", name)
+            except AttributeError:
+                continue
+            flags = member if flags is None else flags | member
+        return flags
 
-    field_settings = cat("Fields") | cat("Forms") | cat("AttributeTable")
-    return cat("AllStyleCategories") & ~field_settings, field_settings
+    return combine(_DISPLAY_CATEGORIES), combine(_FIELD_CATEGORIES)
+
+
+#: Style categories restored as "display" and as "field settings" (QgsMapLayer.StyleCategory).
+_FIELD_CATEGORIES = ("Fields", "Forms", "AttributeTable")
+_DISPLAY_CATEGORIES = (
+    "LayerConfiguration", "Symbology", "Symbology3D", "Labeling", "Actions", "MapTips",
+    "Diagrams", "Rendering", "CustomProperties", "GeometryOptions", "Relations", "Temporal",
+    "Legend", "Elevation", "Notes",
+)  # fmt: skip
 
 
 def _join_key(join: Any) -> tuple[Any, ...]:
