@@ -229,8 +229,11 @@ class JobManager:
         wait: float = 45.0,
         timeout: float = 6 * 3600.0,
         root: Path | None = None,
+        keep_outputs: bool = False,
     ) -> None:
         self.host_call = host_call
+        #: Keep job outputs when closing: QGIS Desktop's project still uses them (ADR-0027).
+        self.keep_outputs = keep_outputs
         self.pool = pool
         self.wait = wait
         self.timeout = timeout
@@ -366,12 +369,21 @@ class JobManager:
         return job
 
     async def close(self) -> None:
-        """Cancel unfinished jobs, stop workers and delete temporary outputs."""
+        """Cancel unfinished jobs, stop workers and delete temporary outputs.
+
+        With ``keep_outputs`` (QGIS Desktop) the outputs stay: layers in the user's project
+        read them. Like QGIS's own temporary outputs they live in the system temp folder.
+        """
         for job in self.jobs():
             if not job.done.is_set():
                 await self.cancel(job.id)
         await self.pool.close()
-        shutil.rmtree(self.root, ignore_errors=True)
+        if self.keep_outputs:
+            shutil.rmtree(self.root / "workers", ignore_errors=True)
+            with contextlib.suppress(OSError):
+                self.root.rmdir()  # only if no job wrote anything
+        else:
+            shutil.rmtree(self.root, ignore_errors=True)
 
     # -------------------------------------------------------------- execution
 
@@ -470,6 +482,9 @@ class JobManager:
             )
             return
         result = _replace_paths(result, moved)
+        # The worker's own changes log means nothing in the interactive QGIS (its ids would
+        # name other changes there); the layers added below are recorded there instead.
+        result.pop("change", None)
         data = result.get("data") or {}
         data["job_id"] = job.id
         warnings = list(result.get("warnings", []))
@@ -483,14 +498,24 @@ class JobManager:
                 )
             )
         if job.add_to_project:
-            warnings += await self._add_layers(job, data)
+            added, change = await self._add_layers(job, data)
+            warnings += added
+            if change is not None:
+                result["change"] = change
         result["data"] = data
         result["warnings"] = _dedupe([*job.plan_warnings, *warnings])
         self._finish(job, "succeeded", result)
 
-    async def _add_layers(self, job: Job, data: dict[str, Any]) -> list[dict[str, Any]]:
+    async def _add_layers(
+        self, job: Job, data: dict[str, Any]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Add the outputs to the interactive project; returns warnings and the change made.
+
+        With several outputs the change names the first entry and lists them all.
+        """
         names = {o["name"]: o.get("layer_name") for o in job.plan.get("outputs", [])}
         warnings: list[dict[str, Any]] = []
+        changes: list[dict[str, Any]] = []
         for out in data.get("outputs", []):
             if out.get("kind") not in LAYER_KINDS or not isinstance(out.get("value"), str):
                 continue
@@ -513,7 +538,16 @@ class JobManager:
             out["layer_id"] = layer.get("id")
             out["layer_name"] = layer.get("name")
             warnings += [w for w in added.get("warnings", []) if w.get("code") == "renamed"]
-        return warnings
+            if isinstance(added.get("change"), dict):
+                out["change_id"] = added["change"].get("id")
+                changes.append(added["change"])
+        if not changes:
+            return warnings, None
+        lines = [f"{c['id']}: {line}" for c in changes for line in c.get("changes") or []]
+        change = {"id": str(changes[0]["id"]), "changes": lines if len(changes) > 1
+                  else list(changes[0].get("changes") or []),
+                  "revertable": all(bool(c.get("revertable")) for c in changes)}  # fmt: skip
+        return warnings, change
 
     def _finish(self, job: Job, state: str, result: dict[str, Any]) -> None:
         if job.done.is_set():

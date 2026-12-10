@@ -1,0 +1,413 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""The Orogen host server inside QGIS Desktop (live mode, ADR-0027).
+
+A ``QTcpServer`` on the GUI thread serves the Orogen Host Protocol on a loopback port. Every
+connection must start with ``host.hello`` and the per-launch token from the connection file
+(:mod:`orogen_protocol.discovery`). Calls are queued and run one at a time, on the GUI thread,
+where QGIS objects must be used. A tool that opens a nested event loop (an approval dialog, an
+"ask the user" wait) can therefore never let a second call slip in underneath it.
+
+Around every tool call (``around_call``) the server:
+
+1. refuses it if the user paused the agent;
+2. asks the user in QGIS when the Orogen server or the plugin settings require approval;
+3. applies the safety policy of that connection (plugin settings merged with the server's);
+4. records the call for the activity panel, and attaches what the user did since the agent's
+   last call, so the agent never works from a stale picture.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import secrets
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from qgis.PyQt.QtCore import QObject, QTimer, pyqtSignal
+from qgis.PyQt.QtNetwork import QHostAddress, QTcpServer, QTcpSocket
+
+from orogen_protocol import discovery, framing, jsonrpc
+from orogen_protocol.dispatcher import HostDispatcher
+from orogen_protocol.errors import ErrorCode, ProtocolError
+from orogen_protocol.registry import ToolRegistry
+from orogen_qgis import policy
+from orogen_qgis.compat import enum
+
+log = logging.getLogger(__name__)
+
+#: Most AI clients connected at once.
+MAX_CLIENTS = 4
+
+#: approve(tool, message, arguments, connection) -> (approved, remember)
+Approver = Callable[[str, str, Any, "Connection"], "tuple[bool, bool]"]
+
+
+@dataclass
+class CallRecord:
+    """One agent call, for the activity panel."""
+
+    seq: int
+    tool: str
+    arguments: Any
+    client: str
+    started: float
+    seconds: float = 0.0
+    status: str = "running"  # running | ok | error | refused
+    message: str = ""
+    warnings: list[str] = field(default_factory=list)
+    change: str = ""
+
+
+class Connection:
+    """One connected AI client."""
+
+    def __init__(self, server: DesktopServer, socket: QTcpSocket, number: int) -> None:
+        self.server = server
+        self.socket = socket
+        self.number = number
+        self.buffer = framing.FrameBuffer()
+        self.dispatcher = HostDispatcher(
+            server.registry,
+            server.host_info(),
+            token=server.token,
+            notify=self.send,
+            around_call=server.around_call,
+        )
+        #: Tools the user allowed with "don't ask again" for this client.
+        self.remembered: set[str] = set()
+        self.connected_at = time.time()
+
+    @property
+    def client(self) -> str:
+        """The client's name from the handshake (``orogen 0.1``), or its number."""
+        info = self.dispatcher.hello_params.get("client") or {}
+        name = info.get("name") if isinstance(info, dict) else None
+        return f"{name} {info.get('version', '')}".strip() if name else f"client {self.number}"
+
+    @property
+    def authenticated(self) -> bool:
+        """True after a successful handshake."""
+        return bool(self.dispatcher.hello_params)
+
+    def policy(self) -> policy.HostPolicy:
+        """This connection's policy: the plugin's settings merged with the server's."""
+        base = self.server.base_policy()
+        sent = self.dispatcher.hello_params.get("policy")
+        if not isinstance(sent, dict):
+            return base
+        try:
+            return base.merge(policy.HostPolicy.from_dict(sent))
+        except (TypeError, ValueError, AttributeError):
+            log.error("malformed policy from %s: refusing all writes", self.client)
+            return policy.HostPolicy(write_roots=(), python=False)
+
+    def send(self, message: dict[str, Any]) -> None:
+        """Send a message to this client."""
+        if self.socket.state() == enum(QTcpSocket, "SocketState", "ConnectedState"):
+            self.socket.write(framing.encode(message))
+            self.socket.flush()
+
+
+class DesktopServer(QObject):  # type: ignore[misc]  # PyQt base class
+    """Serves the host protocol to AI clients from inside QGIS.
+
+    Args:
+        registry: The tools (every headless toolset plus the live ones).
+        info: Facts for ``host.hello``.
+        instance_name: Name shown to the user and used by ``orogen serve --instance``.
+        port: TCP port on 127.0.0.1; 0 picks a free one.
+        base_policy: The plugin's own safety settings (called for each call, so changes in the
+            settings apply at once).
+        approver: Shows the approval dialog; returns ``(approved, remember)``.
+        confirm_destructive: Plugin setting: ask before every destructive tool, whatever the
+            server's permission mode.
+        blocked: Plugin setting: the pattern blocking a tool name, or None.
+        activity: Collects what the user does between agent calls (optional).
+    """
+
+    calls_changed = pyqtSignal(object)  # CallRecord
+    clients_changed = pyqtSignal()
+    state_changed = pyqtSignal()
+
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        info: dict[str, Any],
+        *,
+        instance_name: str = "",
+        port: int = 0,
+        base_policy: Callable[[], policy.HostPolicy] | None = None,
+        approver: Approver | None = None,
+        confirm_destructive: Callable[[], bool] | None = None,
+        blocked: Callable[[str], str | None] | None = None,
+        activity: Any = None,
+    ) -> None:
+        super().__init__()
+        self.registry = registry
+        self._info = info
+        self.instance_name = instance_name or f"qgis-{os.getpid()}"
+        self.requested_port = port
+        self.token = ""
+        self.base_policy = base_policy or policy.current
+        self.approver = approver
+        self.confirm_destructive = confirm_destructive or (lambda: False)
+        self.blocked = blocked or (lambda _name: None)
+        self.activity = activity
+        self.paused = False
+        self.calls: deque[CallRecord] = deque(maxlen=500)
+        self.connections: list[Connection] = []
+        self._server: QTcpServer | None = None
+        self._queue: deque[tuple[Connection, Any]] = deque()
+        self._busy = False
+        self._seq = 0
+        self._numbers = 0
+        self._current: Connection | None = None
+        self.error = ""
+
+    # ------------------------------------------------------------------ lifecycle
+
+    @property
+    def listening(self) -> bool:
+        """True while accepting connections."""
+        return self._server is not None and self._server.isListening()
+
+    @property
+    def port(self) -> int:
+        """The port listened on (0 when stopped)."""
+        return int(self._server.serverPort()) if self.listening and self._server else 0
+
+    @property
+    def busy(self) -> bool:
+        """True while an agent call runs."""
+        return self._busy
+
+    def host_info(self) -> dict[str, Any]:
+        """``host.hello`` facts: the runtime's, plus live-mode capabilities."""
+        return {**self._info, "mode": "desktop", "instance": self.instance_name,
+                "confirm": True, "live": True}  # fmt: skip
+
+    def start(self) -> bool:
+        """Listen and publish the connection file. Returns False (and sets ``error``) on failure."""
+        if self.listening:
+            return True
+        self.token = secrets.token_urlsafe(32)
+        server = QTcpServer(self)
+        server.setMaxPendingConnections(MAX_CLIENTS)
+        address = QHostAddress(enum(QHostAddress, "SpecialAddress", "LocalHost"))
+        if not server.listen(address, self.requested_port):
+            self.error = (f"Could not listen on 127.0.0.1:{self.requested_port}: "
+                          f"{server.errorString()}")  # fmt: skip
+            log.error(self.error)
+            server.deleteLater()
+            self.state_changed.emit()
+            return False
+        server.newConnection.connect(self._accept)
+        self._server = server
+        self.error = ""
+        self.publish()
+        log.info("Orogen listening on 127.0.0.1:%d as '%s'", self.port, self.instance_name)
+        self.state_changed.emit()
+        return True
+
+    def publish(self, project: str = "") -> None:
+        """(Re)write the connection file (also when the project or name changes)."""
+        if not self.listening:
+            return
+        from qgis.core import Qgis, QgsProject
+
+        discovery.write(discovery.Instance(
+            name=self.instance_name, pid=os.getpid(), port=self.port, token=self.token,
+            qgis_version=Qgis.version(), project=project or QgsProject.instance().fileName(),
+        ))  # fmt: skip
+
+    def stop(self) -> None:
+        """Disconnect every client, stop listening and remove the connection file."""
+        discovery.remove()
+        for conn in list(self.connections):
+            conn.socket.abort()
+        self.connections.clear()
+        self._queue.clear()
+        if self._server is not None:
+            self._server.close()
+            self._server.deleteLater()
+            self._server = None
+        self.token = ""
+        self.clients_changed.emit()
+        self.state_changed.emit()
+
+    def set_paused(self, paused: bool) -> None:
+        """Pause or resume the agent: while paused every tool call is refused."""
+        self.paused = paused
+        self.state_changed.emit()
+
+    # ------------------------------------------------------------------ connections
+
+    def _accept(self) -> None:
+        assert self._server is not None
+        while self._server.hasPendingConnections():
+            socket = self._server.nextPendingConnection()
+            if socket is None:
+                break
+            if not socket.peerAddress().isLoopback() or len(self.connections) >= MAX_CLIENTS:
+                log.warning("refused a connection from %s", socket.peerAddress().toString())
+                socket.abort()
+                socket.deleteLater()
+                continue
+            self._numbers += 1
+            conn = Connection(self, socket, self._numbers)
+            self.connections.append(conn)
+            socket.readyRead.connect(lambda c=conn: self._read(c))
+            socket.disconnected.connect(lambda c=conn: self._drop(c))
+            self.clients_changed.emit()
+
+    def _drop(self, conn: Connection) -> None:
+        if conn in self.connections:
+            self.connections.remove(conn)
+            self._queue = deque(item for item in self._queue if item[0] is not conn)
+            conn.socket.deleteLater()
+            self.clients_changed.emit()
+
+    def _read(self, conn: Connection) -> None:
+        data = bytes(conn.socket.readAll())
+        try:
+            frames = conn.buffer.feed(data)
+        except ProtocolError as exc:
+            conn.send(jsonrpc.error_response(None, exc.code, exc.message))
+            conn.socket.disconnectFromHost()
+            return
+        for frame in frames:
+            if not frame.strip():
+                continue
+            try:
+                self._queue.append((conn, framing.decode(frame)))
+            except ProtocolError as exc:
+                conn.send(jsonrpc.error_response(None, exc.code, exc.message))
+        self._schedule()
+
+    def _schedule(self) -> None:
+        if self._queue and not self._busy:
+            QTimer.singleShot(0, self._drain)
+
+    def _drain(self) -> None:
+        """Handle queued messages one at a time (re-entry safe)."""
+        while self._queue and not self._busy:
+            conn, message = self._queue.popleft()
+            if conn not in self.connections:
+                continue
+            was = conn.authenticated
+            self._busy = True
+            self._current = conn
+            try:
+                reply = conn.dispatcher.handle(message)
+            finally:
+                self._busy = False
+                self._current = None
+            if reply is not None:
+                conn.send(reply)
+            if not was and conn.authenticated:
+                self.clients_changed.emit()
+            if conn.dispatcher.shutdown_requested:
+                # A desktop host is the user's QGIS: a client may disconnect, never close it.
+                conn.dispatcher.shutdown_requested = False
+                conn.socket.disconnectFromHost()
+
+    # ------------------------------------------------------------------ the call wrapper
+
+    def around_call(
+        self, name: str, arguments: Any, params: dict[str, Any], run: Callable[[], dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Pause, approval, per-connection policy, activity notes (see the module docstring)."""
+        conn = self._current
+        self._seq += 1
+        record = CallRecord(self._seq, name, arguments, conn.client if conn else "?", time.time())
+        self.calls.append(record)
+        self.calls_changed.emit(record)
+        notes = self.activity.take() if self.activity is not None else []
+        result = self._guarded(name, arguments, params, run, conn)
+        record.seconds = time.time() - record.started
+        error = result.get("error") or {}
+        if result.get("is_error"):
+            record.status = "refused" if error.get("code") in REFUSALS else "error"
+            record.message = str(error.get("message", ""))
+        else:
+            record.status = "ok"
+        record.warnings = [str(w.get("code")) for w in result.get("warnings") or []]
+        record.change = str((result.get("change") or {}).get("id", ""))
+        if notes:
+            result["user_activity"] = notes
+        self.calls_changed.emit(record)
+        return result
+
+    def _guarded(
+        self, name: str, arguments: Any, params: dict[str, Any],
+        run: Callable[[], dict[str, Any]], conn: Connection | None,
+    ) -> dict[str, Any]:  # fmt: skip
+        if self.paused:
+            return _refusal("paused_by_user", "The user paused the agent in QGIS.",
+                            "Wait for the user to resume it from the Orogen panel in QGIS, "
+                            "then continue. Do not retry in a loop.")  # fmt: skip
+        try:
+            spec = self.registry.resolve(name).spec
+        except Exception:
+            return run()  # unknown tool: the registry answers with did-you-mean
+        pattern = self.blocked(spec.qualified_name)
+        if pattern is not None:
+            return _refusal(
+                "tool_blocked",
+                f"{spec.qualified_name} is blocked in the Orogen settings in QGIS (rule "
+                f"'{pattern}').",
+                "Do this another way, or ask the user to change the blocked tools in the Orogen "
+                "panel.",
+            )
+        confirm = params.get("confirm")
+        wants = isinstance(confirm, dict) or (
+            self.confirm_destructive() and spec.destructive and not spec.read_only
+        )
+        if wants and conn is not None and spec.qualified_name not in conn.remembered:
+            message = (confirm or {}).get("message") if isinstance(confirm, dict) else None
+            if self.approver is None:
+                return _refusal("approval_required", f"{spec.qualified_name} needs the user's "
+                                "approval, and QGIS cannot show the dialog.",
+                                "Tell the user and stop.")  # fmt: skip
+            approved, remember = self.approver(
+                spec.qualified_name, message or _describe(spec, arguments), arguments, conn
+            )
+            if not approved:
+                return _refusal("not_approved", f"The user declined {spec.qualified_name} in "
+                                "QGIS.", "Do not retry it; ask the user what they want "
+                                "instead.")  # fmt: skip
+            if remember:
+                conn.remembered.add(spec.qualified_name)
+        before = policy.current()
+        policy.set_current(conn.policy() if conn is not None else self.base_policy())
+        if self.activity is not None:
+            self.activity.agent_running = True
+        try:
+            return run()
+        finally:
+            policy.set_current(before)
+            if self.activity is not None:
+                self.activity.agent_running = False
+
+
+#: Error codes that mean "not run" rather than "failed".
+REFUSALS = frozenset({"paused_by_user", "not_approved", "approval_required", "protected_layer",
+                      "path_not_allowed", "disabled", "tool_blocked"})  # fmt: skip
+
+
+def _refusal(code: str, message: str, hint: str) -> dict[str, Any]:
+    error = {"code": code, "message": message, "hint": hint, "details": {"refused_by": "qgis"}}
+    return {"is_error": True, "error": error, "warnings": []}
+
+
+def _describe(spec: Any, arguments: Any) -> str:
+    summary = (spec.description or "").strip().splitlines()[0] if spec.description else ""
+    return f"The AI wants to run {spec.qualified_name}: {summary}"
+
+
+__all__ = ["REFUSALS", "CallRecord", "Connection", "DesktopServer", "ErrorCode"]

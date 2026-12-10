@@ -46,7 +46,183 @@ class HostError(Exception):
         self.stderr = stderr
 
 
-class HostClient:
+class RpcHost:
+    """The JSON-RPC side shared by every host transport: requests, responses and progress.
+
+    Subclasses provide the transport (:meth:`_write`), the lifecycle (``start`` / ``stop`` /
+    ``alive``) and feed received lines to :meth:`_handle_line`.
+    """
+
+    #: What kind of host this is: ``"subprocess"`` (a QGIS the server owns) or ``"desktop"``
+    #: (the user's QGIS window, which the server never closes).
+    kind = "subprocess"
+
+    def __init__(self, *, start_timeout: float, call_timeout: float) -> None:
+        self.start_timeout = start_timeout
+        self.call_timeout = call_timeout
+        self.host_info: dict[str, Any] = {}
+        self.restarts = 0
+        self._ids = itertools.count(1)
+        self._pending: dict[int, asyncio.Future[Any]] = {}
+        self._progress: dict[str, ProgressCallback] = {}
+        self._start_lock = asyncio.Lock()
+        #: Safety policy sent in the handshake, for hosts that do not take it from their
+        #: environment (QGIS Desktop is already running).
+        self.handshake_policy: dict[str, Any] | None = None
+
+    # ------------------------------------------------------------------ lifecycle (subclass)
+
+    @property
+    def alive(self) -> bool:
+        """True while the host can take requests."""
+        raise NotImplementedError
+
+    async def start(self) -> dict[str, Any]:
+        """Connect (starting the host if needed), shake hands and return the host info."""
+        raise NotImplementedError
+
+    async def stop(self) -> None:
+        """Disconnect (and, for a host the server owns, stop it)."""
+        raise NotImplementedError
+
+    async def kill(self) -> None:
+        """Stop at once (cancellation, runaway job)."""
+        await self.stop()
+
+    def stderr_tail(self) -> str:
+        """The host's recent diagnostic output, if the transport has any."""
+        return ""
+
+    async def _write(self, data: bytes) -> None:
+        raise NotImplementedError
+
+    async def ensure_started(self) -> bool:
+        """Start the host if it is not running. Returns True if a (re)start happened."""
+        if self.alive and self.host_info:
+            return False
+        was_started = bool(self.host_info)
+        await self.start()
+        if was_started:
+            self.restarts += 1
+        return True
+
+    async def _hello(self, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        hello = await self.request(
+            "host.hello",
+            {
+                "protocol_versions": [PROTOCOL_VERSION],
+                "client": {"name": "orogen", "version": __version__},
+                **({"policy": self.handshake_policy} if self.handshake_policy else {}),
+                **(extra or {}),
+            },
+            timeout=self.start_timeout,
+        )
+        self.host_info = dict(hello.get("host", {}))
+        return self.host_info
+
+    # ------------------------------------------------------------------ requests
+
+    async def request(
+        self, method: str, params: dict[str, Any] | None = None, *, timeout: float | None = None
+    ) -> Any:
+        """Send a request and wait for its result.
+
+        Raises:
+            HostError: On timeout, host exit or a JSON-RPC error response.
+        """
+        if not self.alive:
+            raise HostError("The QGIS host is not running.", stderr=self.stderr_tail())
+        msg_id = next(self._ids)
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._pending[msg_id] = future
+        try:
+            await self._write(framing.encode(jsonrpc.request(msg_id, method, params)))
+        except (ConnectionError, RuntimeError, OSError) as exc:
+            self._pending.pop(msg_id, None)
+            raise HostError(f"Lost the connection to the QGIS host: {exc}") from exc
+        wait = self.call_timeout if timeout is None else timeout
+        try:
+            return await asyncio.wait_for(future, timeout=wait)
+        except asyncio.TimeoutError:
+            raise HostError(
+                f"The QGIS host did not answer '{method}' within {wait:.0f} s. It may still be "
+                "working; later calls will queue behind it.",
+                code=ErrorCode.TIMEOUT,
+            ) from None
+        finally:
+            self._pending.pop(msg_id, None)
+
+    async def list_toolsets(self) -> list[dict[str, Any]]:
+        """Return the host's toolsets with tool schemas (``tools.list``)."""
+        result = await self.request("tools.list", timeout=self.start_timeout)
+        return list(result.get("toolsets", []))
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None,
+        *,
+        progress: ProgressCallback | None = None,
+        timeout: float | None = None,
+        confirm: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run a tool on the host and return its wire-form result.
+
+        ``confirm`` asks a host that can show dialogs (QGIS Desktop) to get the user's approval
+        first; see ADR-0027.
+        """
+        call_id = f"c{next(self._ids)}"
+        if progress is not None:
+            self._progress[call_id] = progress
+        params: dict[str, Any] = {"name": name, "arguments": arguments or {}, "call_id": call_id}
+        if confirm is not None:
+            params["confirm"] = confirm
+        try:
+            result = await self.request("tools.call", params, timeout=timeout)
+        finally:
+            self._progress.pop(call_id, None)
+        if not isinstance(result, dict) or "is_error" not in result:
+            raise HostError(f"Malformed tool result from host: {result!r:.200}")
+        return result
+
+    # ------------------------------------------------------------------ incoming
+
+    def _handle_line(self, line: bytes) -> None:
+        try:
+            msg = jsonrpc.validate_message(framing.decode(line))
+        except ProtocolError as exc:
+            log.warning("bad frame from host: %s", exc.message)
+            return
+        if jsonrpc.is_response(msg):
+            future = self._pending.get(msg["id"]) if isinstance(msg.get("id"), int) else None
+            if future is None or future.done():
+                return
+            if "error" in msg:
+                err = msg["error"]
+                future.set_exception(
+                    HostError(
+                        f"Host error {err.get('code')}: {err.get('message')}",
+                        code=_error_code(err.get("code")),
+                    )
+                )
+            else:
+                future.set_result(msg["result"])
+        elif msg.get("method") == "progress":
+            params = msg.get("params") or {}
+            callback = self._progress.get(str(params.get("call_id")))
+            if callback is not None:
+                callback(
+                    float(params.get("progress", 0)), params.get("total"), params.get("message")
+                )
+
+    def _fail_pending(self, exc: HostError) -> None:
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(exc)
+        self._pending.clear()
+
+
+class HostClient(RpcHost):
     """Runs one host subprocess and multiplexes requests to it.
 
     Args:
@@ -68,20 +244,13 @@ class HostClient:
         call_timeout: float = 600.0,
         temp_dir: str | None = None,
     ) -> None:
+        super().__init__(start_timeout=start_timeout, call_timeout=call_timeout)
         self.command = command
         self.env = dict(env or {})
         self.temp_dir = temp_dir
-        self.start_timeout = start_timeout
-        self.call_timeout = call_timeout
-        self.host_info: dict[str, Any] = {}
-        self.restarts = 0
         self._proc: asyncio.subprocess.Process | None = None
-        self._ids = itertools.count(1)
-        self._pending: dict[int, asyncio.Future[Any]] = {}
-        self._progress: dict[str, ProgressCallback] = {}
         self._stderr: collections.deque[str] = collections.deque(maxlen=STDERR_TAIL)
         self._tasks: list[asyncio.Task[None]] = []
-        self._start_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -105,29 +274,10 @@ class HostClient:
                 return self.host_info
             await self._spawn()
             try:
-                hello = await self.request(
-                    "host.hello",
-                    {
-                        "protocol_versions": [PROTOCOL_VERSION],
-                        "client": {"name": "orogen", "version": __version__},
-                    },
-                    timeout=self.start_timeout,
-                )
+                return await self._hello()
             except HostError:
                 await self.stop()
                 raise
-            self.host_info = dict(hello.get("host", {}))
-            return self.host_info
-
-    async def ensure_started(self) -> bool:
-        """Start the host if it is not running. Returns True if a (re)start happened."""
-        if self.alive and self.host_info:
-            return False
-        was_started = bool(self.host_info)
-        await self.start()
-        if was_started:
-            self.restarts += 1
-        return True
 
     async def _spawn(self) -> None:
         env = {**os.environ, "PYTHONNOUSERSITE": "1", **self.env}
@@ -153,6 +303,13 @@ class HostClient:
             asyncio.create_task(self._read_stdout(self._proc)),
             asyncio.create_task(self._read_stderr(self._proc)),
         ]
+
+    async def _write(self, data: bytes) -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            raise ConnectionError("no host process")
+        proc.stdin.write(data)
+        await proc.stdin.drain()
 
     async def stop(self) -> None:
         """Ask the host to exit, then make sure it has."""
@@ -191,69 +348,6 @@ class HostClient:
             _kill_tree(proc)  # the host is gone, but its children may not be
         await self.stop()
 
-    # ------------------------------------------------------------------ requests
-
-    async def request(
-        self, method: str, params: dict[str, Any] | None = None, *, timeout: float | None = None
-    ) -> Any:
-        """Send a request and wait for its result.
-
-        Raises:
-            HostError: On timeout, host exit or a JSON-RPC error response.
-        """
-        proc = self._proc
-        if proc is None or proc.returncode is not None or proc.stdin is None:
-            raise HostError("The QGIS host is not running.", stderr=self.stderr_tail())
-        msg_id = next(self._ids)
-        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-        self._pending[msg_id] = future
-        try:
-            proc.stdin.write(framing.encode(jsonrpc.request(msg_id, method, params)))
-            await proc.stdin.drain()
-        except (ConnectionError, RuntimeError) as exc:
-            self._pending.pop(msg_id, None)
-            raise HostError(f"Lost the connection to the QGIS host: {exc}") from exc
-        wait = self.call_timeout if timeout is None else timeout
-        try:
-            return await asyncio.wait_for(future, timeout=wait)
-        except asyncio.TimeoutError:
-            raise HostError(
-                f"The QGIS host did not answer '{method}' within {wait:.0f} s. It may still be "
-                "working; later calls will queue behind it.",
-                code=ErrorCode.TIMEOUT,
-            ) from None
-        finally:
-            self._pending.pop(msg_id, None)
-
-    async def list_toolsets(self) -> list[dict[str, Any]]:
-        """Return the host's toolsets with tool schemas (``tools.list``)."""
-        result = await self.request("tools.list", timeout=self.start_timeout)
-        return list(result.get("toolsets", []))
-
-    async def call_tool(
-        self,
-        name: str,
-        arguments: dict[str, Any] | None,
-        *,
-        progress: ProgressCallback | None = None,
-        timeout: float | None = None,
-    ) -> dict[str, Any]:
-        """Run a tool on the host and return its wire-form result."""
-        call_id = f"c{next(self._ids)}"
-        if progress is not None:
-            self._progress[call_id] = progress
-        try:
-            result = await self.request(
-                "tools.call",
-                {"name": name, "arguments": arguments or {}, "call_id": call_id},
-                timeout=timeout,
-            )
-        finally:
-            self._progress.pop(call_id, None)
-        if not isinstance(result, dict) or "is_error" not in result:
-            raise HostError(f"Malformed tool result from host: {result!r:.200}")
-        return result
-
     # ------------------------------------------------------------------ readers
 
     async def _read_stdout(self, proc: asyncio.subprocess.Process) -> None:
@@ -278,34 +372,6 @@ class HostClient:
                 )
             )
 
-    def _handle_line(self, line: bytes) -> None:
-        try:
-            msg = jsonrpc.validate_message(framing.decode(line))
-        except ProtocolError as exc:
-            log.warning("bad frame from host: %s", exc.message)
-            return
-        if jsonrpc.is_response(msg):
-            future = self._pending.get(msg["id"]) if isinstance(msg.get("id"), int) else None
-            if future is None or future.done():
-                return
-            if "error" in msg:
-                err = msg["error"]
-                future.set_exception(
-                    HostError(
-                        f"Host error {err.get('code')}: {err.get('message')}",
-                        code=_error_code(err.get("code")),
-                    )
-                )
-            else:
-                future.set_result(msg["result"])
-        elif msg.get("method") == "progress":
-            params = msg.get("params") or {}
-            callback = self._progress.get(str(params.get("call_id")))
-            if callback is not None:
-                callback(
-                    float(params.get("progress", 0)), params.get("total"), params.get("message")
-                )
-
     async def _read_stderr(self, proc: asyncio.subprocess.Process) -> None:
         assert proc.stderr is not None
         while True:
@@ -316,12 +382,6 @@ class HostClient:
             if text:
                 self._stderr.append(text)
                 log.debug("host: %s", text)
-
-    def _fail_pending(self, exc: HostError) -> None:
-        for future in self._pending.values():
-            if not future.done():
-                future.set_exception(exc)
-        self._pending.clear()
 
 
 def _kill_tree(proc: asyncio.subprocess.Process) -> None:

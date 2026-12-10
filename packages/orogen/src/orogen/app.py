@@ -8,13 +8,14 @@ Transport-agnostic: the MCP adapter (:mod:`orogen.mcp_server`) and tests both dr
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from orogen.catalog import Catalog, ToolsetEntry
-from orogen.hosts import HostClient, HostError, ProgressCallback
+from orogen.hosts import HostClient, HostError, ProgressCallback, RpcHost
 from orogen.job_tools import JOB_TOOLS, JOBS_TOOLSET, run_job_tool, with_wait_argument
 from orogen.jobs import JobManager, WorkerPool
 from orogen.policy import Policy
@@ -56,27 +57,41 @@ class OrogenApp:
     """Owns the QGIS host connection, the tool catalogue and the job engine.
 
     Args:
-        host: The interactive QGIS host (holds the project).
+        host: The interactive QGIS host (holds the project): a headless subprocess, or the
+            user's QGIS Desktop.
         workers: Maximum background worker hosts for Processing jobs; 0 runs Processing on
             the interactive host (no jobs).
         job_wait: Default seconds a ``processing.run`` call waits before returning a job handle.
         job_timeout: Seconds a job may run before it is killed.
         worker_idle: Seconds an idle worker is kept.
+        policy: The safety policy.
+        worker_command: Command that starts a headless host for workers (defaults to the
+            interactive host's command; required when the interactive host is QGIS Desktop).
     """
 
     def __init__(
         self,
-        host: HostClient,
+        host: RpcHost,
         *,
         workers: int = 0,
         job_wait: float = 45.0,
         job_timeout: float = 6 * 3600.0,
         worker_idle: float = 300.0,
         policy: Policy | None = None,
+        worker_command: list[str] | None = None,
     ) -> None:
         self.host = host
         self.policy = policy or Policy()
-        host.env.update(self.policy.host_env())  # the host enforces paths and protected layers
+        # The host enforces paths and protected layers: a headless host reads the policy from
+        # its environment, QGIS Desktop receives it in the handshake.
+        host_env = self.policy.host_env()
+        worker_env = dict(host_env)
+        if isinstance(host, HostClient):
+            host.env.update(host_env)
+            worker_env = host.env  # workers run like the interactive host
+            worker_command = worker_command or host.command
+        else:
+            host.handshake_policy = json.loads(next(iter(host_env.values())))
         self.catalog = Catalog()
         self.catalog.add_local(SAFETY_TOOLSET)
         self.startup_error: str | None = None
@@ -85,19 +100,23 @@ class OrogenApp:
         self._listeners: list[Callable[[], Awaitable[None]]] = []
         self._fingerprint = self.catalog.fingerprint()
         if workers > 0:
+            if worker_command is None:
+                raise ValueError("workers need a worker_command (the headless host command)")
+            command = worker_command
 
             def make_worker() -> HostClient:
                 assert self.jobs is not None
                 return HostClient(
-                    host.command,
-                    env=host.env,
+                    command,
+                    env=worker_env,
                     start_timeout=host.start_timeout,
                     call_timeout=host.call_timeout,
                     temp_dir=str(self.jobs.root / "workers" / uuid.uuid4().hex[:8]),
                 )
 
             pool = WorkerPool(make_worker, size=workers, idle_timeout=worker_idle)
-            self.jobs = JobManager(self.call_host, pool, wait=job_wait, timeout=job_timeout)
+            self.jobs = JobManager(self.call_host, pool, wait=job_wait, timeout=job_timeout,
+                                   keep_outputs=host.kind == "desktop")  # fmt: skip
             self.catalog.add_local(JOBS_TOOLSET)
             self.catalog.patch("processing.run", with_wait_argument)
 
@@ -170,7 +189,7 @@ class OrogenApp:
             return error_result(
                 "host_error",
                 exc.message,
-                "If the host crashed, the next call restarts it with an empty project.",
+                self._recovery_hint(),
                 stderr=exc.stderr[-2000:] if exc.stderr else None,
             )
 
@@ -199,7 +218,10 @@ class OrogenApp:
                 return error_result(
                     "host_unavailable",
                     f"The QGIS host is not available: {exc.message}",
-                    "Run `orogen doctor` in a terminal to diagnose the QGIS installation.",
+                    "Ask the user to open QGIS and start the Orogen server from the Orogen "
+                    "panel; then call again."
+                    if self.host.kind == "desktop"
+                    else "Run `orogen doctor` in a terminal to diagnose the QGIS installation.",
                     stderr=exc.stderr[-2000:] if exc.stderr else None,
                 )
 
@@ -215,9 +237,12 @@ class OrogenApp:
                 close=close,
             )
         qualified = spec.qualified_name
+        confirm: dict[str, Any] | None = None
         if check is not None:
             refusal = await check(spec)
-            if refusal is not None:
+            if refusal is not None and "confirm" in refusal and "is_error" not in refusal:
+                confirm = refusal["confirm"]  # the host asks the user (QGIS Desktop)
+            elif refusal is not None:
                 return refusal
         if qualified == "safety.status":
             return {"is_error": False, "data": self.policy.summary(), "warnings": []}
@@ -230,7 +255,9 @@ class OrogenApp:
             result = await self.jobs.run_processing(dict(arguments or {}), progress=progress)
             return self._mark_restart(result, restarted)
         try:
-            result = await self.host.call_tool(qualified, arguments, progress=progress)
+            result = await self.host.call_tool(
+                qualified, arguments, progress=progress, confirm=confirm
+            )
         except HostError as exc:
             if spec.read_only and not restarted and not self.host.alive:
                 # The host died (often before it even read the call). A read-only call is safe
@@ -239,12 +266,28 @@ class OrogenApp:
             return error_result(
                 "host_error",
                 exc.message,
-                "If the host crashed, the next call restarts it with an empty project.",
+                self._recovery_hint(),
                 stderr=exc.stderr[-2000:] if exc.stderr else None,
             )
         return self._mark_restart(result, restarted)
 
+    def _recovery_hint(self) -> str:
+        if self.host.kind == "desktop":
+            return ("If QGIS was closed or its Orogen server stopped, the next call reconnects "
+                    "once it is running again.")  # fmt: skip
+        return "If the host crashed, the next call restarts it with an empty project."
+
     def _mark_restart(self, result: dict[str, Any], restarted: bool) -> dict[str, Any]:
+        if restarted and self.host.restarts and self.host.kind == "desktop":
+            new = bool(getattr(self.host, "new_session", False))
+            result.setdefault("warnings", []).insert(0, {
+                "code": "desktop_reconnected",
+                "severity": "critical" if new else "info",
+                "message": "Reconnected to a different QGIS session: the project, layers and "
+                "changes log you knew are gone. Look at the workspace again before acting."
+                if new else "The connection to QGIS was re-established (same QGIS session).",
+            })  # fmt: skip
+            return result
         if restarted and self.host.restarts:
             result.setdefault("warnings", []).insert(
                 0,

@@ -76,7 +76,14 @@ def add_parser(sub: Any) -> None:
         default=f"http://127.0.0.1:{DEFAULT_PORT}{MCP_PATH}",
         help="HTTP: the server's MCP URL.",
     )
-    p.add_argument("--name", default="orogen", help="Server name in the client.")
+    p.add_argument("--name", help="Server name in the client (default: orogen, or "
+                   "orogen-desktop with --desktop).")  # fmt: skip
+    p.add_argument(
+        "--desktop",
+        action="store_true",
+        help="Work in the user's running QGIS Desktop (needs the Orogen plugin).",
+    )
+    p.add_argument("--instance", help="With --desktop: always attach to this QGIS instance.")
     p.add_argument("--qgis-python", help="Pin this QGIS Python (default: the one found now).")
     p.add_argument("--mode", choices=("progressive", "eager"), default="progressive")
     p.add_argument("--permission", choices=("read-only", "ask", "allow"),
@@ -95,7 +102,7 @@ def run(args: argparse.Namespace) -> int:
             scope=args.scope,
             project_dir=Path(args.project_dir),
             launch=launch_for(args),
-            name=args.name,
+            name=args.name or ("orogen-desktop" if getattr(args, "desktop", False) else "orogen"),
             dry_run=args.dry_run,
             force=args.force,
         )
@@ -118,12 +125,18 @@ def launch_for(args: argparse.Namespace) -> Launch:
         serve += ["--qgis-python", python]
     elif args.qgis_python:
         raise InstallError(f"{args.qgis_python} is not a usable QGIS Python (see orogen doctor).")
+    elif getattr(args, "desktop", False):
+        pass  # QGIS Desktop does the work; a QGIS Python only adds background workers
     else:
         print(
             "warning: no QGIS Python found now; the server will search again when it starts "
             "(run `orogen doctor`).",
             file=sys.stderr,
         )
+    if getattr(args, "desktop", False):
+        serve += ["--desktop"]
+        if getattr(args, "instance", None):
+            serve += ["--instance", args.instance]
     if args.mode != "progressive":
         serve += ["--mode", args.mode]
     if getattr(args, "permission", None):

@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""Build the Orogen QGIS plugin: a zip for the plugin manager, or a dev install into a profile.
+
+The plugin folder ``orogen_desktop`` gets ``lib/orogen_qgis`` and ``lib/orogen_protocol`` (the
+GPL host code and the MIT protocol) and their licences. The proprietary server is never part of
+the plugin: it runs as a separate program (ADR-0011, ADR-0012).
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PACKAGES = HERE.parent.parent
+SOURCES = {
+    "orogen_qgis": PACKAGES / "orogen-qgis" / "src" / "orogen_qgis",
+    "orogen_protocol": PACKAGES / "orogen-protocol" / "src" / "orogen_protocol",
+}
+LICENSES = {
+    "LICENSE": PACKAGES / "orogen-qgis" / "LICENSE",
+    "LICENSE.orogen_protocol": PACKAGES / "orogen-protocol" / "LICENSE",
+}
+NAME = "orogen_desktop"
+_SKIP = shutil.ignore_patterns("__pycache__", "*.pyc", "tests")
+
+
+def version() -> str:
+    """The plugin version: orogen_qgis's version, without a dev suffix."""
+    text = (SOURCES["orogen_qgis"] / "__init__.py").read_text(encoding="utf-8")
+    found = re.search(r'__version__ = "([^"]+)"', text)
+    return re.sub(r"\.dev\d*$", "", found.group(1)) if found else "0.0.0"
+
+
+def assemble(target: Path, *, link: bool = False) -> Path:
+    """Write the plugin folder to ``target / orogen_desktop`` and return it."""
+    folder = target / NAME
+    if folder.is_symlink() or folder.is_file():
+        folder.unlink()
+    elif folder.exists():
+        shutil.rmtree(folder)
+    shutil.copytree(HERE / NAME, folder, ignore=_SKIP)
+    lib = folder / "lib"
+    lib.mkdir()
+    for name, source in SOURCES.items():
+        if link:
+            (lib / name).symlink_to(source, target_is_directory=True)
+        else:
+            shutil.copytree(source, lib / name, ignore=_SKIP)
+    for name, source in LICENSES.items():
+        if source.exists():
+            shutil.copy2(source, folder / name)
+    meta = folder / "metadata.txt"
+    meta.write_text(
+        re.sub(r"^version=.*$", f"version={version()}", meta.read_text(encoding="utf-8"),
+               flags=re.MULTILINE),
+        encoding="utf-8",
+    )  # fmt: skip
+    return folder
+
+
+def build_zip(path: Path) -> Path:
+    """Build the installable zip at ``path``."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = assemble(Path(tmp))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for file in sorted(folder.rglob("*")):
+                if file.is_file():
+                    archive.write(file, file.relative_to(folder.parent).as_posix())
+    return path
+
+
+def install(profile: Path, *, link: bool = False, enable: bool = True) -> Path:
+    """Install into a QGIS profile folder, and enable the plugin there."""
+    plugins = profile / "python" / "plugins"
+    plugins.mkdir(parents=True, exist_ok=True)
+    folder = assemble(plugins, link=link)
+    if enable:
+        ini = profile / "QGIS" / "QGIS3.ini"
+        ini.parent.mkdir(parents=True, exist_ok=True)
+        text = ini.read_text(encoding="utf-8") if ini.exists() else ""
+        if f"{NAME}=true" not in text:
+            if "[PythonPlugins]" in text:
+                text = text.replace("[PythonPlugins]", f"[PythonPlugins]\n{NAME}=true", 1)
+            else:
+                text += f"\n[PythonPlugins]\n{NAME}=true\n"
+            ini.write_text(text, encoding="utf-8")
+    return folder
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Command line entry point."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--zip", type=Path, help="Write the plugin zip here.")
+    group.add_argument("--install", type=Path, metavar="PROFILE_DIR",
+                       help="Install into this QGIS profile folder and enable it.")  # fmt: skip
+    parser.add_argument("--link", action="store_true",
+                        help="With --install: symlink the sources (development).")  # fmt: skip
+    args = parser.parse_args(argv)
+    if args.zip:
+        print(build_zip(args.zip))
+    else:
+        print(install(args.install, link=args.link))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

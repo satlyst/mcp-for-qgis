@@ -16,7 +16,7 @@ from typing import Any
 from orogen import __version__
 from orogen.app import OrogenApp
 from orogen.discovery import find_qgis_python
-from orogen.hosts import HostClient, HostError
+from orogen.hosts import HostClient, HostError, RpcHost
 
 log = logging.getLogger("orogen")
 
@@ -35,6 +35,16 @@ def _parser() -> argparse.ArgumentParser:
         "serve", help="Run the MCP server (stdio, what MCP clients launch, or Streamable HTTP)."
     )
     serve.add_argument("--qgis-python", help="Python interpreter with PyQGIS + orogen-qgis.")
+    serve.add_argument(
+        "--desktop",
+        action="store_true",
+        help="Work in the user's running QGIS Desktop (needs the Orogen plugin) instead of a "
+        "headless QGIS.",
+    )
+    serve.add_argument(
+        "--instance",
+        help="With --desktop: the QGIS instance (name or process id) when several are running.",
+    )
     serve.add_argument("--transport", choices=("stdio", "http"), default="stdio")
     serve.add_argument(
         "--host", default="127.0.0.1", help="HTTP: loopback address to bind (127.0.0.1 or ::1)."
@@ -105,6 +115,10 @@ def _parser() -> argparse.ArgumentParser:
         "--network", action="store_true", help="Also time a read of a public remote raster."
     )
 
+    desktop = sub.add_parser("desktop", help="QGIS Desktop instances running the Orogen plugin.")
+    desktop_sub = desktop.add_subparsers(dest="desktop_command")
+    desktop_sub.add_parser("list", help="List running QGIS instances Orogen can attach to.")
+
     from orogen.install import add_parser as add_install_parser
 
     add_install_parser(sub)
@@ -123,6 +137,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_install(args)
     if args.command == "doctor":
         return asyncio.run(_doctor(args.qgis_python, network=args.network))
+    if args.command == "desktop":
+        return _desktop(args)
     if args.command == "version":
         print(f"orogen {__version__}")
         return 0
@@ -158,17 +174,28 @@ def _serve(args: Any) -> int:
         return 1
     log.info("safety policy: %s", policy.summary())
     python, probes = find_qgis_python(args.qgis_python)
-    if python is None:
-        for p in probes:
-            log.error("QGIS Python %s rejected: %s", p.python, "; ".join(p.problems))
-        python = args.qgis_python or sys.executable  # start anyway; errors reach the agent
-    host = HostClient(host_command(python), call_timeout=args.call_timeout)
+    workers = args.workers
+    host: RpcHost
+    if args.desktop:
+        from orogen.desktop import DesktopHostClient
+
+        host = DesktopHostClient(args.instance, call_timeout=args.call_timeout)
+        if python is None:  # no headless QGIS for workers: Processing runs in QGIS Desktop
+            log.warning("no QGIS Python for background workers; Processing runs in QGIS Desktop")
+            workers = 0
+    else:
+        if python is None:
+            for p in probes:
+                log.error("QGIS Python %s rejected: %s", p.python, "; ".join(p.problems))
+            python = args.qgis_python or sys.executable  # start anyway; errors reach the agent
+        host = HostClient(host_command(python), call_timeout=args.call_timeout)
     app = OrogenApp(
         host,
-        workers=args.workers,
+        workers=workers,
         job_wait=args.job_wait,
         job_timeout=args.job_timeout,
         policy=policy,
+        worker_command=host_command(python) if python else None,
     )
     if listener is not None:
         from orogen.http_transport import serve as serve_http
@@ -189,6 +216,23 @@ def _serve(args: Any) -> int:
             )
         return 0
     asyncio.run(_run_stdio(app, args.mode, args.skills_dir))
+    return 0
+
+
+def _desktop(args: Any) -> int:
+    from orogen_protocol import discovery
+
+    if args.desktop_command != "list":
+        _parser().parse_args(["desktop", "--help"])
+        return 2
+    found = discovery.instances()
+    if not found:
+        print("No QGIS Desktop with the Orogen plugin is running (or its server is stopped).")
+        return 1
+    for inst in found:
+        project = inst.project or "(unsaved project)"
+        print(f"{inst.name}\tpid {inst.pid}\tport {inst.port}\tQGIS {inst.qgis_version}"
+              f"\t{project}")  # fmt: skip
     return 0
 
 

@@ -324,3 +324,24 @@ def test_unambiguous_enum_prefix_is_accepted(registry: Any, project: Any, data_d
         {"algorithm": "gdal:warpreproject", "parameters": {**base, "RESAMPLING": "Cubic"}},
     )
     assert vague["error"]["code"] == "invalid_arguments"  # two options start with "Cubic"
+
+
+def test_plan_writes_memory_outputs_to_files(
+    registry: Any, project: Any, data_dir: Path, tmp_path: Path
+) -> None:
+    """Real desktop run: a ``memory:`` output was lost in the background worker."""
+    ok(registry.call("layers.add", {"source": str(data_dir / "points.geojson")}))
+    planned = ok(registry.call("processing.plan", {
+        "algorithm": "native:buffer", "output_dir": str(tmp_path / "job"),
+        "parameters": {"INPUT": "points", "DISTANCE": 10, "OUTPUT": "memory:buffered zone"},
+    }))  # fmt: skip
+    out = planned["data"]["outputs"][0]
+    assert out["layer_name"] == "buffered zone"
+    assert Path(out["final"]) == tmp_path / "job" / "buffered_zone.gpkg"
+    assert out["staged"].endswith("buffered_zone.gpkg") and out["temporary"] is True
+    assert "memory_output_as_file" in codes(planned)
+    direct = ok(registry.call("processing.plan", {
+        "algorithm": "native:buffer",
+        "parameters": {"INPUT": "points", "DISTANCE": 10, "OUTPUT": "memory:x"},
+    }))  # fmt: skip
+    assert direct["data"]["parameters"]["OUTPUT"] == "memory:x"  # no job folder: unchanged

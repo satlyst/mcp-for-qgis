@@ -81,12 +81,42 @@ In ask mode, clients with MCP elicitation (Claude Code, for example) show an app
 Other clients get a refusal telling the agent to ask the user. See
 [ADR-0026](docs/adr/0026-editing-journal-safety.md).
 
+## Live in QGIS Desktop
+
+The Orogen AI plugin lets the agent work in the QGIS window you are using. It sees your map
+and selection, highlights what it means, asks you to click places when it needs them, and
+shows each action in a panel where you can pause it or revert its changes.
+
+```bash
+# install the plugin into a QGIS profile (or build a zip with --zip dist/orogen_desktop.zip)
+python packages/orogen-qgis/qgis_plugin/build_plugin.py --install ~/.local/share/QGIS/QGIS3/profiles/default
+# in QGIS: Plugins > Orogen AI, press Start in the panel; then connect a client:
+uv run orogen install --client claude-code --desktop
+uv run orogen desktop list                      # running QGIS instances
+```
+
+The client then runs `orogen serve --desktop`, which attaches to the running QGIS:
+
+- The plugin listens on 127.0.0.1 only, with a token that changes each time QGIS starts.
+- Approvals for destructive actions appear in QGIS.
+- The plugin's settings (protected layers, allowed folders, blocked tools) apply as well as the
+  server's policy; the stricter rule wins.
+
+Live tools:
+
+- `workspace_context`, `canvas_view` (an image with coordinates), `canvas_highlight`,
+  `selection_get` / `selection_set`;
+- `ask_on_map` (the user clicks a point, drags a box, draws a shape or picks features);
+- `workspace_notify`.
+
+See [ADR-0027](docs/adr/0027-desktop-live-mode.md).
+
 ## Repository layout
 
 | Path | What | Licence |
 |---|---|---|
 | `packages/orogen/` | MCP server: catalogue, tool search, results, host management, CLI | Proprietary |
-| `packages/orogen-qgis/` | QGIS host: tools on PyQGIS, headless worker, (later) Desktop plugin | GPL-2.0-or-later |
+| `packages/orogen-qgis/` | QGIS host: tools on PyQGIS, headless worker, QGIS Desktop plugin (`qgis_plugin/`) | GPL-2.0-or-later |
 | `packages/orogen-protocol/` | Host protocol + tool SDK (schemas, validation, registry); stdlib only | MIT |
 | `docs/` | Design, ADRs, research | Proprietary |
 

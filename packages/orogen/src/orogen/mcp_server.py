@@ -133,6 +133,29 @@ How to work:
    reads failing), call system.diagnose (network=true for remote reads) and report its fixes.
 """
 
+#: Added to the instructions when Orogen works in the user's QGIS Desktop (ADR-0027).
+DESKTOP_INSTRUCTIONS = """
+QGIS Desktop live mode: you work in the QGIS window the user is looking at, beside them.
+- Start with workspace_context: the project, layers in layer-tree order with visibility,
+  selection and unsaved edits, the active layer ("this layer"), and the map view. Call it again
+  when the user mentions something you do not know about.
+- Results may begin with USER ACTIVITY: the user changed QGIS since your last call (added a
+  layer, selected features, edited, moved the map). Take it into account before acting.
+- "These features" / "the selected ones" = selection_get. To act on them, pass the layer and
+  use selection_set / processing on selected features; do not guess fids.
+- See what the user sees: canvas_view (image with a labelled coordinate grid and the true
+  extent). Move the view with canvas_set_view; show what you mean with canvas_highlight; say
+  what you are doing in QGIS with workspace_notify (short).
+- When you need a place, area or features the user has in mind, ask them to show it:
+  ask_on_map(kind=point|rectangle|polygon|line|features, message=why). Do not guess
+  coordinates the user can click.
+- The user may need to approve a change in QGIS; not_approved or paused_by_user means stop
+  and ask in the chat. Never save the project or close layers unless asked.
+"""
+
+#: Also listed directly when attached to QGIS Desktop.
+DESKTOP_DIRECT = ("workspace.context", "canvas.view", "selection.get", "ask.on_map")
+
 
 def _annotations(read_only: bool, destructive: bool, idempotent: bool, open_world: bool,
                  title: str | None = None) -> types.ToolAnnotations:  # fmt: skip
@@ -263,6 +286,11 @@ def envelope_schema(data_schema: dict[str, Any]) -> dict[str, Any]:
             "warnings": {"type": "array", "items": WARNING_SCHEMA},
             "complete": {"type": "boolean"},
             "change": CHANGE_SCHEMA,
+            "user_activity": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "QGIS Desktop: what the user did since the previous call.",
+            },
         },
         "required": ["data", "warnings", "complete"],
     }
@@ -272,7 +300,7 @@ def build_server(
     app: OrogenApp,
     *,
     mode: Mode = "progressive",
-    direct: Iterable[str] = DEFAULT_DIRECT,
+    direct: Iterable[str] | None = None,
     skills: dict[str, Skill] | None = None,
     policy: Policy | None = None,
 ) -> Server[Any]:
@@ -281,12 +309,20 @@ def build_server(
     Args:
         app: The application core.
         mode: ``progressive`` (meta-tools plus ``direct``) or ``eager`` (every tool).
-        direct: Tools listed directly in progressive mode.
+        direct: Tools listed directly in progressive mode (default: DEFAULT_DIRECT, plus
+            DESKTOP_DIRECT when attached to QGIS Desktop).
         skills: Workflow guides; default: the bundled ones plus ``OROGEN_SKILLS_PATH``.
         policy: The safety policy; default: the app's.
     """
+    if direct is None:
+        direct = DEFAULT_DIRECT + (DESKTOP_DIRECT if app.host.kind == "desktop" else ())
     direct_set = set(direct)
-    gate = Gate(policy or app.policy)
+    gate = Gate(
+        policy or app.policy,
+        host_confirms=lambda: (
+            app.host.kind == "desktop" and bool(app.host.host_info.get("confirm"))
+        ),
+    )
     guides = skill_files.load(skill_files.search_path()) if skills is None else skills
     notifier = mcp_features.ChangeNotifier()
     app.on_catalog_change(notifier.tools_changed)
@@ -387,7 +423,7 @@ def build_server(
         version=__version__,
         title="Orogen for QGIS",
         description="Lets AI agents do real GIS work in QGIS.",
-        instructions=INSTRUCTIONS,
+        instructions=INSTRUCTIONS + (DESKTOP_INSTRUCTIONS if app.host.kind == "desktop" else ""),
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
         on_list_resources=on_list_resources,
@@ -624,6 +660,8 @@ def _ok(text: str, data: dict[str, Any]) -> types.CallToolResult:
 
 __all__ = [
     "DEFAULT_DIRECT",
+    "DESKTOP_DIRECT",
+    "DESKTOP_INSTRUCTIONS",
     "INSTRUCTIONS",
     "SKILL_TOOLS",
     "build_server",

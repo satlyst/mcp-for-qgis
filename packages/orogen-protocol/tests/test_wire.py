@@ -196,3 +196,29 @@ def test_progress_notifications_reach_stream() -> None:
         "message": "halfway",
     }
     assert msgs[1]["id"] == 7
+
+
+def test_around_call_can_refuse_or_decorate() -> None:
+    seen: list[tuple[str, object, dict]] = []
+
+    def around(name: str, arguments: object, params: dict, run: object) -> dict:
+        seen.append((name, arguments, params))
+        if params.get("confirm"):
+            return {"is_error": True, "error": {"code": "not_approved", "message": "no"}}
+        result = run()  # type: ignore[operator]
+        result["activity"] = ["the user selected 3 features"]
+        return result
+
+    d = make()
+    d.around_call = around
+    ok = d.handle(
+        jsonrpc.request(1, "tools.call", {"name": "echo.say", "arguments": {"text": "a"}})
+    )
+    assert ok is not None and ok["result"]["activity"] == ["the user selected 3 features"]
+    refused = d.handle(
+        jsonrpc.request(
+            2, "tools.call", {"name": "echo.say", "arguments": {}, "confirm": {"reason": "ask"}}
+        )
+    )
+    assert refused is not None and refused["result"]["error"]["code"] == "not_approved"
+    assert seen[1][2]["confirm"] == {"reason": "ask"}
