@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -111,6 +113,12 @@ class Catalog:
         for spec in specs:
             self._tools[spec.qualified_name] = spec
             self._mcp_names[mcp_name(spec.qualified_name)] = spec.qualified_name
+
+    def fingerprint(self) -> str:
+        """A digest of every tool's name, schemas and annotations: changes when the list does."""
+        rows = [s.to_dict() for s in self.specs()]
+        text = json.dumps(rows, sort_keys=True, default=str)
+        return hashlib.sha256(text.encode()).hexdigest()
 
     def __len__(self) -> int:
         """Number of host tools (0 means the host's tools are not loaded)."""

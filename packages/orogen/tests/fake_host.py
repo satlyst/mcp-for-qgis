@@ -8,7 +8,8 @@ import os
 import sys
 import time
 import uuid
-from typing import Any, Literal
+from dataclasses import dataclass
+from typing import Any, ClassVar, Literal
 
 from orogen_protocol import (
     CallContext,
@@ -20,6 +21,19 @@ from orogen_protocol import (
     tool,
 )
 from orogen_protocol.dispatcher import HostDispatcher, serve_stream
+
+
+@dataclass
+class Point:
+    """A point.
+
+    Args:
+        x: Easting.
+        y: Northing.
+    """
+
+    x: float
+    y: float
 
 
 class Demo(Toolset):
@@ -65,6 +79,17 @@ class Demo(Toolset):
         """Raise a tool error."""
         raise ToolError("Layer missing.", code="not_found", hint="Load it first.")
 
+    @tool(read_only=True, idempotent=True)
+    def point(self, lie: bool = False) -> Point:
+        """A dataclass result (it has an output schema).
+
+        Args:
+            lie: Return a key the schema does not allow.
+        """
+        if lie:
+            return {"x": 1.0, "y": 2.0, "z": 3.0}  # type: ignore[return-value]
+        return Point(1.0, 2.0)
+
     @tool(read_only=True)
     def noisy(self) -> dict[str, bool]:
         """Write garbage to stderr."""
@@ -76,10 +101,12 @@ class Layers(Toolset):
     name = "layers"
     description = "Layer tools."
 
+    loaded: ClassVar[list[str]] = ["dem"]
+
     @tool(read_only=True)
     def list(self) -> list[str]:
         """List layers."""
-        return ["dem"]
+        return list(self.loaded)
 
     @tool(destructive=False)
     def add(self, source: str, name: str | None = None) -> dict[str, str]:
@@ -89,6 +116,9 @@ class Layers(Toolset):
             source: Absolute path.
             name: Layer name.
         """
+        stem = os.path.splitext(os.path.basename(source))[0]
+        if (name or stem) not in self.loaded:
+            self.loaded.append(name or stem)
         if name is None:
             return {"added": source}
         with open(os.environ.get("FAKE_HOST_LOG", os.devnull), "a") as log:
