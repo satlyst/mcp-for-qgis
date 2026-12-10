@@ -173,7 +173,11 @@ def render(spec: dict[str, Any]) -> float:
 
 def main() -> int:
     """Render the spec named on the command line; print the JSON report."""
+    import faulthandler
+
     from qgis.core import QgsApplication
+
+    faulthandler.enable()  # a crash inside QGIS/OpenGL prints the Python stack for the host
 
     from orogen_qgis.runtime import _select_profile
 
