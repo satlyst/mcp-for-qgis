@@ -9,7 +9,14 @@ from typing import Any
 
 import pytest
 
-qgis_core = pytest.importorskip("qgis.core", reason="PyQGIS is not available")
+try:
+    import qgis.core  # noqa: F401
+
+    HAVE_QGIS = True
+except ImportError:  # CI's no-QGIS job: skip this package's tests without erroring
+    HAVE_QGIS = False
+
+collect_ignore_glob = [] if HAVE_QGIS else ["test_*.py"]
 
 
 @pytest.fixture(scope="session")
