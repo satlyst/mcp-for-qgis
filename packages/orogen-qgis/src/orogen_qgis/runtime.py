@@ -67,6 +67,9 @@ def ensure_processing() -> Any:
         from processing.core.Processing import Processing
 
         Processing.initialize()
+        from orogen_qgis.hydro.provider import register
+
+        register()
         _PROCESSING_READY = True
     return QgsApplication.processingRegistry()
 

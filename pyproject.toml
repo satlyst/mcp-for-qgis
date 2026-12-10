@@ -60,6 +60,9 @@ max-statements = 60
 [tool.ruff.lint.per-file-ignores]
 "**/tests/**" = ["D", "S", "PLR", "N802", "PT018"]
 "scripts/**" = ["D", "S603", "S607", "T201"]
+# QGIS Processing algorithm overrides (name, displayName, define, compute...): each algorithm's
+# HELP text is its documentation.
+"packages/orogen-qgis/src/orogen_qgis/hydro/{provider,precip}.py" = ["D101", "D102"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -80,6 +83,11 @@ explicit_package_bases = true
 module = ["qgis", "qgis.*", "processing", "processing.*", "osgeo", "osgeo.*", "numpy", "numpy.*"]
 ignore_missing_imports = true
 follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+# Hydrology is NumPy array code; NumPy is skipped above, so its functions look untyped.
+module = ["orogen_qgis.hydro.*"]
+disallow_untyped_calls = false
 
 [[tool.mypy.overrides]]
 module = ["orogen_qgis.*"]

@@ -364,3 +364,29 @@ def check_hydrology(
                 Severity.WARNING,
                 output="accumulation",
             )
+
+
+def apply_orogen_report(
+    algorithm: str, summaries: dict[str, OutputSummary], result: ToolResult[Any]
+) -> None:
+    """Turn the ``REPORT`` of an ``orogen:`` algorithm into warnings and plain data.
+
+    The hydrology algorithms (ADR-0018) return a JSON report: warnings with severities, and the
+    numbers that describe the result (areas, orders, morphometry, ...).
+    """
+    import json
+
+    summary = summaries.get("REPORT")
+    if not algorithm.startswith("orogen:") or summary is None or not isinstance(summary.value, str):
+        return
+    try:
+        report = json.loads(summary.value)
+    except ValueError:
+        return
+    for w in report.get("warnings", []):
+        try:
+            severity = Severity(w.get("severity", "warning"))
+        except ValueError:
+            severity = Severity.WARNING
+        result.warn(str(w.get("code")), str(w.get("message")), severity, **(w.get("details") or {}))
+    summary.value = report.get("data", {})
