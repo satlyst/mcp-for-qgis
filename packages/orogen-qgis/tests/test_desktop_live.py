@@ -201,6 +201,8 @@ def test_connection_needs_the_token(harness: Harness) -> None:
     raw.close()
     good = harness.client()
     assert good.host["mode"] == "desktop" and good.host["confirm"] is True
+    # Background jobs write into QGIS's Processing temp folder (deleted when QGIS exits).
+    assert "processing_" in good.host["temp_folder"] and Path(good.host["temp_folder"]).is_dir()
     names = {t["name"] for t in good.rpc("tools.list")["result"]["toolsets"]}
     assert {"workspace", "canvas", "selection", "ask", "layers", "processing"} <= names
     good.close()

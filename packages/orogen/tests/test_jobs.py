@@ -280,10 +280,13 @@ async def test_desktop_keeps_job_outputs_after_the_server_stops(tmp_path: Path) 
     host.kind = "desktop"  # what DesktopHostClient reports
     application = OrogenApp(host, workers=1)
     await application.start()
+    qgis_temp = tmp_path / "processing_qgis"  # QGIS deletes this folder when it exits
+    host.host_info["temp_folder"] = str(qgis_temp)
     res = await application.call(
         "processing.run", {"algorithm": "fake:alg", "parameters": {"SECONDS": 0}}
     )
     temp = Path(res["data"]["outputs"][0]["value"])
+    assert temp.parent.parent == qgis_temp and temp.parent.name.startswith("orogen_j")
     root = application.jobs.root if application.jobs else None
     await application.close()
     try:

@@ -59,7 +59,7 @@ class OrogenPlugin:
         self.registry = self._build_registry()
         self.server = DesktopServer(
             self.registry,
-            runtime.host_info("desktop"),
+            self._host_info(),
             instance_name=self.settings.instance_name,
             port=self.settings.port,
             base_policy=self._policy,
@@ -83,6 +83,17 @@ class OrogenPlugin:
             self._project_signals.append(signal)
         if self.settings.auto_start or os.environ.get("OROGEN_DESKTOP_AUTOSTART") == "1":
             self.server.start()
+
+    @staticmethod
+    def _host_info() -> dict[str, Any]:
+        from qgis.core import QgsProcessingUtils
+
+        from orogen_qgis import runtime
+
+        info = runtime.host_info("desktop")
+        # Background jobs write here; QGIS deletes this folder when it exits (ADR-0027).
+        info["temp_folder"] = QgsProcessingUtils.tempFolder()
+        return info
 
     def unload(self) -> None:
         """Undo everything initGui did."""

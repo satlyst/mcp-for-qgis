@@ -166,7 +166,9 @@ the in-process tests could not:
    interactive project, so `changes_revert` on it would have undone the wrong thing. Job results
    now report the change recorded where the layers were added.
 3. **Job outputs were deleted when the server stopped.** In Desktop the user's project still
-   uses them, so they now stay in the system temp folder, as QGIS's own temporary outputs do.
+   uses them, so they now stay. They go into QGIS's Processing temp folder
+   (`QgsProcessingUtils.tempFolder()`). Measured: QGIS deletes that folder, files in
+   sub-folders included, on exit, so job outputs live exactly as long as QGIS's own.
 
 Smaller findings:
 

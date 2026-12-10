@@ -89,7 +89,9 @@ ADR-0012 fixed the boundary: the GPL host code may run in QGIS, the proprietary 
    - Outputs are added to the user's project.
    - `memory:` outputs become GeoPackages in the job folder.
    - The job result reports the change made in the user's project.
-   - Job outputs are kept when the server stops.
+   - Job outputs are kept when the server stops. They are written to QGIS's own Processing
+     temp folder (the plugin reports it in the handshake), which QGIS deletes when it exits,
+     as it does its own temporary outputs.
 10. **Packaging.** `build_plugin.py` builds a zip (or a symlinked development install). It
     vendors `orogen_qgis` and `orogen_protocol` with their licences. The proprietary server is
     never inside the plugin.
