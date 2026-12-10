@@ -33,8 +33,22 @@ degrees came out near 90°, and scaling was applied twice. Orogen is designed ar
 ```bash
 scripts/dev/setup.sh            # venv on QGIS's Python, installs the workspace
 uv run orogen doctor            # checks QGIS and starts the headless host
-claude mcp add orogen -- "$PWD/.venv/bin/orogen" serve   # register with Claude Code
+uv run orogen install --client claude-code   # or cursor, vscode, codex, gemini
 ```
+
+`orogen install` writes the client's own config format (project scope by default, `--scope
+user` for all projects, `--print` to see it first). Other transports:
+
+```bash
+uv run orogen serve --transport http          # Streamable HTTP on 127.0.0.1:8410/mcp
+# prints the bearer token; set OROGEN_HTTP_BEARER to fix it for client configs:
+uv run orogen install --client cursor --transport http
+```
+
+The HTTP server listens on loopback only and needs the bearer token on every request. Besides
+tools, Orogen offers workflow guides (`list_skills`, or as MCP prompts), and resources for the
+project, layers and Processing algorithms (`orogen://project`, `orogen://layers/{layer}`,
+`orogen://algorithms/{id}`).
 
 ## Repository layout
 
