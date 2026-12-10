@@ -1,0 +1,491 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""Phase 8 on real QGIS: feature editing, edit sessions, the changes log, rollback, policy, python.
+
+Every behaviour asserted here was first observed in probes (docs/research/editing-safety-
+research.md); the numbers (transformed coordinates, rounding) are checked against QGIS itself.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+
+@pytest.fixture
+def host_policy() -> Iterator[Any]:
+    """Set the host policy for one test; restored afterwards."""
+    from orogen_qgis import policy
+
+    before = policy.current()
+    yield policy
+    policy.set_current(before)
+
+
+def call(registry: Any, tool: str, **args: Any) -> dict[str, Any]:
+    return registry.call(tool, args)
+
+
+def ok(registry: Any, tool: str, **args: Any) -> dict[str, Any]:
+    result = registry.call(tool, args)
+    assert not result["is_error"], result
+    return result
+
+
+def err(registry: Any, tool: str, **args: Any) -> dict[str, Any]:
+    result = registry.call(tool, args)
+    assert result["is_error"], result
+    return result["error"]
+
+
+def codes(result: dict[str, Any]) -> set[str]:
+    return {w["code"] for w in result.get("warnings", [])}
+
+
+def features(registry: Any, layer: str) -> list[dict[str, Any]]:
+    page = ok(registry, "layers.features", layer=layer, geometry="wkt")["data"]
+    return [{**f["attributes"], "_fid": f["fid"], "_wkt": f["geometry"]} for f in page["features"]]
+
+
+def last_change(registry: Any) -> dict[str, Any]:
+    return ok(registry, "changes.list", limit=1)["data"]["changes"][0]
+
+
+def make_sites(registry: Any, tmp_path: Path) -> str:
+    ok(registry, "layers.create", name="sites", geometry="point", crs="EPSG:32633",
+       path=str(tmp_path / "sites.gpkg"),
+       fields=[{"name": "name", "type": "string", "length": 10}, {"name": "h", "type": "integer"},
+               {"name": "v", "type": "double"}])  # fmt: skip
+    return "sites"
+
+
+# --------------------------------------------------------------------------- feature editing
+
+
+def test_layers_create(project: Any, registry: Any, tmp_path: Path) -> None:
+    mem = ok(registry, "layers.create", name="scratch", geometry="multipolygon", crs="EPSG:3857",
+             fields=[{"name": "k", "type": "integer"}], z=True)  # fmt: skip
+    assert mem["data"]["provider"] == "memory" and "memory_layer" in codes(mem)
+    assert mem["data"]["geometry_type"] == "MultiPolygonZ"
+    gpkg = ok(registry, "layers.create", name="t", geometry="none", path=str(tmp_path / "t.gpkg"))
+    assert gpkg["data"]["provider"] == "ogr" and gpkg["data"]["fields"][0]["name"] == "fid"
+    assert err(registry, "layers.create", name="x", geometry="point",
+               path=str(tmp_path / "t.gpkg"))["code"] == "already_exists"  # fmt: skip
+    assert err(registry, "layers.create", name="x", geometry="point", path=str(tmp_path / "x.shp"),
+               )["code"] == "invalid_arguments"  # fmt: skip
+
+
+def test_add_checks_values_and_geometries(project: Any, registry: Any, tmp_path: Path) -> None:
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsCoordinateTransform,
+        QgsPointXY,
+        QgsProject,
+    )
+
+    layer = make_sites(registry, tmp_path)
+    added = ok(registry, "features.add", layer=layer, features=[
+        {"attributes": {"name": "a", "h": 1, "v": 0.5}, "geometry": "POINT (500000 4649776)"},
+        {"attributes": {"name": "b", "h": 2},
+         "geometry": {"type": "Point", "coordinates": [15, 42]}},
+        {"attributes": {"NAME": "c"}, "geometry": "SRID=4326;POINT (15.1 42.1)"},
+    ])  # fmt: skip
+    assert added["data"]["fids"] == [1, 2, 3] and added["data"]["saved"]
+    assert {"geojson_wgs84", "field_matched"} <= codes(added)
+    assert added["change"]["revertable"]
+    rows = {r["name"]: r for r in features(registry, layer)}
+    expected = QgsCoordinateTransform(
+        QgsCoordinateReferenceSystem("EPSG:4326"), QgsCoordinateReferenceSystem("EPSG:32633"),
+        QgsProject.instance(),
+    ).transform(QgsPointXY(15.1, 42.1))  # fmt: skip
+    x, y = (float(v) for v in rows["c"]["_wkt"][len("Point (") : -1].split())
+    assert abs(x - expected.x()) < 0.01 and abs(y - expected.y()) < 0.01
+
+    def refused(feature: dict[str, Any], **kw: Any) -> str:
+        return str(err(registry, "features.add", layer=layer, features=[feature], **kw)["code"])
+
+    assert refused({"attributes": {"h": 2.7}, "geometry": "POINT (1 2)"}) == "invalid_value"
+    assert (
+        refused({"attributes": {"name": "elevenchars"}, "geometry": "POINT (1 2)"})
+        == "invalid_value"
+    )
+    assert refused({"attributes": {"h": 2**40}, "geometry": "POINT (1 2)"}) == "invalid_value"
+    assert refused({"attributes": {"fid": 9}, "geometry": "POINT (1 2)"}) == "invalid_arguments"
+    assert refused({"attributes": {"nope": 1}, "geometry": "POINT (1 2)"}) == "not_found"
+    assert refused({"geometry": "LINESTRING (0 0, 1 1)"}) == "geometry_type_mismatch"
+    assert (
+        refused({"geometry": {"type": "Point", "coordinates": [500000, 4649776]}}) == "crs_mismatch"
+    )
+    assert refused({"geometry": "POINT (1)"}) == "invalid_geometry"
+    assert refused({"geometry": "MULTIPOINT ((1 1), (2 2))"}) == "geometry_type_mismatch"
+    # All or nothing: one bad feature means none is added.
+    assert err(registry, "features.add", layer=layer, features=[
+        {"geometry": "POINT (1 1)"}, {"attributes": {"h": "x"}, "geometry": "POINT (1 1)"},
+    ])["code"] == "invalid_value"  # fmt: skip
+    assert len(features(registry, layer)) == 3
+    one_part = ok(registry, "features.add", layer=layer, features=[
+        {"geometry": "MULTIPOINT ((500 500))"}, {"geometry": "POINT Z (1 1 5)"},
+    ])  # fmt: skip
+    assert {"made_single", "z_dropped"} <= codes(one_part)
+
+
+def test_invalid_polygons(project: Any, registry: Any) -> None:
+    ok(registry, "layers.create", name="poly", geometry="multipolygon", crs="EPSG:3857")
+    bowtie = "POLYGON ((0 0, 1 1, 1 0, 0 1, 0 0))"
+    error = err(registry, "features.add", layer="poly", features=[{"geometry": bowtie}])
+    assert error["code"] == "invalid_geometry" and "intersect" in error["message"]
+    kept = ok(registry, "features.add", layer="poly", features=[{"geometry": bowtie}],
+              allow_invalid=True)  # fmt: skip
+    assert {"invalid_geometry", "made_multi"} <= codes(kept)
+
+
+def test_update_and_delete(project: Any, registry: Any, tmp_path: Path) -> None:
+    layer = make_sites(registry, tmp_path)
+    ok(registry, "features.add", layer=layer, features=[
+        {"attributes": {"name": n, "h": i}, "geometry": f"POINT ({i} {i})"}
+        for i, n in enumerate("abc")
+    ])  # fmt: skip
+    preview = ok(registry, "features.update", layer=layer, filter='"h" >= 1', set={"v": 9.5},
+                 dry_run=True)["data"]  # fmt: skip
+    assert preview["dry_run"] and preview["count"] == 2
+    assert {r["v"] for r in features(registry, layer)} == {None}  # nothing written
+    done = ok(registry, "features.update", layer=layer, filter='"h" >= 1', set={"v": 9.5})
+    assert done["data"]["changes"][0]["attributes"]["v"] == {"old": None, "new": 9.5}
+    ok(registry, "features.update", layer=layer, updates=[
+        {"fid": 1, "attributes": {"name": "A"}, "geometry": "POINT (10 10)"},
+    ])  # fmt: skip
+    rows = {r["_fid"]: r for r in features(registry, layer)}
+    assert rows[1]["name"] == "A" and rows[1]["_wkt"] == "Point (10 10)" and rows[2]["v"] == 9.5
+    missing = [{"fid": 99, "attributes": {"h": 1}}]
+    assert err(registry, "features.update", layer=layer, updates=missing,
+               )["code"] == "not_found"  # fmt: skip
+    assert err(registry, "features.update", layer=layer, filter="TRUE", set={"h": 1},
+               max_features=2)["code"] == "too_many_features"  # fmt: skip
+    assert err(registry, "features.delete", layer=layer, filter="TRUE",
+               max_features=2)["code"] == "too_many_features"  # fmt: skip
+    assert (
+        ok(registry, "features.delete", layer=layer, fids=[2], dry_run=True)["data"]["count"] == 1
+    )
+    ok(registry, "features.delete", layer=layer, filter="\"name\" = 'c'")
+    assert [r["_fid"] for r in features(registry, layer)] == [1, 2]
+
+
+# --------------------------------------------------------------------------- sessions and undo
+
+
+def test_edit_session_undo_commit(project: Any, registry: Any, tmp_path: Path) -> None:
+    layer = make_sites(registry, tmp_path)
+    ok(
+        registry,
+        "features.add",
+        layer=layer,
+        features=[{"attributes": {"name": "a"}, "geometry": "POINT (0 0)"}],
+    )
+    ok(registry, "edits.start", layer=layer)
+    pending = ok(
+        registry,
+        "features.add",
+        layer=layer,
+        features=[{"attributes": {"name": "b"}, "geometry": "POINT (1 1)"}],
+    )
+    assert not pending["data"]["saved"] and pending["data"]["fids"][0] < 0
+    assert "in_edit_session" in codes(pending) and "change" not in pending  # not saved: not logged
+    ok(registry, "features.update", layer=layer, updates=[{"fid": 1, "attributes": {"name": "A"}}])
+    state = ok(registry, "edits.status")["data"]["sessions"][0]
+    assert state["added"] == 1 and state["changed_attributes"] == 1
+    assert state["undo"] == ["update 1 features", "add 1 features"]
+    undone = ok(registry, "edits.undo", layer=layer)["data"]
+    assert undone["steps"] == ["update 1 features"] and undone["state"]["redo"] == [
+        "update 1 features"
+    ]
+    assert err(registry, "edits.undo", layer=layer, steps=5)["code"] == "invalid_arguments"
+    saved = ok(registry, "edits.commit", layer=layer)
+    assert saved["data"]["saved"]["added"] == 1 and saved["change"]["revertable"]
+    assert sorted(r["name"] for r in features(registry, layer)) == ["a", "b"]
+    ok(registry, "changes.revert", change_id=saved["change"]["id"])
+    assert [r["name"] for r in features(registry, layer)] == ["a"]
+    assert err(registry, "edits.commit", layer=layer)["code"] == "not_editing"
+
+
+# --------------------------------------------------------------------------- changes log
+
+
+def test_revert_cascade_and_remapped_ids(project: Any, registry: Any) -> None:
+    ok(registry, "layers.create", name="mem", geometry="point", crs="EPSG:3857",
+       fields=[{"name": "k", "type": "integer"}])  # fmt: skip
+    add = ok(registry, "features.add", layer="mem", features=[
+        {"attributes": {"k": i}, "geometry": f"POINT ({i} 0)"} for i in range(3)
+    ])["change"]["id"]  # fmt: skip
+    upd = ok(
+        registry, "features.update", layer="mem", updates=[{"fid": 2, "attributes": {"k": 20}}]
+    )["change"]["id"]
+    dele = ok(registry, "features.delete", layer="mem", fids=[2])["change"]["id"]
+    conflict = err(registry, "changes.revert", change_id=add)
+    assert conflict["code"] == "conflict" and upd in conflict["message"]
+    ok(registry, "changes.revert", change_id=dele)  # feature 2 comes back with a new id (memory)
+    rows = {r["k"]: r["_fid"] for r in features(registry, "mem")}
+    assert rows[20] not in (1, 2, 3)
+    ok(registry, "changes.revert", change_id=upd)  # finds the feature under its new id
+    assert sorted(r["k"] for r in features(registry, "mem")) == [0, 1, 2]
+    whole = ok(registry, "changes.revert", change_id=add, cascade=True)
+    assert features(registry, "mem") == [] and whole["data"]["reverted"][-1] == add
+    log = {e["id"]: e for e in ok(registry, "changes.list", limit=50)["data"]["changes"]}
+    assert log[add]["status"] == "reverted" and log[add]["reverted_by"]
+    assert err(registry, "changes.revert", change_id=add)["code"] == "already_reverted"
+    assert err(registry, "changes.revert", change_id="c999999")["code"] == "not_found"
+
+
+def test_revert_detects_later_edits(project: Any, registry: Any, tmp_path: Path) -> None:
+    from qgis.core import QgsProject
+
+    layer = make_sites(registry, tmp_path)
+    ok(
+        registry,
+        "features.add",
+        layer=layer,
+        features=[{"attributes": {"h": 1}, "geometry": "POINT (0 0)"}],
+    )
+    change = ok(
+        registry, "features.update", layer=layer, updates=[{"fid": 1, "attributes": {"h": 5}}]
+    )["change"]["id"]
+    lyr = QgsProject.instance().mapLayersByName(layer)[0]  # an edit outside Orogen (the user)
+    lyr.startEditing()
+    lyr.changeAttributeValue(1, lyr.fields().indexFromName("h"), 7)
+    lyr.commitChanges()
+    conflict = err(registry, "changes.revert", change_id=change)
+    assert conflict["code"] == "conflict" and "is now 7" in conflict["message"]
+    ok(registry, "changes.revert", change_id=change, force=True)
+    assert features(registry, layer)[0]["h"] == 1
+
+
+def test_failed_call_is_rolled_back(project: Any, registry: Any, host_policy: Any) -> None:
+    from orogen_qgis.toolsets.python import PythonToolset
+
+    host_policy.set_current(host_policy.HostPolicy(python=True))
+    registry.register(PythonToolset())
+    ok(
+        registry,
+        "layers.create",
+        name="mem",
+        geometry="point",
+        fields=[{"name": "k", "type": "integer"}],
+    )
+    ok(registry, "edits.start", layer="mem")
+    ok(
+        registry,
+        "features.add",
+        layer="mem",
+        features=[{"attributes": {"k": 1}, "geometry": "POINT (1 1)"}],
+    )
+    code = (
+        "lyr = project.mapLayersByName('mem')[0]\n"
+        "f = QgsFeature(lyr.fields()); f.setAttributes([2]); lyr.addFeature(f)\n"
+        "project.addMapLayer(QgsVectorLayer('Point?crs=EPSG:4326', 'tmp', 'memory'))\n"
+        "raise ValueError('boom')"
+    )
+    error = err(registry, "python.execute", code=code)
+    assert error["code"] == "python_error" and "were undone" in error["message"]
+    rolled = error["details"]["rolled_back"]
+    assert "tmp: layer added" in rolled and any("unsaved edits" in r for r in rolled)
+    state = ok(registry, "edits.status", layer="mem")["data"]["sessions"][0]
+    assert state["added"] == 1  # the earlier unsaved edit survives; the failed call's is gone
+    assert {lyr.name() for lyr in project.mapLayers().values()} == {"mem"}
+
+
+def test_layer_removal_style_and_settings_revert(
+    project: Any, registry: Any, tmp_path: Path
+) -> None:
+    from qgis.core import QgsProject
+
+    make_sites(registry, tmp_path)
+    ok(
+        registry,
+        "layers.create",
+        name="mem",
+        geometry="point",
+        fields=[{"name": "k", "type": "integer"}],
+    )
+    ok(
+        registry,
+        "features.add",
+        layer="mem",
+        features=[{"attributes": {"k": 4}, "geometry": "POINT (1 1)"}],
+    )
+    styled = ok(registry, "style.vector", layer="sites", color="#ff0000")["change"]
+    assert styled["changes"] == ["sites: style changed"]
+    ids = {lyr.name(): lyr.id() for lyr in QgsProject.instance().mapLayers().values()}
+    order = [n.name() for n in QgsProject.instance().layerTreeRoot().children()]
+    first = ok(registry, "layers.remove", layer="sites")["change"]["id"]
+    second = ok(registry, "layers.remove", layer="mem")["change"]["id"]
+    ok(registry, "changes.revert", change_id=first)
+    restored = ok(registry, "changes.revert", change_id=second)
+    assert restored["change"]["changes"] == ["mem: layer added"]  # no spurious "order changed"
+    assert {lyr.name(): lyr.id() for lyr in QgsProject.instance().mapLayers().values()} == ids
+    assert [n.name() for n in QgsProject.instance().layerTreeRoot().children()] == order
+    assert features(registry, "mem")[0]["k"] == 4  # the memory layer's data came back
+    sites = QgsProject.instance().mapLayersByName("sites")[0]
+    assert sites.renderer().symbol().color().name() == "#ff0000"  # with its style
+    ok(registry, "changes.revert", change_id=styled["id"], cascade=True)
+    assert sites.renderer().symbol().color().name() != "#ff0000"
+    crs = ok(registry, "project.set_crs", crs="EPSG:3857")["change"]["id"]
+    ok(registry, "changes.revert", change_id=crs)
+    assert QgsProject.instance().crs().authid() != "EPSG:3857"
+    extent = {"xmin": 0, "ymin": 0, "xmax": 1, "ymax": 1, "crs": "EPSG:4326"}
+    mark = ok(registry, "bookmarks.add", name="home", extent=extent)["change"]["id"]
+    ok(registry, "changes.revert", change_id=mark)
+    assert ok(registry, "bookmarks.list")["data"] == []
+
+
+def test_field_changes_revert_with_values(project: Any, registry: Any, tmp_path: Path) -> None:
+    layer = make_sites(registry, tmp_path)
+    ok(
+        registry,
+        "features.add",
+        layer=layer,
+        features=[{"attributes": {"h": 3, "v": 1.5}, "geometry": "POINT (0 0)"}],
+    )
+    added = ok(registry, "fields.add", layer=layer, name="w", type="double")["change"]
+    assert added["changes"] == ["sites: field(s) added: w"]  # field settings change is quiet
+    dropped = ok(registry, "fields.delete", layer=layer, fields=["v"])["change"]["id"]
+    ok(registry, "changes.revert", change_id=dropped)
+    row = features(registry, layer)[0]
+    assert row["v"] == 1.5 and "w" in row  # the dropped field came back with its value
+    ok(registry, "changes.revert", change_id=added["id"], cascade=True)
+    assert "w" not in features(registry, layer)[0]
+
+
+def test_files_written_are_logged(project: Any, registry: Any, tmp_path: Path) -> None:
+    ok(registry, "layers.create", name="mem", geometry="point")
+    out = tmp_path / "out.geojson"
+    result = ok(registry, "layers.export", layer="mem", path=str(out))
+    assert result["change"]["changes"] == [f"created {out}"]
+    entry = last_change(registry)
+    assert entry["files"] == [{"path": str(out), "created": True}] and entry["revertable"]
+    assert err(registry, "changes.revert", change_id=entry["id"])["code"] == "invalid_arguments"
+    gone = ok(registry, "changes.revert", change_id=entry["id"], delete_files=True)
+    assert gone["data"]["files_deleted"] == [str(out)] and not out.exists()
+
+
+def test_project_replacement_is_a_boundary(project: Any, registry: Any) -> None:
+    before = ok(registry, "layers.create", name="mem", geometry="point")["change"]["id"]
+    new = ok(registry, "project.new", discard_changes=True)
+    assert new["change"]["revertable"] is False
+    assert "replaced" in err(registry, "changes.revert", change_id=before)["message"]
+
+
+# --------------------------------------------------------------------------- policy
+
+
+def test_protected_layers(project: Any, registry: Any, tmp_path: Path, host_policy: Any) -> None:
+    from qgis.core import QgsProject
+
+    from orogen_qgis import safety
+
+    layer = make_sites(registry, tmp_path)
+    ok(registry, "features.add", layer=layer, features=[{"geometry": "POINT (0 0)"}])
+    host_policy.set_current(host_policy.HostPolicy(protected_layers=("sit*",)))
+    safety.protect(list(QgsProject.instance().mapLayers().values()))
+    assert (
+        err(registry, "features.add", layer=layer, features=[{"geometry": "POINT (1 1)"}])["code"]
+        == "protected_layer"
+    )
+    assert err(registry, "fields.add", layer=layer, name="w", type="double")["code"] in (
+        "not_supported",
+        "protected_layer",
+    )  # read-only: no edit session can start
+    removed = err(registry, "layers.remove", layer=layer)
+    assert removed["code"] == "protected_layer" and QgsProject.instance().mapLayersByName(layer)
+    ok(registry, "style.vector", layer=layer, color="#00ff00")  # display changes are allowed
+    over = err(
+        registry, "layers.export", layer=layer, path=str(tmp_path / "sites.gpkg"), overwrite=True
+    )
+    assert over["code"] == "protected_layer"
+    assert ok(registry, "edits.status", layer=layer)["data"]["sessions"][0]["read_only"]
+    assert len(features(registry, layer)) == 1
+
+
+def test_write_roots(project: Any, registry: Any, tmp_path: Path, host_policy: Any,
+                     monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))  # tmp_path is under /tmp
+    host_policy.set_current(host_policy.HostPolicy(write_roots=(str(allowed),)))
+    ok(registry, "layers.create", name="mem", geometry="point")
+    error = err(registry, "layers.export", layer="mem", path=str(tmp_path / "x.geojson"))
+    assert error["code"] == "path_not_allowed" and str(allowed) in error["message"]
+    assert err(registry, "project.save", path=str(tmp_path / "p.qgz"))["code"] == "path_not_allowed"
+    ok(registry, "layers.export", layer="mem", path=str(allowed / "x.geojson"))
+    ok(registry, "layers.export", layer="mem", path=str(tmp_path / "tmp" / "y.geojson"))
+
+
+def test_malformed_host_policy_fails_closed() -> None:
+    from orogen_qgis.policy import HostPolicy
+
+    broken = HostPolicy.from_env({"OROGEN_HOST_POLICY": "{not json"})
+    assert broken.write_roots == () and not broken.python
+    assert HostPolicy.from_env({}) == HostPolicy()
+
+
+# --------------------------------------------------------------------------- python
+
+
+def test_python_execute(project: Any, registry: Any, tmp_path: Path, host_policy: Any,
+                        monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    from orogen_qgis.toolsets.python import PythonToolset
+
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    host_policy.set_current(host_policy.HostPolicy(python=True, write_roots=(str(allowed),)))
+    registry.register(PythonToolset())
+    value = ok(registry, "python.execute", code="print('hi')\nx = 6 * 7\nx")["data"]
+    assert value["stdout"] == "hi\n" and value["result_json"] == 42
+    assert ok(registry, "python.execute", code="x + 1")["data"]["result_json"] == 43  # kept
+    assert (
+        ok(registry, "python.execute", code="'x' in dir()", reset=True)["data"]["result_json"]
+        is False
+    )
+    assert ok(registry, "python.execute", code="print('a' * 30000)")["data"]["truncated"]
+    timeout = err(registry, "python.execute", code="while True:\n    pass", timeout_s=1)
+    assert timeout["code"] == "timeout"
+    swallow = "try:\n    while True: pass\nexcept Exception:\n    pass"
+    assert err(registry, "python.execute", code=swallow, timeout_s=1)["code"] == "timeout"
+    assert ok(registry, "python.execute", code="1")["data"]["result_json"] == 1  # still healthy
+    denied = err(registry, "python.execute", code=f"open({str(tmp_path / 'x.txt')!r}, 'w')")
+    assert "not allowed" in denied["message"]
+    ok(registry, "python.execute", code=f"open({str(allowed / 'x.txt')!r}, 'w').write('ok')")
+    assert (
+        "start processes"
+        in err(registry, "python.execute", code="import os; os.system('true')")["message"]
+    )
+    assert (
+        "ctypes"
+        in err(registry, "python.execute", code="import ctypes; ctypes.CDLL(None)")["message"]
+    )
+    assert err(registry, "python.execute", code="def (")["code"] == "invalid_arguments"
+    add_layer = "project.addMapLayer(QgsVectorLayer('Point', 'py', 'memory')).name()"
+    changed = ok(registry, "python.execute", code=add_layer)
+    assert changed["data"]["result_json"] == "py" and changed["change"]["changes"] == [
+        "py: layer added"
+    ]
+    entry = last_change(registry)
+    assert "addMapLayer" in entry["arguments"]["code"]  # the code is in the log
+    ok(registry, "changes.revert", change_id=entry["id"])
+    assert not project.mapLayersByName("py")
+    host_policy.set_current(host_policy.HostPolicy(python=False))
+    assert err(registry, "python.execute", code="1")["code"] == "disabled"
+
+
+def test_python_toolset_only_when_enabled(qgis_app: Any, host_policy: Any) -> None:
+    from orogen_qgis.headless import build_registry
+
+    host_policy.set_current(host_policy.HostPolicy())
+    assert "python.execute" not in build_registry()
+    host_policy.set_current(host_policy.HostPolicy(python=True))
+    assert "python.execute" in build_registry()

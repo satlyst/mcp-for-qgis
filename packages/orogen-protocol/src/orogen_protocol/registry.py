@@ -9,6 +9,7 @@ Protocol; tests call it directly.
 from __future__ import annotations
 
 import difflib
+import functools
 import logging
 import re
 import traceback
@@ -77,6 +78,10 @@ class ToolsetInfo:
         }
 
 
+#: ``(spec, arguments, call_next) -> wire result``; see :meth:`ToolRegistry.add_middleware`.
+Middleware = Callable[[ToolSpec, dict[str, Any], Callable[[], dict[str, Any]]], dict[str, Any]]
+
+
 class ToolRegistry:
     """Holds toolsets and dispatches tool calls."""
 
@@ -85,6 +90,7 @@ class ToolRegistry:
         self._tools: dict[str, BoundTool] = {}
         self._filter = name_filter or NameFilter()
         self._listeners: list[Callable[[], None]] = []
+        self._middleware: list[Middleware] = []
 
     # ------------------------------------------------------------------ registration
 
@@ -121,6 +127,15 @@ class ToolRegistry:
                 listener()
             except Exception:
                 log.exception("registry change listener failed")
+
+    def add_middleware(self, middleware: Middleware) -> None:
+        """Wrap every validated tool call: ``middleware(spec, arguments, call_next) -> result``.
+
+        ``call_next()`` runs the tool (or the next middleware) and returns the wire result; a
+        middleware may inspect or replace it. The first added is the outermost. Calls that fail
+        validation never reach middleware.
+        """
+        self._middleware.append(middleware)
 
     # ------------------------------------------------------------------ lookup
 
@@ -210,22 +225,41 @@ class ToolRegistry:
         kwargs = dict(args)
         if bt.context_param is not None:
             kwargs[bt.context_param] = ctx or CallContext()
+
+        def invoke() -> dict[str, Any]:
+            try:
+                value = bt.func(**kwargs)
+            except ToolError as exc:
+                return _error_result(exc)
+            except Exception as exc:
+                log.exception("tool %s raised", bt.spec.qualified_name)
+                return _error_result(
+                    ToolError(
+                        f"{bt.spec.qualified_name} failed unexpectedly: "
+                        f"{type(exc).__name__}: {exc}",
+                        code="internal_error",
+                        hint="This is probably a bug in the tool. The project may be unchanged; "
+                        "check before retrying.",
+                        details={"trace": _trim_trace(exc)},
+                    )
+                )
+            return success_result(value)
+
+        handler: Callable[[], dict[str, Any]] = invoke
+        for middleware in reversed(self._middleware):
+            handler = functools.partial(middleware, bt.spec, dict(args), handler)
         try:
-            value = bt.func(**kwargs)
-        except ToolError as exc:
-            return _error_result(exc)
-        except Exception as exc:
-            log.exception("tool %s raised", bt.spec.qualified_name)
+            return handler()
+        except Exception as exc:  # a middleware bug must not take the host down
+            log.exception("middleware failed around %s", bt.spec.qualified_name)
             return _error_result(
                 ToolError(
-                    f"{bt.spec.qualified_name} failed unexpectedly: {type(exc).__name__}: {exc}",
+                    f"Orogen failed around {bt.spec.qualified_name}: {type(exc).__name__}: {exc}",
                     code="internal_error",
-                    hint="This is probably a bug in the tool. The project may be unchanged; "
-                    "check before retrying.",
+                    hint="This is a bug in Orogen. Check the project state before retrying.",
                     details={"trace": _trim_trace(exc)},
                 )
             )
-        return success_result(value)
 
     def __contains__(self, name: object) -> bool:
         return isinstance(name, str) and name in self._tools

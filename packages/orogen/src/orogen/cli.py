@@ -64,6 +64,23 @@ def _parser() -> argparse.ArgumentParser:
         "--skills-dir", action="append", default=[], help="Extra folder of skills (repeatable)."
     )
     serve.add_argument("--mode", choices=("progressive", "eager"), default="progressive")
+    serve.add_argument(
+        "--permission",
+        choices=("read-only", "ask", "allow"),
+        help="read-only: no changes; ask: the user approves each tool that can delete or "
+        "overwrite (needs a client with MCP elicitation); allow (default unless a policy "
+        "file says otherwise).",
+    )
+    serve.add_argument(
+        "--policy",
+        help="Project policy file (default: ./orogen.toml if present). The user policy is "
+        "~/.config/orogen/policy.toml.",
+    )
+    serve.add_argument(
+        "--allow-python",
+        action="store_true",
+        help="Enable python_execute (runs agent-written PyQGIS code in the QGIS host).",
+    )
     serve.add_argument("--call-timeout", type=float, default=600.0, help="Seconds per tool call.")
     serve.add_argument(
         "--workers",
@@ -131,6 +148,15 @@ def _serve(args: Any) -> int:
         except BindError as exc:
             print(f"orogen: {exc}", file=sys.stderr)
             return 1
+    from orogen.policy import PolicyError, load_policy
+
+    try:
+        policy = load_policy(project_file=args.policy, mode=args.permission,
+                             allow_python=args.allow_python)  # fmt: skip
+    except PolicyError as exc:
+        print(f"orogen: {exc}", file=sys.stderr)
+        return 1
+    log.info("safety policy: %s", policy.summary())
     python, probes = find_qgis_python(args.qgis_python)
     if python is None:
         for p in probes:
@@ -138,7 +164,11 @@ def _serve(args: Any) -> int:
         python = args.qgis_python or sys.executable  # start anyway; errors reach the agent
     host = HostClient(host_command(python), call_timeout=args.call_timeout)
     app = OrogenApp(
-        host, workers=args.workers, job_wait=args.job_wait, job_timeout=args.job_timeout
+        host,
+        workers=args.workers,
+        job_wait=args.job_wait,
+        job_timeout=args.job_timeout,
+        policy=policy,
     )
     if listener is not None:
         from orogen.http_transport import serve as serve_http

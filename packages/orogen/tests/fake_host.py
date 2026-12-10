@@ -58,6 +58,24 @@ class Demo(Toolset):
         return result
 
     @tool(destructive=True)
+    def erase(self, name: str) -> dict[str, str]:
+        """Pretend to delete something (a harmless destructive tool for permission tests).
+
+        Args:
+            name: What to delete.
+        """
+        return {"erased": name}
+
+    @tool(read_only=True, open_world=True)
+    def fetch(self, url: str) -> dict[str, str]:
+        """Pretend to download (a harmless open-world tool).
+
+        Args:
+            url: Address.
+        """
+        return {"fetched": url}
+
+    @tool(destructive=True)
     def crash(self) -> None:
         """Kill the host process."""
         sys.stdout.flush()

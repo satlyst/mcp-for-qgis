@@ -20,6 +20,7 @@ from orogen_qgis.attributes import (
 from orogen_qgis.delimited import is_delimited, plan_delimited
 from orogen_qgis.describe import LayerInfo, describe_layer, layer_kind, redact
 from orogen_qgis.export import ExportResult, export_layer
+from orogen_qgis.new_layer import FieldSpec, GeometryKind, create_layer
 from orogen_qgis.paths import existing_file, is_remote
 from orogen_qgis.web import check_oapif_complete, check_wfs_complete, plan_web_layer
 
@@ -589,6 +590,44 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
             cog=cog,
             overwrite=overwrite,
         )
+
+    @tool(destructive=False)
+    def create(
+        self,
+        name: str,
+        geometry: GeometryKind,
+        *,
+        crs: str = "EPSG:4326",
+        fields: list[FieldSpec] | None = None,
+        path: str | None = None,
+        z: bool = False,
+        overwrite: bool = False,
+    ) -> ToolResult[LayerInfo]:
+        """Create an empty vector layer to add features to (features_add).
+
+        Args:
+            name: Layer name.
+            geometry: point, multipoint, line, multiline, polygon, multipolygon, or none (a
+                table).
+            crs: CRS of the layer, e.g. EPSG:32633 (ignored for a table).
+            fields: ``[{"name": "height", "type": "double"}]``; types: integer, integer64,
+                double, string, date, datetime, boolean.
+            path: Absolute .gpkg path to store it in a new GeoPackage; default: a temporary
+                memory layer (lost when the project closes unless exported).
+            z: Geometries carry heights (Z).
+            overwrite: Replace an existing GeoPackage at path.
+        """
+        layer = create_layer(name, geometry, crs=crs, fields=fields, path=path, z=z,
+                             overwrite=overwrite)  # fmt: skip
+        result = describe_layer(layer)
+        if path is None:
+            result.warn(
+                "memory_layer",
+                "This is a memory layer: it is lost when the project closes. Pass path= or use "
+                "layers_export to keep it.",
+                Severity.INFO,
+            )
+        return result
 
     @tool(destructive=True, idempotent=True)
     def remove(self, layer: str) -> dict[str, str]:

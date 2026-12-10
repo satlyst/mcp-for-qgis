@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from orogen_protocol import ToolError, ToolResult, Toolset, tool
 from orogen_qgis import stac
+from orogen_qgis.paths import guard_write
 from orogen_qgis.stac import LoadResult, Resampling, SearchResult
 from orogen_qgis.toolsets.web import _add_raster, resolve_aoi
 
@@ -215,6 +216,7 @@ class StacToolset(Toolset):
         if out.exists() and not overwrite:
             raise ToolError(f"'{out}' exists.", code="already_exists",
                             hint="Pass overwrite=true or another path.")  # fmt: skip
+        guard_write(out)
         if not items or not bands:
             raise ToolError("Give items and bands.", code="invalid_arguments")
         if len(items) > MAX_LOAD_ITEMS:

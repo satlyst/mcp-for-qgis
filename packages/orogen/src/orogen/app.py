@@ -13,11 +13,41 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from orogen.catalog import Catalog
+from orogen.catalog import Catalog, ToolsetEntry
 from orogen.hosts import HostClient, HostError, ProgressCallback
 from orogen.job_tools import JOB_TOOLS, JOBS_TOOLSET, run_job_tool, with_wait_argument
 from orogen.jobs import JobManager, WorkerPool
+from orogen.policy import Policy
 from orogen.results import error_result
+from orogen_protocol import ToolSpec
+
+#: Checks a call before it runs; returns a wire-form refusal or None (see orogen.gate).
+CallCheck = Callable[[ToolSpec], Awaitable[dict[str, Any] | None]]
+
+SAFETY_TOOLSET = ToolsetEntry(
+    name="safety",
+    version="1",
+    description="The safety policy this server runs under: permission mode and restrictions.",
+    tools=(
+        ToolSpec(
+            toolset="safety",
+            name="status",
+            description=(
+                "The safety policy in force: permission mode (read-only, ask, allow), whether "
+                "python_execute and the network are allowed, folders files may be written to, "
+                "blocked tools and protected layers, and the policy files they come from. "
+                "Refusals with codes tool_blocked, read_only_mode, approval_required, "
+                "not_approved, network_disabled, protected_layer or path_not_allowed come from "
+                "this policy: tell the user rather than working around them."
+            ),
+            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            title="Safety policy",
+            read_only=True,
+            destructive=False,
+            idempotent=True,
+        ),
+    ),
+)
 
 log = logging.getLogger(__name__)
 
@@ -42,9 +72,13 @@ class OrogenApp:
         job_wait: float = 45.0,
         job_timeout: float = 6 * 3600.0,
         worker_idle: float = 300.0,
+        policy: Policy | None = None,
     ) -> None:
         self.host = host
+        self.policy = policy or Policy()
+        host.env.update(self.policy.host_env())  # the host enforces paths and protected layers
         self.catalog = Catalog()
+        self.catalog.add_local(SAFETY_TOOLSET)
         self.startup_error: str | None = None
         self.jobs: JobManager | None = None
         self._start_task: asyncio.Task[None] | None = None
@@ -146,8 +180,12 @@ class OrogenApp:
         arguments: dict[str, Any] | None,
         *,
         progress: ProgressCallback | None = None,
+        check: CallCheck | None = None,
     ) -> dict[str, Any]:
-        """Run a tool by any accepted name; always return a wire-form result."""
+        """Run a tool by any accepted name; always return a wire-form result.
+
+        ``check`` (the permission gate) sees the resolved tool before it runs and may refuse.
+        """
         await self.ready()
         restarted = False
         if not self.host.alive or not len(self.catalog):
@@ -177,6 +215,12 @@ class OrogenApp:
                 close=close,
             )
         qualified = spec.qualified_name
+        if check is not None:
+            refusal = await check(spec)
+            if refusal is not None:
+                return refusal
+        if qualified == "safety.status":
+            return {"is_error": False, "data": self.policy.summary(), "warnings": []}
         if qualified in JOB_TOOLS and self.jobs is not None:
             return await run_job_tool(self.jobs, qualified, dict(arguments or {}), spec, progress)
         if qualified == "processing.run" and self.jobs is not None:

@@ -45,6 +45,10 @@ def render_text(result: dict[str, Any]) -> str:
         parts.append("NOTE: this result is PARTIAL (complete=false); do not treat it as the whole.")
     if result.get("text"):
         parts.append(str(result["text"]))
+    change = result.get("change")
+    if isinstance(change, dict) and change.get("id"):
+        how = "revert with changes_revert" if change.get("revertable") else "not revertable"
+        parts.append(f"CHANGE {change['id']} ({how}): " + "; ".join(change.get("changes") or []))
     data = result.get("data")
     if data is not None or not parts:
         parts.append(_dump(data, MAX_TEXT_CHARS))
@@ -76,6 +80,8 @@ def to_call_result(result: dict[str, Any], *, structured: bool = True) -> types.
             "warnings": result.get("warnings") or [],
             "complete": result.get("complete", True),
         }
+        if isinstance(result.get("change"), dict):
+            envelope["change"] = result["change"]
     return types.CallToolResult(
         content=content, structured_content=envelope, is_error=bool(result.get("is_error"))
     )

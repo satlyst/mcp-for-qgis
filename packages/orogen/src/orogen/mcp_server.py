@@ -24,13 +24,16 @@ from typing import Any, Literal
 
 import mcp_types as types
 from mcp.server.lowlevel import NotificationOptions, Server
+from mcp.server.request_state import RequestStateBoundary, RequestStateSecurity
 from mcp.server.subscriptions import ListenHandler
 
 from orogen import __version__, mcp_features
 from orogen import skills as skill_files
-from orogen.app import OrogenApp
+from orogen.app import CallCheck, OrogenApp
 from orogen.catalog import mcp_name
+from orogen.gate import Gate, NeedsInput
 from orogen.hosts import ProgressCallback
+from orogen.policy import Policy
 from orogen.results import error_result, render_text, to_call_result
 from orogen.skills import Skill
 from orogen_protocol.validation import validate
@@ -117,7 +120,16 @@ How to work:
    for changes (one transaction; dry_run first), db_add_layer to map a table or query,
    db_import_layer to write a layer into a table. Measure geographic geometries with
    ::geography or ST_Transform to a projected CRS.
-14. If tools fail in ways that look environmental (missing algorithms, import errors, remote
+14. Editing data: layers_create makes an empty layer (memory or GeoPackage);
+   features_add / features_update / features_delete write features (WKT or GeoJSON, CRS
+   stated; values and geometries are checked and read back; dry_run first for bulk changes;
+   each call is one undo step). edits_status / edits_commit / edits_rollback / edits_undo
+   manage edit sessions. Every change a tool makes is logged: changes_list shows what each
+   call changed, changes_revert undoes one (it refuses if later edits conflict).
+   Refusals with codes tool_blocked, read_only_mode, approval_required, not_approved,
+   network_disabled, protected_layer or path_not_allowed come from the user's safety policy
+   (safety_status shows it): tell the user; never work around them.
+15. If tools fail in ways that look environmental (missing algorithms, import errors, remote
    reads failing), call system.diagnose (network=true for remote reads) and report its fixes.
 """
 
@@ -226,6 +238,18 @@ WARNING_SCHEMA: dict[str, Any] = {
 }
 
 
+#: The changes-log entry a tool call made (present when it changed something).
+CHANGE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string"},
+        "changes": {"type": "array", "items": {"type": "string"}},
+        "revertable": {"type": "boolean"},
+    },
+    "required": ["id", "changes", "revertable"],
+}
+
+
 def envelope_schema(data_schema: dict[str, Any]) -> dict[str, Any]:
     """The ``outputSchema`` of a tool whose ``data`` follows ``data_schema``.
 
@@ -238,6 +262,7 @@ def envelope_schema(data_schema: dict[str, Any]) -> dict[str, Any]:
             "data": data_schema,
             "warnings": {"type": "array", "items": WARNING_SCHEMA},
             "complete": {"type": "boolean"},
+            "change": CHANGE_SCHEMA,
         },
         "required": ["data", "warnings", "complete"],
     }
@@ -249,6 +274,7 @@ def build_server(
     mode: Mode = "progressive",
     direct: Iterable[str] = DEFAULT_DIRECT,
     skills: dict[str, Skill] | None = None,
+    policy: Policy | None = None,
 ) -> Server[Any]:
     """Create the MCP server for ``app``.
 
@@ -257,8 +283,10 @@ def build_server(
         mode: ``progressive`` (meta-tools plus ``direct``) or ``eager`` (every tool).
         direct: Tools listed directly in progressive mode.
         skills: Workflow guides; default: the bundled ones plus ``OROGEN_SKILLS_PATH``.
+        policy: The safety policy; default: the app's.
     """
     direct_set = set(direct)
+    gate = Gate(policy or app.policy)
     guides = skill_files.load(skill_files.search_path()) if skills is None else skills
     notifier = mcp_features.ChangeNotifier()
     app.on_catalog_change(notifier.tools_changed)
@@ -289,15 +317,33 @@ def build_server(
         meta = [*META_TOOLS, *(SKILL_TOOLS if guides else ())]
         return types.ListToolsResult(tools=[*meta, *(to_mcp_tool(s) for s in listed_specs())])
 
-    async def on_call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+    async def on_call_tool(
+        ctx: Any, params: types.CallToolRequestParams
+    ) -> types.CallToolResult | types.InputRequiredResult:
         notifier.track(ctx)
         args = dict(params.arguments or {})
         progress = _progress_sender(ctx)
         if params.name in _SKILL_NAMES:
             return _call_skill_tool(guides, params.name, args)
         if params.name in _META_NAMES:
-            return await _call_meta(app, params.name, args, progress)
-        result = await app.call(params.name, args, progress=progress)
+            raw = args.get("arguments")
+            inner: dict[str, Any] = raw if isinstance(raw, dict) else {}
+
+            async def check_inner(spec: Any) -> dict[str, Any] | None:
+                return await gate.check(ctx, spec, inner, params)
+
+            try:
+                return await _call_meta(app, params.name, args, progress, check_inner)
+            except NeedsInput as exc:
+                return exc.result
+
+        async def check(spec: Any) -> dict[str, Any] | None:
+            return await gate.check(ctx, spec, args, params)
+
+        try:
+            result = await app.call(params.name, args, progress=progress, check=check)
+        except NeedsInput as exc:
+            return exc.result
         spec = app.catalog.get(params.name)
         listed = spec is not None and (mode == "eager" or spec.qualified_name in direct_set)
         return _checked_result(result, spec.output_schema if listed and spec else None)
@@ -352,7 +398,12 @@ def build_server(
         on_completion=on_completion,
         on_subscriptions_listen=ListenHandler(notifier.bus),
     )
+    # Seal the request state of 2026-07-28 approval rounds, so a client cannot forge one.
+    server.middleware.append(
+        RequestStateBoundary(RequestStateSecurity.ephemeral(), default_audience="orogen")
+    )
     server.orogen_notifier = notifier  # type: ignore[attr-defined]  # for tests and transports
+    server.orogen_gate = gate  # type: ignore[attr-defined]
     return server
 
 
@@ -438,7 +489,11 @@ async def _report(session: Any, progress: float, total: float | None, message: s
 
 
 async def _call_meta(
-    app: OrogenApp, name: str, args: dict[str, Any], progress: ProgressCallback | None = None
+    app: OrogenApp,
+    name: str,
+    args: dict[str, Any],
+    progress: ProgressCallback | None = None,
+    check: CallCheck | None = None,
 ) -> types.CallToolResult:
     if name == "call_tool":
         tool_name = args.get("name")
@@ -449,7 +504,7 @@ async def _call_meta(
                     "invalid_arguments", "call_tool needs 'name' (string) and 'arguments' (object)."
                 )
             )
-        return to_call_result(await app.call(tool_name, arguments, progress=progress))
+        return to_call_result(await app.call(tool_name, arguments, progress=progress, check=check))
 
     if not len(app.catalog):
         await app.call("project.info", {})  # triggers a (re)start attempt
