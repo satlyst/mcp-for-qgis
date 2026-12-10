@@ -13,6 +13,7 @@ from __future__ import annotations
 import difflib
 import re
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -119,6 +120,51 @@ class RunResult:
     outputs: list[OutputSummary]
     elapsed_seconds: float
     log: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PlannedOutput:
+    """Where one output goes.
+
+    Args:
+        name: Output parameter name.
+        final: Where the output ends up, or ``None`` if it is not a file (memory, database).
+        staged: What the run writes to. A hidden folder next to ``final`` for file outputs,
+            so a failed or cancelled run never leaves a half-written file at ``final``.
+        layer_name: Layer name to use if the output is added to the project.
+        temporary: True if no path was given and the output goes to the run's output folder.
+    """
+
+    name: str
+    final: str | None
+    staged: str
+    layer_name: str | None = None
+    temporary: bool = False
+
+
+@dataclass
+class RunPlan:
+    """A checked, self-contained recipe for a run, portable to another QGIS process.
+
+    Args:
+        algorithm: Algorithm id.
+        parameters: Parameter values with layers replaced by their data sources.
+        outputs: Planned destination of every output.
+        staging_dirs: Hidden folders the run writes into; they must exist before it starts.
+        project_crs: Project CRS (authority id or WKT), which sets distance/area context.
+        ellipsoid: Project ellipsoid used for ellipsoidal measures, or ``None``.
+        portable: False if an input exists only in this process (a memory layer).
+        reason: Why the plan is not portable.
+    """
+
+    algorithm: str
+    parameters: dict[str, Any]
+    outputs: list[PlannedOutput]
+    staging_dirs: list[str]
+    project_crs: str | None
+    ellipsoid: str | None
+    portable: bool = True
+    reason: str | None = None
 
 
 def _plain(text: str) -> str:
@@ -246,6 +292,63 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
             result.warn("deprecated", f"{alg.id()} is deprecated; prefer a newer algorithm.")
         return result
 
+    @tool(read_only=True)
+    def plan(
+        self,
+        algorithm: str,
+        parameters: dict[str, Any],
+        *,
+        output_dir: str | None = None,
+        output_names: dict[str, str] | None = None,
+        overwrite: bool = False,
+    ) -> ToolResult[RunPlan]:
+        """Check parameters and preview warnings without running anything (a dry run).
+
+        Does every check ``processing.run`` does, reports the same pre-run warnings, and
+        returns a self-contained plan: layers replaced by their data sources and each output's
+        destination. Orogen uses it to run algorithms in background worker processes.
+
+        Args:
+            algorithm: Algorithm id such as ``native:buffer``.
+            parameters: Parameter values keyed by name (see ``processing.describe``).
+            output_dir: Existing or new absolute folder for outputs given no path (default:
+                QGIS temporary files).
+            output_names: Layer names for outputs, keyed by output name.
+            overwrite: Allow replacing existing output files.
+        """
+        from qgis.core import QgsProject
+
+        alg = find_algorithm(algorithm)
+        result: ToolResult[RunPlan] = ToolResult()
+        values, _context, infos = _prepare(alg, parameters, result, overwrite=overwrite)
+        if output_dir is not None and not Path(output_dir).is_absolute():
+            raise ToolError("output_dir must be an absolute path.", code="invalid_arguments")
+        portable: dict[str, Any] = {}
+        reasons: list[str] = []
+        outputs = {i.name for i in infos if i.is_output}
+        for name, value in values.items():
+            if name not in outputs:
+                portable[name] = _portable_value(name, value, reasons)
+        planned, staging = _plan_outputs(
+            alg, infos, values, output_dir=output_dir, names=output_names or {}
+        )
+        for out in planned:
+            portable[out.name] = out.staged
+        project = QgsProject.instance()
+        crs = project.crs()
+        ellipsoid = project.ellipsoid()
+        result.data = RunPlan(
+            algorithm=alg.id(),
+            parameters=portable,
+            outputs=planned,
+            staging_dirs=staging,
+            project_crs=(crs.authid() or crs.toWkt()) if crs.isValid() else None,
+            ellipsoid=None if ellipsoid in ("", "NONE") else ellipsoid,
+            portable=not reasons,
+            reason="; ".join(reasons) or None,
+        )
+        return result
+
     @tool(destructive=False)
     def run(
         self,
@@ -272,31 +375,9 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
             overwrite: Allow replacing existing output files.
             ctx: Call context (progress, cancellation), injected by the registry.
         """
-        from qgis.core import QgsProcessingContext, QgsProject
-
         alg = find_algorithm(algorithm)
-        infos, schema = algorithm_schema(alg)
-        problems = validate(parameters, schema)
-        if problems:
-            raise ToolError(
-                f"Invalid parameters for {alg.id()}: {len(problems)} problem(s).",
-                code="invalid_arguments",
-                hint="Fix every listed problem. processing.describe shows each parameter.",
-                details={"problems": problems},
-            )
         result: ToolResult[RunResult] = ToolResult()
-        values, layers = _convert(alg, infos, parameters, overwrite=overwrite)
-        _pre_run_warnings(alg, infos, given=parameters, values=values, layers=layers, result=result)
-
-        context = QgsProcessingContext()
-        context.setProject(QgsProject.instance())
-        ok, message = alg.checkParameterValues(values, context)
-        if not ok:
-            raise ToolError(
-                f"{alg.id()} rejected the parameters: {message}",
-                code="invalid_arguments",
-                hint="processing.describe lists each parameter's type and options.",
-            )
+        values, context = _prepare(alg, parameters, result, overwrite=overwrite)[:2]
 
         feedback = _make_feedback(ctx)
         started = time.monotonic()
@@ -453,6 +534,136 @@ def _convert(
         if info.type == "field" and info.name in values and info.parent:
             check_fields(info, values[info.name], layers.get(info.parent))
     return values, layers
+
+
+def _prepare(
+    alg: Any, parameters: dict[str, Any], result: ToolResult[Any], *, overwrite: bool
+) -> tuple[dict[str, Any], Any, list[ParameterInfo]]:
+    """Validate and convert parameters, add pre-run warnings. Raises before anything runs."""
+    from qgis.core import QgsProcessingContext, QgsProject
+
+    infos, schema = algorithm_schema(alg)
+    _match_enum_labels(infos, parameters, result)
+    problems = validate(parameters, schema)
+    if problems:
+        raise ToolError(
+            f"Invalid parameters for {alg.id()}: {len(problems)} problem(s).",
+            code="invalid_arguments",
+            hint="Fix every listed problem. processing.describe shows each parameter.",
+            details={"problems": problems},
+        )
+    values, layers = _convert(alg, infos, parameters, overwrite=overwrite)
+    _pre_run_warnings(alg, infos, given=parameters, values=values, layers=layers, result=result)
+    context = QgsProcessingContext()
+    context.setProject(QgsProject.instance())
+    ok, message = alg.checkParameterValues(values, context)
+    if not ok:
+        raise ToolError(
+            f"{alg.id()} rejected the parameters: {message}",
+            code="invalid_arguments",
+            hint="processing.describe lists each parameter's type and options.",
+        )
+    return values, context, infos
+
+
+def _match_enum_labels(
+    infos: list[ParameterInfo], parameters: dict[str, Any], result: ToolResult[Any]
+) -> None:
+    """Accept an unambiguous start of an enum label ("Bilinear" -> "Bilinear (2x2 Kernel)").
+
+    Edits ``parameters`` in place and says which option was used.
+    """
+    for info in infos:
+        if info.type != "enum" or info.name not in parameters:
+            continue
+        value = parameters[info.name]
+        items = value if isinstance(value, list) else [value]
+        labels = [o.value for o in info.options]
+        fixed = []
+        for item in items:
+            if not isinstance(item, str) or item in labels:
+                fixed.append(item)
+                continue
+            text = item.strip().lower()
+            hits = [lbl for lbl in labels if lbl.lower() == text] or [
+                lbl for lbl in labels if lbl.lower().startswith(text)
+            ]
+            if len(hits) == 1 and text:
+                result.warn(
+                    "enum_matched",
+                    f"{info.name}: '{item}' taken as the option '{hits[0]}'.",
+                    Severity.INFO,
+                    parameter=info.name,
+                )
+                fixed.append(hits[0])
+            else:
+                fixed.append(item)
+        parameters[info.name] = fixed if isinstance(value, list) else fixed[0]
+
+
+def _portable_value(name: str, value: Any, reasons: list[str]) -> Any:
+    """A parameter value another QGIS process can use: layers become their data source."""
+    from qgis.core import QgsMapLayer, QgsProcessingUtils
+
+    if isinstance(value, (list, tuple)):
+        return [_portable_value(name, v, reasons) for v in value]
+    if isinstance(value, QgsMapLayer):
+        if value.providerType() == "memory":
+            reasons.append(
+                f"{name} is the in-memory layer '{value.name()}', which exists only in this "
+                "QGIS process"
+            )
+            return value.id()
+        return QgsProcessingUtils.layerToStringIdentifier(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _portable_value(name, v, reasons) for k, v in value.items()}
+    return str(value)
+
+
+def _plan_outputs(
+    alg: Any,
+    infos: list[ParameterInfo],
+    values: dict[str, Any],
+    *,
+    output_dir: str | None,
+    names: dict[str, str],
+) -> tuple[list[PlannedOutput], list[str]]:
+    """Destination and staging path of every requested output."""
+    token = uuid.uuid4().hex[:12]
+    layer_outputs = [o for o in alg.outputDefinitions() if o.type() in LAYER_OUTPUT_TYPES]
+    out_defs = {o.name(): o for o in alg.outputDefinitions()}
+    planned: list[PlannedOutput] = []
+    staging: set[str] = set()
+    for info in infos:
+        if not info.is_output or info.name not in values:
+            continue
+        value = str(values[info.name])
+        param = alg.parameterDefinition(info.name)
+        temporary = value == TEMPORARY_OUTPUT
+        if temporary and output_dir:
+            ext = param.defaultFileExtension() if hasattr(param, "defaultFileExtension") else ""
+            value = str(Path(output_dir) / (info.name + (f".{ext}" if ext else "")))
+        final: str | None = value
+        staged = value
+        if temporary and not output_dir:
+            final = None
+        elif info.type != "folderDestination" and Path(value).is_absolute():
+            # Write next to the destination, then move into place only after success.
+            folder = Path(value).parent / f".orogen-{token}"
+            staged = str(folder / Path(value).name)
+            staging.add(str(folder))
+        else:
+            final = None if value.startswith("memory:") else value
+        out = out_defs.get(info.name)
+        layer_name = None
+        if out is not None and out.type() in LAYER_OUTPUT_TYPES:
+            layer_name = names.get(info.name) or _default_layer_name(
+                alg, out, value if not temporary else TEMPORARY_OUTPUT, layer_outputs
+            )
+        planned.append(PlannedOutput(info.name, final, staged, layer_name, temporary))
+    return planned, sorted(staging)
 
 
 def _enum_value(param: Any, info: ParameterInfo, value: Any) -> Any:

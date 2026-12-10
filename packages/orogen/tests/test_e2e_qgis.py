@@ -90,3 +90,25 @@ async def test_stdio_session_with_real_qgis(qgis_python: str, tmp_path: Path) ->
         assert text.startswith("WARNINGS")  # the agent sees the unit problem first
         assert "distance_in_degrees" in text
         assert buffered.structured_content["data"]["outputs"][0]["feature_count"] == 1
+        # The run happened in a worker; its temporary output is now a project layer.
+        assert buffered.structured_content["data"]["outputs"][0]["layer_name"] == "Buffer"
+        assert buffered.structured_content["data"]["job_id"].startswith("j")
+
+        # A background job: handle first, result later, output written atomically.
+        out = tmp_path / "reprojected.gpkg"
+        handle = await client.call_tool(
+            "processing_run",
+            {
+                "algorithm": "native:reprojectlayer",
+                "parameters": {"INPUT": "wells", "TARGET_CRS": "EPSG:32644", "OUTPUT": str(out)},
+                "wait": 0,
+            },
+        )
+        assert handle.is_error is False, text_of(handle)
+        job_id = handle.structured_content["data"]["job_id"]
+        done = await client.call_tool("jobs_status", {"job_id": job_id, "wait": 120})
+        assert done.is_error is False, text_of(done)
+        assert done.structured_content["data"]["outputs"][0]["value"] == str(out)
+        assert out.exists() and not list(tmp_path.glob(".orogen-*"))
+        layers = await client.call_tool("layers_list", {})
+        assert "reprojected" in [x["name"] for x in layers.structured_content["data"]]

@@ -21,5 +21,6 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0014](0014-clean-room-build.md) | Build from scratch (clean-room policy) | Accepted |
 | [0015](0015-repository-and-tooling.md) | Repository layout and engineering tooling | Accepted |
 | [0016](0016-build-order-v2.md) | Build order v2: correctness and robustness before breadth | Accepted |
+| [0017](0017-job-engine.md) | Job engine: plan on the interactive host, run on killable workers | Accepted |
 
 Template: copy [`template.md`](template.md).

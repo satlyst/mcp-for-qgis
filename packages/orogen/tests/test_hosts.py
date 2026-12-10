@@ -20,7 +20,7 @@ async def test_handshake_and_list(host: HostClient) -> None:
     assert host.alive
     assert await host.start() is info or (await host.start()) == info  # idempotent
     toolsets = await host.list_toolsets()
-    assert [ts["name"] for ts in toolsets] == ["demo", "layers"]
+    assert [ts["name"] for ts in toolsets] == ["demo", "layers", "processing", "project"]
 
 
 async def test_call_and_progress(host: HostClient) -> None:

@@ -12,7 +12,9 @@ Two surfaces (ADR-0007):
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from collections.abc import Iterable
 from typing import Any, Literal
 
@@ -22,7 +24,10 @@ from mcp.server.lowlevel import NotificationOptions, Server
 from orogen import __version__
 from orogen.app import OrogenApp
 from orogen.catalog import mcp_name
+from orogen.hosts import ProgressCallback
 from orogen.results import error_result, render_text, to_call_result
+
+log = logging.getLogger(__name__)
 
 Mode = Literal["progressive", "eager"]
 
@@ -35,6 +40,7 @@ DEFAULT_DIRECT = (
     "processing.search",
     "processing.describe",
     "processing.run",
+    "jobs.status",
 )
 
 INSTRUCTIONS = """\
@@ -51,6 +57,9 @@ How to work:
 6. For analysis use QGIS Processing: processing_search -> processing_describe (shows enum
    options, units, defaults) -> processing_run. Pass layers by name and enum options by label.
    Every output comes back measured (feature counts, raster statistics); check it.
+7. Long runs continue in a background QGIS worker: if processing_run returns a job handle,
+   call jobs_status(job_id, wait=60) until it finishes (or jobs_cancel). Outputs appear only
+   when a job succeeds.
 """
 
 
@@ -148,11 +157,12 @@ def build_server(
     ) -> types.ListToolsResult:
         return types.ListToolsResult(tools=[*META_TOOLS, *(to_mcp_tool(s) for s in listed_specs())])
 
-    async def on_call_tool(_ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+    async def on_call_tool(ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
         args = dict(params.arguments or {})
+        progress = _progress_sender(ctx)
         if params.name in _META_NAMES:
-            return await _call_meta(app, params.name, args)
-        return to_call_result(await app.call(params.name, args))
+            return await _call_meta(app, params.name, args, progress)
+        return to_call_result(await app.call(params.name, args, progress=progress))
 
     return Server(
         "orogen",
@@ -170,7 +180,40 @@ def initialization_options(server: Server[Any]) -> Any:
     return server.create_initialization_options(NotificationOptions(tools_changed=True))
 
 
-async def _call_meta(app: OrogenApp, name: str, args: dict[str, Any]) -> types.CallToolResult:
+def _progress_sender(ctx: Any) -> ProgressCallback | None:
+    """Forward host/job progress to the MCP client as ``notifications/progress``.
+
+    Host progress arrives synchronously; it is sent from a task, throttled to whole-percent
+    changes so a fast algorithm cannot flood the client.
+    """
+    session = getattr(ctx, "session", None)
+    if session is None or not hasattr(session, "report_progress"):
+        return None
+    last: dict[str, Any] = {"pct": None, "msg": None}
+    pending: set[asyncio.Task[None]] = set()
+
+    def send(progress: float, total: float | None, message: str | None) -> None:
+        pct = int(100 * progress / total) if total else int(progress)
+        if pct == last["pct"] and message == last["msg"]:
+            return
+        last["pct"], last["msg"] = pct, message
+        task = asyncio.ensure_future(_report(session, progress, total, message))
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+
+    return send
+
+
+async def _report(session: Any, progress: float, total: float | None, message: str | None) -> None:
+    try:
+        await session.report_progress(progress, total, message)
+    except Exception:
+        log.debug("could not send progress", exc_info=True)
+
+
+async def _call_meta(
+    app: OrogenApp, name: str, args: dict[str, Any], progress: ProgressCallback | None = None
+) -> types.CallToolResult:
     if name == "call_tool":
         tool_name = args.get("name")
         arguments = args.get("arguments") or {}
@@ -180,7 +223,7 @@ async def _call_meta(app: OrogenApp, name: str, args: dict[str, Any]) -> types.C
                     "invalid_arguments", "call_tool needs 'name' (string) and 'arguments' (object)."
                 )
             )
-        return to_call_result(await app.call(tool_name, arguments))
+        return to_call_result(await app.call(tool_name, arguments, progress=progress))
 
     if not len(app.catalog):
         await app.call("project.info", {})  # triggers a (re)start attempt
