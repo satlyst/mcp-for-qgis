@@ -265,6 +265,7 @@ def test_every_algorithm_has_a_consistent_schema(registry: Any) -> None:
         "meshdatasettime", "meshdatasetgroups", "vectortilewriterlayers", "idw_interpolation_data",
         "aggregates", "alignrasterlayers", "dxflayers", "tininputlayers", "execute_sql",
         "raster_calc_expression", "relief_colors", "fields_mapping",
+        "tileextentmaxzoomlist",  # QGIS 4
     }, untyped  # fmt: skip
 
 
