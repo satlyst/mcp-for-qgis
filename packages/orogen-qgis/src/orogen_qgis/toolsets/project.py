@@ -4,10 +4,11 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Annotated, Any
 
-from orogen_protocol import Param, ToolError, ToolResult, Toolset, tool
+from orogen_protocol import Param, Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.describe import CrsInfo, crs_info, crs_warnings
 from orogen_qgis.paths import existing_file, writable_target
 
@@ -69,6 +70,26 @@ def parse_crs(crs: str) -> Any:
             hint="Use an authority id such as EPSG:4326 or EPSG:32644, or a WKT string.",
         )
     return obj
+
+
+def temporary_layers(project: Any) -> dict[str, str]:
+    """Layers whose data lives in Processing's temporary folder or in memory (name -> source)."""
+    import tempfile
+
+    tmp = os.path.realpath(tempfile.gettempdir())
+    out: dict[str, str] = {}
+    for layer in project.mapLayers().values():
+        source = layer.source().split("|", 1)[0]
+        if layer.providerType() == "memory":
+            out[layer.name()] = "memory"
+            continue
+        try:
+            real = os.path.realpath(source)
+        except (OSError, ValueError):
+            continue
+        if real.startswith(tmp + os.sep) and f"{os.sep}processing_" in real:
+            out[layer.name()] = source
+    return out
 
 
 class ProjectToolset(Toolset):
@@ -144,7 +165,7 @@ class ProjectToolset(Toolset):
         return result
 
     @tool(destructive=False)
-    def save(self, path: str | None = None, overwrite: bool = False) -> ProjectInfo:
+    def save(self, path: str | None = None, overwrite: bool = False) -> ToolResult[ProjectInfo]:
         """Save the project, to its current file or to a new path.
 
         Args:
@@ -175,7 +196,20 @@ class ProjectToolset(Toolset):
                 f"QGIS could not write '{target}': {project.error() or 'unknown error'}.",
                 code="write_failed",
             )
-        return _info(project)
+        result: ToolResult[ProjectInfo] = ToolResult(data=_info(project))
+        temporary = temporary_layers(project)
+        if temporary:
+            names = ", ".join(sorted(temporary))
+            result.warn(
+                "temporary_layers",
+                f"{len(temporary)} layer(s) read temporary files or memory that disappear when "
+                f"this session ends: {names}. The saved project will open without them. Re-run "
+                "those steps with output paths, or export the layers, then save again.",
+                Severity.WARNING,
+                layers=sorted(temporary),
+            )
+            result.complete = False
+        return result
 
     @tool(destructive=False, idempotent=True)
     def set_crs(self, crs: str) -> ToolResult[ProjectInfo]:

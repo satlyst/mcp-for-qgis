@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""Regression tests for problems found driving Orogen on real data (Mandakini, 2026-12-10)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytestmark = pytest.mark.qgis
+
+
+def ok(result: dict[str, Any]) -> dict[str, Any]:
+    assert result["is_error"] is False, result
+    return result
+
+
+def severities(result: dict[str, Any]) -> dict[str, str]:
+    return {w["code"]: w["severity"] for w in result["warnings"]}
+
+
+@pytest.fixture(scope="module")
+def valley(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A V-shaped valley draining south through the centre column (30 m UTM cells)."""
+    import numpy as np
+    from osgeo import gdal, osr
+
+    rows, cols = 60, 41
+    r, c = np.mgrid[0:rows, 0:cols]
+    z = 500 + 3.0 * np.abs(c - cols // 2) + 2.0 * (rows - r)  # lowest at the south-centre
+    path = tmp_path_factory.mktemp("valley") / "valley.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(str(path), cols, rows, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform([500000, 30, 0, 3400000, 0, -30])
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(32644)
+    ds.SetProjection(srs.ExportToWkt())
+    ds.GetRasterBand(1).SetNoDataValue(-9999)
+    ds.GetRasterBand(1).WriteArray(z.astype("float32"))
+    ds = None
+    return path
+
+
+def test_remote_inputs_are_not_checked_on_disk(qgis_app: Any) -> None:
+    from orogen_qgis.processing_params import resolve_layer_value
+
+    url = "/vsicurl/https://example.com/data/dem.tif"
+    assert resolve_layer_value("INPUT", url) == url
+    assert resolve_layer_value("INPUT", "https://example.com/x.tif") == "https://example.com/x.tif"
+
+
+def test_risky_default_is_flagged(registry: Any, project: Any, data_dir: Path) -> None:
+    desc = ok(registry.call("processing.describe", {"algorithm": "gdal:buildvirtualraster"}))
+    sep = next(p for p in desc["data"]["parameters"] if p["name"] == "SEPARATE")
+    assert "band stack" in sep["caution"]
+    assert "CAUTION" in desc["data"]["input_schema"]["properties"]["SEPARATE"]["description"]
+    dem = str(data_dir / "dem_utm.tif")
+    res = ok(
+        registry.call(
+            "processing.run",
+            {"algorithm": "gdal:buildvirtualraster", "parameters": {"INPUT": [dem, dem]}},
+        )
+    )
+    assert severities(res)["risky_default"] == "critical"
+    explicit = ok(
+        registry.call(
+            "processing.run",
+            {
+                "algorithm": "gdal:buildvirtualraster",
+                "parameters": {"INPUT": [dem, dem], "SEPARATE": False},
+            },
+        )
+    )
+    assert "risky_default" not in severities(explicit)
+
+
+def test_gdal_algorithms_have_help(registry: Any) -> None:
+    data = ok(registry.call("processing.describe", {"algorithm": "gdal:buildvirtualraster"}))[
+        "data"
+    ]
+    assert "gdalbuildvrt" in data["description"]
+    assert data["help_url"] == "https://gdal.org/en/stable/programs/gdalbuildvrt.html"
+    hits = ok(registry.call("processing.search", {"query": "merge", "provider": "gdal"}))["data"]
+    assert all(h["summary"] for h in hits)
+
+
+def test_search_finds_tools_by_their_outputs(registry: Any) -> None:
+    hits = ok(registry.call("processing.search", {"query": "flow accumulation", "limit": 30}))
+    assert "grass:r.watershed" in [h["id"] for h in hits["data"]]
+
+
+def _drainage(registry: Any, valley: Path, tmp_path: Path) -> str:
+    out = str(tmp_path / "dir.tif")
+    ok(
+        registry.call(
+            "processing.run",
+            {
+                "algorithm": "grass:r.watershed",
+                "parameters": {"elevation": str(valley), "threshold": 20, "drainage": out},
+                "add_to_project": False,
+            },
+        )
+    )
+    return out
+
+
+def test_truncated_catchment_is_critical(
+    registry: Any, project: Any, valley: Path, tmp_path: Path
+) -> None:
+    drainage = _drainage(registry, valley, tmp_path)
+    outlet = "500615,3398215 [EPSG:32644]"  # bottom-centre cell: the whole valley drains here
+    res = ok(
+        registry.call(
+            "processing.run",
+            {
+                "algorithm": "grass:r.water.outlet",
+                "parameters": {
+                    "input": drainage,
+                    "coordinates": outlet,
+                    "output": "TEMPORARY_OUTPUT",
+                },
+            },
+        )
+    )
+    assert severities(res)["catchment_truncated"] == "critical"
+    edges = next(w for w in res["warnings"] if w["code"] == "catchment_truncated")["details"]
+    assert "north" in edges["edges"]
+
+
+def test_outlet_off_the_stream_is_critical(
+    registry: Any, project: Any, valley: Path, tmp_path: Path
+) -> None:
+    drainage = _drainage(registry, valley, tmp_path)
+    ridge = "500015,3399985 [EPSG:32644]"  # top-left corner: nothing drains into it
+    res = ok(
+        registry.call(
+            "processing.run",
+            {
+                "algorithm": "grass:r.water.outlet",
+                "parameters": {
+                    "input": drainage,
+                    "coordinates": ridge,
+                    "output": "TEMPORARY_OUTPUT",
+                },
+            },
+        )
+    )
+    assert severities(res)["tiny_catchment"] == "critical"
+
+
+def test_save_warns_about_temporary_layers(
+    registry: Any, project: Any, data_dir: Path, tmp_path: Path
+) -> None:
+    ok(
+        registry.call(
+            "processing.run",
+            {"algorithm": "native:slope", "parameters": {"INPUT": str(data_dir / "dem_utm.tif")}},
+        )
+    )
+    res = ok(registry.call("project.save", {"path": str(tmp_path / "p.qgz")}))
+    assert severities(res)["temporary_layers"] == "warning"
+    assert res["complete"] is False
+
+
+def test_output_layer_names_stay_unique(registry: Any, project: Any, data_dir: Path) -> None:
+    args = {
+        "algorithm": "native:slope",
+        "parameters": {"INPUT": str(data_dir / "dem_utm.tif")},
+        "output_names": {"OUTPUT": "slope"},
+    }
+    first = ok(registry.call("processing.run", args))["data"]["outputs"][0]["layer_name"]
+    second = ok(registry.call("processing.run", args))["data"]["outputs"][0]["layer_name"]
+    assert (first, second) == ("slope", "slope_2")
