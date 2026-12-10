@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
+# Copyright (c) 2026 Satlyst. All rights reserved.
+from __future__ import annotations
+
+import sys
+
+import pytest
+
+from orogen import __version__
+from orogen.cli import host_command, main
+from orogen.discovery import candidates, find_qgis_python, probe
+
+
+def test_version(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["version"]) == 0
+    assert capsys.readouterr().out.strip() == f"orogen {__version__}"
+    with pytest.raises(SystemExit):
+        main(["--version"])
+
+
+def test_no_command_prints_help(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([]) == 2
+    assert "serve" in capsys.readouterr().out
+
+
+def test_host_command() -> None:
+    assert host_command("/py") == ["/py", "-m", "orogen_qgis.headless"]
+
+
+def test_candidates_order_and_dedup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OROGEN_QGIS_PYTHON", sys.executable)
+    found = candidates("/opt/qgis/python3")
+    assert found[0] == "/opt/qgis/python3"
+    assert found.count(sys.executable) == 1
+
+
+def test_probe_missing_interpreter() -> None:
+    result = probe("/nonexistent/python3")
+    assert not result.ok
+    assert "could not run" in result.problems[0]
+
+
+def test_probe_interpreter_without_qgis(tmp_path: pytest.TempPathFactory) -> None:
+    fake = tmp_path / "python"  # type: ignore[operator]
+    fake.write_text("#!/bin/sh\necho 'boom' >&2\nexit 1\n")
+    fake.chmod(0o755)
+    result = probe(str(fake))
+    assert not result.ok
+    assert "probe failed" in result.problems[0]
+
+
+def test_explicit_bad_choice_is_not_replaced() -> None:
+    python, probes = find_qgis_python("/nonexistent/python3")
+    assert python is None
+    assert len(probes) == 1
+
+
+def test_doctor_reports_failure(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["doctor", "--qgis-python", "/nonexistent/python3"]) == 1
+    assert "No usable QGIS Python" in capsys.readouterr().out
+
+
+@pytest.mark.qgis
+def test_doctor_success(capsys: pytest.CaptureFixture[str]) -> None:
+    if not probe(sys.executable).ok:
+        pytest.skip("no PyQGIS + orogen-qgis here")
+    assert main(["doctor", "--qgis-python", sys.executable]) == 0
+    out = capsys.readouterr().out
+    assert "host started" in out and "tools" in out

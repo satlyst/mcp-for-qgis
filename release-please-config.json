@@ -1,0 +1,11 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "release-type": "python",
+  "bump-minor-pre-major": true,
+  "include-component-in-tag": true,
+  "packages": {
+    "packages/orogen-protocol": { "component": "orogen-protocol" },
+    "packages/orogen-qgis": { "component": "orogen-qgis" },
+    "packages/orogen": { "component": "orogen" }
+  }
+}

@@ -1,0 +1,40 @@
+name: Bug report
+description: Something gave a wrong result, crashed, or did not work as documented.
+labels: [bug, triage]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Include the tool name, arguments and the result (warnings included).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of problem
+      options:
+        - Silently wrong result (worst case)
+        - Error / crash
+        - Slow or hung
+        - Confusing message or schema
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`orogen doctor` output"
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: MCP client and model (e.g. Claude Code + Opus)

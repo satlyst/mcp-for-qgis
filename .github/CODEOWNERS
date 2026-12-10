@@ -1,0 +1,7 @@
+# Every change needs a Satlyst maintainer's review.
+*                                   @satlyst/maintainers
+# The licence boundary and legal files need extra care.
+/LICENSE                            @satlyst/maintainers
+/LICENSES/                          @satlyst/maintainers
+/scripts/ci/check_boundaries.py     @satlyst/maintainers
+/scripts/ci/check_licenses.py       @satlyst/maintainers

@@ -1,0 +1,56 @@
+# Install once: uv run pre-commit install --hook-type pre-commit --hook-type commit-msg
+# Hooks run the tool versions pinned in uv.lock (language: system), so local and CI agree.
+default_install_hook_types: [pre-commit, commit-msg]
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: [--maxkb=500]
+      - id: detect-private-key
+  - repo: local
+    hooks:
+      - id: ruff-format
+        name: ruff format
+        entry: uv run ruff format
+        language: system
+        types: [python]
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check --fix
+        language: system
+        types: [python]
+      - id: mypy
+        name: mypy (strict)
+        entry: uv run mypy packages/orogen-protocol/src packages/orogen/src packages/orogen-qgis/src
+        language: system
+        types: [python]
+        pass_filenames: false
+      - id: import-boundaries
+        name: licence / import boundaries
+        entry: uv run python scripts/ci/check_boundaries.py
+        language: system
+        types: [python]
+        pass_filenames: false
+      - id: spdx
+        name: SPDX headers
+        entry: uv run python scripts/ci/check_spdx.py
+        language: system
+        types: [python]
+        pass_filenames: false
+      - id: no-private-study
+        name: keep Epic EULA material out of the repo
+        entry: Unreal study material must stay in ~/dev/qgis_mcp_private
+        language: fail
+        files: (UNREAL_MCP_ARCHITECTURE\.md|unreal_mcp_live/)
+      - id: commit-msg
+        name: conventional commit + sign-off
+        entry: uv run python scripts/ci/check_commit_msg.py
+        language: system
+        stages: [commit-msg]

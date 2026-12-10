@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""File path checks done *before* a tool changes anything (tools must fail atomically)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from orogen_protocol import ToolError
+
+_REMOTE_PREFIXES = ("/vsicurl/", "/vsis3/", "/vsigs/", "/vsiaz/", "/vsiadls/", "/vsiswift/")
+
+
+def is_remote(source: str) -> bool:
+    """True for URLs and GDAL virtual network paths, which cannot be checked on disk."""
+    return "://" in source or source.startswith(_REMOTE_PREFIXES)
+
+
+def existing_file(path: str, what: str = "file") -> Path:
+    """Return ``path`` as an absolute :class:`Path` if it is an existing, readable file.
+
+    Raises:
+        ToolError: ``not_found`` or ``not_a_file`` with a hint naming the nearest existing folder.
+    """
+    p = Path(path).expanduser()
+    if not p.is_absolute():
+        raise ToolError(
+            f"The {what} path must be absolute, got '{path}'.",
+            code="invalid_argument",
+            hint="Pass a full path such as /data/dem.tif.",
+        )
+    if not p.exists():
+        raise ToolError(
+            f"The {what} '{p}' does not exist.",
+            code="not_found",
+            hint=_nearest_hint(p),
+        )
+    if p.is_dir() and p.suffix.lower() not in (".gdb",):
+        raise ToolError(f"'{p}' is a folder, not a {what}.", code="not_a_file")
+    return p
+
+
+def writable_target(path: str, *, suffixes: tuple[str, ...], overwrite: bool, what: str) -> Path:
+    """Check that ``path`` can be written: absolute, right suffix, parent exists, no clobbering.
+
+    Raises:
+        ToolError: Describing exactly which condition failed.
+    """
+    p = Path(path).expanduser()
+    if not p.is_absolute():
+        raise ToolError(f"The {what} path must be absolute, got '{path}'.", code="invalid_argument")
+    if p.suffix.lower() not in suffixes:
+        raise ToolError(
+            f"The {what} must end with one of {', '.join(suffixes)}; got '{p.name}'.",
+            code="invalid_argument",
+        )
+    if not p.parent.is_dir():
+        raise ToolError(
+            f"The folder '{p.parent}' does not exist, so the {what} cannot be written there.",
+            code="not_found",
+            hint=_nearest_hint(p.parent),
+        )
+    if p.exists() and not overwrite:
+        raise ToolError(
+            f"'{p}' already exists.",
+            code="already_exists",
+            hint="Choose a new file name, or pass overwrite=true if replacing it is intended.",
+        )
+    return p
+
+
+def _nearest_hint(p: Path) -> str:
+    parent = p.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    return f"The nearest existing folder is '{parent}'."

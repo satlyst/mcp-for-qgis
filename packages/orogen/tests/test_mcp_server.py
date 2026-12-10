@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
+# Copyright (c) 2026 Satlyst. All rights reserved.
+"""The MCP surface, driven by a real MCP client over the SDK's in-process transport."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+from mcp import Client
+
+from orogen.app import OrogenApp
+from orogen.mcp_server import build_server
+
+from .conftest import fake_host
+
+pytestmark = pytest.mark.anyio
+
+
+def text_of(result: Any) -> str:
+    return "\n".join(c.text for c in result.content if getattr(c, "type", "") == "text")
+
+
+async def test_progressive_listing(app: OrogenApp) -> None:
+    server = build_server(app, direct=("demo.info",))
+    async with Client(server) as client:
+        assert client.server_info is not None
+        assert client.server_info.name == "orogen"
+        assert "search_tools" in (client.instructions or "")
+        tools = (await client.list_tools()).tools
+        names = [t.name for t in tools]
+        assert names == [
+            "list_toolsets",
+            "search_tools",
+            "describe_tools",
+            "call_tool",
+            "demo_info",
+        ]
+        info = tools[-1]
+        assert info.annotations is not None and info.annotations.read_only_hint is True
+
+
+async def test_eager_listing(app: OrogenApp) -> None:
+    async with Client(build_server(app, mode="eager")) as client:
+        names = {t.name for t in (await client.list_tools()).tools}
+        assert {"demo_slope", "demo_crash", "layers_add", "layers_list", "call_tool"} <= names
+        crash = next(t for t in (await client.list_tools()).tools if t.name == "demo_crash")
+        assert crash.annotations is not None and crash.annotations.destructive_hint is True
+
+
+async def test_meta_tools(app: OrogenApp) -> None:
+    async with Client(build_server(app)) as client:
+        listed = await client.call_tool("list_toolsets", {})
+        assert "- demo (" in text_of(listed)
+        assert listed.structured_content["toolsets"][0]["name"] == "demo"
+
+        found = await client.call_tool("search_tools", {"query": "add layer file"})
+        assert found.structured_content["tools"][0]["name"] == "layers.add"
+        none = await client.call_tool("search_tools", {"query": "qqqq"})
+        assert "No tools match" in text_of(none)
+
+        described = await client.call_tool(
+            "describe_tools", {"names": ["layers_add", "nope"], "toolset": "demo"}
+        )
+        payload = described.structured_content
+        names = [t["name"] for t in payload["tools"]]
+        assert "layers.add" in names and "demo.slope" in names
+        add = next(t for t in payload["tools"] if t["name"] == "layers.add")
+        assert add["input_schema"]["required"] == ["source"]
+        assert payload["unknown"][0]["name"] == "nope"
+
+        bad_ts = await client.call_tool("describe_tools", {"toolset": "nope"})
+        assert bad_ts.is_error and "Toolsets: demo, layers" in text_of(bad_ts)
+        empty = await client.call_tool("describe_tools", {})
+        assert empty.is_error
+
+
+async def test_call_tool_paths(app: OrogenApp) -> None:
+    async with Client(build_server(app)) as client:
+        ok = await client.call_tool(
+            "call_tool", {"name": "layers.add", "arguments": {"source": "/a"}}
+        )
+        assert ok.is_error is False
+        assert ok.structured_content["data"] == {"added": "/a"}
+
+        direct = await client.call_tool("demo_info", {})
+        assert direct.structured_content["data"] == {"layer_count": 0}
+
+        warned = await client.call_tool(
+            "call_tool", {"name": "demo.slope", "arguments": {"units": "degrees"}}
+        )
+        assert text_of(warned).startswith("WARNINGS")
+        assert "[critical] geographic_crs" in text_of(warned)
+
+        invalid = await client.call_tool(
+            "call_tool", {"name": "demo.slope", "arguments": {"units": "feet"}}
+        )
+        assert invalid.is_error and "invalid_arguments" in text_of(invalid)
+
+        unknown = await client.call_tool("call_tool", {"name": "layers.ad", "arguments": {}})
+        assert unknown.is_error and "Did you mean: layers.add" in text_of(unknown)
+
+        failing = await client.call_tool("call_tool", {"name": "demo.fail"})
+        assert failing.is_error and "Hint: Load it first." in text_of(failing)
+
+
+async def test_host_crash_is_reported_then_recovered(app: OrogenApp) -> None:
+    async with Client(build_server(app)) as client:
+        crashed = await client.call_tool("call_tool", {"name": "demo.crash"})
+        assert crashed.is_error and "exited" in text_of(crashed)
+        await asyncio.sleep(0.05)
+        again = await client.call_tool("call_tool", {"name": "demo.info"})
+        assert again.is_error is False
+        assert "host_restarted" in text_of(again)
+        assert again.structured_content["warnings"][0]["severity"] == "critical"
+
+
+async def test_host_unavailable_is_explained() -> None:
+    broken = OrogenApp(fake_host(FAKE_HOST_FAIL_START="1"))
+    await broken.start()
+    assert broken.startup_error and "cannot import qgis.core" in broken.startup_error
+    try:
+        async with Client(build_server(broken)) as client:
+            tools = (await client.list_tools()).tools
+            assert [t.name for t in tools][:4] == [
+                "list_toolsets", "search_tools", "describe_tools", "call_tool",
+            ]  # fmt: skip
+            listed = await client.call_tool("list_toolsets", {})
+            assert listed.is_error and "orogen doctor" in text_of(listed)
+            called = await client.call_tool("call_tool", {"name": "demo.info"})
+            assert called.is_error and "host_unavailable" in text_of(called)
+    finally:
+        await broken.close()

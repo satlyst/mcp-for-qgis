@@ -1,0 +1,30 @@
+name: New tool request
+description: Propose a new tool or toolset.
+labels: [new-tool, triage]
+body:
+  - type: input
+    id: name
+    attributes:
+      label: Proposed name
+      placeholder: terrain.slope
+    validations:
+      required: true
+  - type: textarea
+    id: io
+    attributes:
+      label: Inputs and outputs
+      description: Parameters with types and units; what the result contains.
+    validations:
+      required: true
+  - type: textarea
+    id: traps
+    attributes:
+      label: Known traps the tool should warn about
+      description: e.g. geographic CRS, scale/offset, nodata, feet vs metres.
+  - type: dropdown
+    id: effect
+    attributes:
+      label: Effect
+      options: [Read-only, Creates new outputs, Changes or deletes existing data]
+    validations:
+      required: true
