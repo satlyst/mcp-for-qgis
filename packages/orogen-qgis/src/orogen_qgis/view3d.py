@@ -127,7 +127,7 @@ def run(spec: dict[str, Any], folder: Path, timeout: float) -> float:
     prefix, env = launcher()
     spec_path = folder / "spec.json"
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
-    cmd = [*prefix, python(), "-m", "orogen_qgis.scene3d", str(spec_path)]
+    cmd = [*prefix, python(), "-X", "faulthandler", "-m", "orogen_qgis.scene3d", str(spec_path)]
     # its own process group: on timeout xvfb-run, Xvfb and QGIS all go, none is orphaned
     proc = subprocess.Popen(  # noqa: S603 - our interpreter, module and spec path
         cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -152,7 +152,15 @@ def run(spec: dict[str, Any], folder: Path, timeout: float) -> float:
             break
     if report is None or not report.get("ok"):
         detail = (report or {}).get("error") or _tail(stderr) or f"exit {proc.returncode}"
-        raise ToolError(f"The 3D render failed: {detail}", code="render_failed")
+        raise ToolError(
+            f"The 3D render failed: {detail}",
+            code="render_failed",
+            details={
+                "exit_code": proc.returncode,
+                "stderr": stderr[-1500:],
+                "stdout": stdout[-500:],
+            },
+        )
     return float(report.get("seconds", 0.0))
 
 
