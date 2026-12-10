@@ -80,7 +80,7 @@ def test_create_map_builds_a_whole_page(gauges: Any) -> None:
             {"layer": "gauges", "mode": "graduated", "field": "elev_m", "classes": 3},
         )["data"]["classes"]
     ]
-    assert classes[0] == "895 - 1,178"  # labels rounded to the class width
+    assert classes[0].replace(",", "") == "895 - 1178"  # QGIS 4: no comma
 
 
 def test_layout_names_and_errors(gauges: Any) -> None:
