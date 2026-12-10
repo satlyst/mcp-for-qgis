@@ -25,5 +25,6 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0018](0018-hydrology-provider.md) | Hydrology as an Orogen Processing provider built on one D8 flow model | Accepted |
 | [0019](0019-database-toolset.md) | A database toolset on QGIS's connection API, with guards enforced by the database | Accepted |
 | [0020](0020-web-services-display-vs-measurement.md) | Web services: display layers vs native-grid downloads | Accepted |
+| [0021](0021-stac-physical-values.md) | STAC search and load with per-catalogue physical values | Accepted |
 
 Template: copy [`template.md`](template.md).

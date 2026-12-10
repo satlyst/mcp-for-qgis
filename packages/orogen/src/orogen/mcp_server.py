@@ -73,6 +73,8 @@ How to work:
    layers (WFS and OGC API are checked for completeness) and WCS/ArcGIS map/vector-tile
    layers for display only; for values from a WCS or ImageServer use web_download_coverage
    (native grid, nodata and units checked). layers.export writes vectors and GeoTIFF/COG.
+   Satellite scenes: stac_search (pick a date that covers the AOI) then stac_load with the
+   item ids - it returns physical values (reflectance 0-1, kelvin) and masks cloud.
 11. Maps for people: layout.create_map builds a whole page (title, map, legend, scale bar,
    north arrow, credits) in one call; layout.export writes PDF/PNG/SVG and returns a preview
    image - look at it before handing the map over.

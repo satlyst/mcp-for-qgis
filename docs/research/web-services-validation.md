@@ -41,6 +41,38 @@ Companion to [web-services-research.md](web-services-research.md) and
 | Landsat/MS ImageServer; sampleserver6 USA MapServer layer 2 | `layers.add_web` arcgis_map | Valid; `display_only` (rendered RGBA) |
 | MapLibre demo tiles with style; Esri World Basemap v2 VectorTileServer | `layers.add_web` vector_tiles | Valid vector-tile layers; style applied; `display_only` |
 
+## STAC (`packages/orogen-qgis/tests/test_stac.py`)
+
+**Local fake STAC API** (range-request file serving), run in CI:
+
+| Case | Expected | Observed |
+| --- | --- | --- |
+| 6 items, 2 per page, POST and GET `next` | All pages | 6 fetched, `numberMatched` 6 |
+| Paging stops at 4 of 6 | Critical | `search_incomplete`, `complete=false` |
+| No total / `max_items` 3 | Info / warning | `total_unknown` (6 fetched); `results_truncated` |
+| Original and reprocessing of one acquisition | One kept | Reprocessing (05.10) kept; the other listed as dropped |
+| AOI over two tiles | Coverage per item and date | 0.417 and 1.0 on the ellipsoid |
+| Load 2 tiles, red and SCL, cloud mask | Exact physical values, aligned grid, cloud block nodata in every band | DN × 1e-4 − 0.1 identical to the source; 20 m SCL nearest-upsampled; block masked |
+| Items given in order T1_B, T1_A | First wins; dates warned | T1_B values; `mixed_dates` |
+| `resolution=20` | 2 × 2 means of real pixels | Equal to block means (`average`) |
+| DNs with the offset already removed, metadata says −0.1 | Critical | `implausible_values`; `values='raw'` gives DNs |
+| `s3://` asset without keys | Refused, no file | `credentials_required`, no `.part` left |
+
+**Value rules:** each catalogue was checked against the metadata it really publishes: ES
+old (harmonised and baseline 03.00), ES C1, PC (05.10 and 03.01), CDSE, Landsat SR/ST, and
+class bands.
+
+**Live services** (Mandakini, 2023-11):
+
+| Check | Result |
+| --- | --- |
+| ES `sentinel-2-l2a` vs `sentinel-2-c1-l2a`, 2023-11-02, red and NIR | Identical on all 275,870 pixels; red mean 0.0546 |
+| PC 05.09 production vs ES, same scene | Mean diff +0.0006 (red), +0.005 (NIR); pixels differ by about 25 DN: different ESA productions, not misaligned |
+| PC search, November | 10 items, 6 unique (4 reprocessings dropped), no total |
+| PC Landsat 9, red and lwir11, cloud mask | 30 m grid, no resampling; red 0.003–0.23; ST 283–304 K |
+| ES Landsat | `credentials_required` (requester-pays), hint to use PC |
+| CDSE search and load | 6 items, CRS from asset `proj:code`; `red` resolves to `B04_10m`; load stops at `credentials_required` |
+
 ## Not tested
 
 - **Secured services:** ImageServer tokens and WCS basic auth.

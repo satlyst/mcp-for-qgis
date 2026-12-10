@@ -109,7 +109,32 @@ So:
 - correct reflectance is 0.6256: c1 × 0.0001 − 0.1, or PC (DN − 1000) × 0.0001, or ES-old × 0.0001 with **no** offset;
 - applying ES-old's metadata gives 0.5256.
 
-### 2.3 OGC API Features
+### 2.3 STAC loading: what the implementation measured (Mandakini, 2023-11-02)
+
+- **Earth Search old vs C1:** `sentinel-2-l2a` (harmonised pixels, metadata offset ignored) and
+  `sentinel-2-c1-l2a` (metadata applied) gave **identical** red and NIR reflectance on all
+  275,870 pixels.
+- **Earth Search vs Planetary Computer:** the same acquisition and baseline (05.09) are
+  **different ESA productions**: generation times 10:18:02 and 11:49:30. About 25 DN apart
+  per pixel, 2–3 % identical, no spatial shift (checked ±1 px). The rule still checks out:
+  PC raw mean 1524.6 − 1000 = 524.6 against ES 515.7. So the same baseline does not mean the
+  same pixels across catalogues, and the catalogue is part of a result's provenance.
+- **Planetary Computer duplicates:** 10 items for 6 acquisitions. Each 2023 acquisition also
+  exists as a 2024 reprocessing (baseline 05.10), with the same sensing time to the
+  millisecond.
+- **Double-applied offset:** red would be below 0 on **80 %** of pixels (0 % when correct);
+  NIR only 0.5 %. The guard is therefore "share of pixels below −0.02": a warning above 2 %,
+  critical above 25 %.
+- **Landsat thermal:** `lwir11` states `gsd`/`spatial_resolution` 100 m (the sensor), but USGS
+  delivers it on the 30 m grid. Taking the grid from `gsd` would resample a 30 m file to
+  100 m. The pixel size comes from the asset's `proj:transform`, else the file header; `gsd`
+  is reported as `sensor_resolution`.
+- **CDSE:** `proj:code` is on each asset, not the item. Asset keys carry the resolution
+  (`B04_10m`, `B04_20m`), so common names resolve to the finest.
+- **Earth Search Landsat:** `s3://usgs-landsat` is requester-pays. Planetary Computer serves
+  the same Collection 2 scenes over HTTPS with SAS tokens.
+
+### 2.4 OGC API Features
 
 See §5 (measured on `demo.pygeoapi.io`).
 
@@ -143,7 +168,7 @@ Two layers, as for databases: what a person *looks at*, and what an analysis *me
 **`stac.search`**
 - Supports catalogue presets (`earth_search`, `planetary_computer`, `cdse`) or any STAC API URL.
 - Takes an AOI from a layer, bbox or geometry.
-- Pages to the end, POST or GET, following `next` with its body. Stops at `max_items` and says so (`partial`), and compares with `numberMatched` when present.
+- Pages to the end, POST or GET, following `next` with its body. Stops at `max_items` and says so (`results_truncated`), and compares with `numberMatched` when present (`search_incomplete`, critical).
 - **De-duplicates** reprocessed acquisitions: keeps the highest processing baseline, or the latest processing time, per (platform, tile, datatake).
 - Reports per item:
   - date, tile, CRS, scene cloud %;
@@ -156,16 +181,18 @@ Two layers, as for databases: what a person *looks at*, and what an analysis *me
 **`stac.load`**
 - Loads chosen bands for one date, or explicit items, clipped to the AOI. Opens COGs over HTTP (GDAL `/vsicurl/`) and signs Planetary Computer URLs (re-signing before `msft:expiry`).
 - Mosaics same-date tiles in **one CRS**, warping explicitly when the tiles' CRSs differ; the target CRS is reported.
-- **Physical values:** writes a Float32 GeoTIFF of reflectance (or Kelvin for Landsat ST) with nodata set. The scale and offset come from a per-collection rule table (§3.4), not blindly from metadata. A sanity check expects reflectance mostly within [−0.1, 1.2] (`implausible_values` is critical).
+- **Physical values:** writes a Float32 GeoTIFF of reflectance (or Kelvin for Landsat ST) with nodata set. The scale and offset come from a per-collection rule table (§3.4), not blindly from metadata.
+- **Sanity check** (§2.3): more than 25 % of reflectance below −0.02, or more than 1 % above 1.6, is `implausible_values` (critical); more than 2 % below zero is a warning.
+- **Grid:** snapped to the items' own pixel grid, using pixel sizes from `proj:transform` or the file, not `gsd`. Overviews are never read (`-ovr NONE`). Resampling defaults to `auto`: nearest at native or finer size, average when coarser; class bands use nearest/mode.
 - `values: "raw"` keeps DNs and puts the scale and offset in the result instead.
-- **AOI cloud** from the scene classification band (Sentinel-2 SCL classes 3, 8, 9, 10; Landsat QA_PIXEL bits) when cloud masking is requested, with the AOI cloud % reported.
+- **AOI cloud** from each item's own classification band before mosaicking (Sentinel-2 SCL classes 1, 3, 8, 9, 10; Landsat QA_PIXEL bits 0–4), so a pixel's mask always belongs to the item that supplied it. Reports the share of the observed AOI with no clear observation.
 
 ### 3.4 Physical-value rules (tested per catalogue)
 
 | Catalogue / collection | Rule |
 | --- | --- |
 | ES `sentinel-2-c1-l2a` | DN × 0.0001 − 0.1 (metadata and COG agree) |
-| ES `sentinel-2-l2a` (v1), `boa_offset_applied: true` | DN × 0.0001 (pixels already harmonised; the metadata's −0.1 is ignored, warning `metadata_offset_ignored`) |
+| ES `sentinel-2-l2a` (v1), `boa_offset_applied: true` | DN × 0.0001 (pixels already harmonised; the metadata's −0.1 is ignored, warning `metadata_overridden`) |
 | ES `sentinel-2-l2a`, otherwise | `raster:bands` scale/offset |
 | PC `sentinel-2-l2a` | (DN − 1000) × 0.0001 if baseline ≥ 04.00, else DN × 0.0001 |
 | CDSE Sentinel-2 L2A | asset `raster:scale` / `raster:offset` (STAC 1.1) |
