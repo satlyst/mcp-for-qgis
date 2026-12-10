@@ -9,6 +9,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
+from orogen_qgis.attributes import (
+    FeaturePage,
+    FieldStats,
+    GeometryMode,
+    field_statistics,
+    read_features,
+)
 from orogen_qgis.describe import LayerInfo, describe_layer, layer_kind, redact
 from orogen_qgis.paths import existing_file, is_remote
 
@@ -105,6 +112,61 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
             layer: Layer id or name.
         """
         return describe_layer(resolve_layer(layer))
+
+    @tool(read_only=True, idempotent=True)
+    def features(
+        self,
+        layer: str,
+        *,
+        filter: str | None = None,
+        fields: list[str] | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        order_by: str | None = None,
+        descending: bool = False,
+        geometry: GeometryMode = "none",
+    ) -> ToolResult[FeaturePage]:
+        """Read features of a vector layer: attributes, optionally geometry, a page at a time.
+
+        A partial page says so (``more`` true, ``complete`` false); continue with ``offset``.
+
+        Args:
+            layer: Vector layer id or name.
+            filter: QGIS expression, e.g. ``"waterway" = 'river' AND "length" > 1000``.
+            fields: Fields to return (default: all).
+            limit: Features per page (1 to 500).
+            offset: Features to skip (for the next page).
+            order_by: Field name or expression to sort by.
+            descending: Sort largest first.
+            geometry: none, wkt (in the layer CRS), centroid ([x, y]) or bbox.
+        """
+        return read_features(
+            resolve_layer(layer),
+            filter_expr=filter,
+            fields=fields,
+            limit=limit,
+            offset=offset,
+            order_by=order_by,
+            descending=descending,
+            geometry=geometry,
+        )
+
+    @tool(read_only=True, idempotent=True)
+    def field_stats(
+        self,
+        layer: str,
+        field: str,
+        *,
+        filter: str | None = None,
+    ) -> ToolResult[FieldStats]:
+        """Statistics of one field: count, nulls, distinct, min/max, mean, median, sum, top values.
+
+        Args:
+            layer: Vector layer id or name.
+            field: Field name.
+            filter: QGIS expression to restrict the features.
+        """
+        return field_statistics(resolve_layer(layer), field, filter)
 
     @tool(destructive=False)
     def add(
