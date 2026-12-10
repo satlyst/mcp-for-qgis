@@ -406,6 +406,30 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         project.setDirty(True)
         return {"removed_id": layer_id, "removed_name": layer_name}
 
+    @tool(destructive=False, idempotent=True)
+    def rename(self, layer: str, name: str) -> dict[str, str]:
+        """Rename a layer: the name shown in legends and used to refer to it.
+
+        Args:
+            layer: Layer id or current name.
+            name: New name, e.g. "Catchment boundary" for a map legend.
+        """
+        lyr = resolve_layer(layer)
+        new = name.strip()
+        if not new:
+            raise ToolError("The new name is empty.", code="invalid_arguments")
+        project = _project()
+        if any(o.name() == new and o.id() != lyr.id() for o in project.mapLayers().values()):
+            raise ToolError(
+                f"Another layer is already called '{new}'.",
+                code="already_exists",
+                hint="Layer names must stay unique so tools can refer to them.",
+            )
+        old = lyr.name()
+        lyr.setName(new)
+        project.setDirty(True)
+        return {"id": lyr.id(), "old_name": old, "name": new}
+
 
 def unique_layer_name(project: Any, name: str) -> str:
     """``name``, or ``name_2``, ``name_3``... so every layer stays addressable by name."""

@@ -444,6 +444,7 @@ def _extent(extent: dict[str, Any] | str | None, layers: list[Any], crs: Any) ->
     if isinstance(extent, str):
         lyr = resolve_layer(extent)
         rect = QgsCoordinateTransform(lyr.crs(), crs, project).transformBoundingBox(lyr.extent())
+        rect = rect.buffered(max(rect.width(), rect.height()) * FRAME_PAD)  # nothing on the frame
     elif isinstance(extent, dict):
         try:
             rect = QgsRectangle(float(extent["xmin"]), float(extent["ymin"]),

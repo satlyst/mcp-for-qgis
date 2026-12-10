@@ -68,7 +68,12 @@ async def test_meta_tools(app: OrogenApp) -> None:
         assert "layers.add" in names and "demo.slope" in names
         add = next(t for t in payload["tools"] if t["name"] == "layers.add")
         assert add["input_schema"]["required"] == ["source"]
+        assert "output_schema" not in add  # long; only on request (benchmark 01 rerun)
         assert payload["unknown"][0]["name"] == "nope"
+        full = await client.call_tool(
+            "describe_tools", {"names": ["layers_add"], "output_schema": True}
+        )
+        assert not full.is_error  # the demo tools have no output schema to show
 
         bad_ts = await client.call_tool("describe_tools", {"toolset": "nope"})
         assert bad_ts.is_error and "Toolsets: demo, layers" in text_of(bad_ts)
