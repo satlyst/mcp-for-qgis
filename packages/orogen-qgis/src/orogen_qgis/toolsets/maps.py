@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""Map toolset: render layers to an image the agent can look at.
+
+Rendering is stateless (no canvas): every call draws exactly the layers asked for, as they are
+now. The stress benchmark found a stale canvas behind a wrong map, so the result lists what was
+drawn and warns when the image is blank or a layer lies outside the extent.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from orogen_protocol import Image, Severity, ToolError, ToolResult, Toolset, tool
+from orogen_qgis.describe import Extent, crs_info, extent_of
+from orogen_qgis.paths import writable_target
+from orogen_qgis.toolsets.layers import resolve_layer
+from orogen_qgis.toolsets.project import parse_crs
+
+#: Largest image side rendered (pixels).
+MAX_SIDE = 4096
+#: Longest side of the image sent to the model; larger renders are downscaled for it.
+MODEL_SIDE = 1568
+#: Distinct colours below which a render is reported as (nearly) blank.
+BLANK_SAMPLE = 64
+
+
+@dataclass
+class RenderedLayer:
+    """A layer as drawn."""
+
+    id: str
+    name: str
+    kind: str
+    in_extent: bool
+
+
+@dataclass
+class RenderInfo:
+    """What was rendered.
+
+    Args:
+        width: Image width in pixels.
+        height: Image height in pixels.
+        extent: Extent shown (may be wider than requested, to keep the aspect ratio).
+        crs: CRS of the map.
+        scale: Map scale denominator at ``dpi`` (1:scale).
+        dpi: Dots per inch used for the scale.
+        layers: Layers drawn, top first.
+        path: File the full-size image was saved to, if any.
+        image_sent: Size of the image sent to the model (it may be downscaled).
+    """
+
+    width: int
+    height: int
+    extent: Extent | None
+    crs: Any
+    scale: float
+    dpi: int
+    layers: list[RenderedLayer] = field(default_factory=list)
+    path: str | None = None
+    image_sent: list[int] = field(default_factory=list)
+
+
+class MapToolset(Toolset):
+    """Render maps to images."""
+
+    name = "map"
+    description = "Render layers to an image the agent can look at (or save as PNG/JPEG)."
+
+    @tool(read_only=True)
+    def render(
+        self,
+        layers: list[str] | None = None,
+        *,
+        extent: dict[str, Any] | str | None = None,
+        crs: str | None = None,
+        width: int = 1024,
+        height: int | None = None,
+        background: str = "#ffffff",
+        dpi: int = 96,
+        image_format: Literal["png", "jpeg"] = "png",
+        path: str | None = None,
+        overwrite: bool = False,
+    ) -> ToolResult[RenderInfo]:
+        """Render layers to an image and look at it.
+
+        Draws the current state of the layers with their current styles. Use it to check a
+        result by eye: catchment shape, classification, whether layers line up.
+
+        Args:
+            layers: Layer names or ids, top first. Default: the visible layers in layer-tree
+                order.
+            extent: ``{"xmin", "ymin", "xmax", "ymax", "crs"?}`` or a layer name/id to zoom
+                to. Default: all rendered layers.
+            crs: Map CRS (e.g. EPSG:32644). Default: the project CRS.
+            width: Image width in pixels (16 to 4096).
+            height: Image height in pixels. Default: follows the extent's shape.
+            background: Background colour (#rrggbb, or "transparent").
+            dpi: Dots per inch, used for the reported scale.
+            image_format: png (sharp, larger) or jpeg (smaller, for imagery).
+            path: Also save the full-size image here (absolute .png/.jpg path).
+            overwrite: Allow replacing an existing file at ``path``.
+        """
+        from qgis.core import QgsProject
+
+        project = QgsProject.instance()
+        targets = [resolve_layer(ref) for ref in layers] if layers else _visible_layers(project)
+        if not targets:
+            raise ToolError(
+                "There is nothing to render: no layers were given and none are visible.",
+                code="invalid_arguments",
+                hint="Add a layer with layers.add, or pass layers=[...].",
+            )
+        dest = _map_crs(crs, project, targets)
+        rect = _extent(extent, dest, targets, project)
+        if not 16 <= width <= MAX_SIDE:
+            raise ToolError(f"width must be 16 to {MAX_SIDE} pixels.", code="invalid_arguments")
+        if height is None:
+            ratio = rect.height() / rect.width() if rect.width() > 0 else 1.0
+            height = max(16, min(MAX_SIDE, round(width * ratio)))
+        elif not 16 <= height <= MAX_SIDE:
+            raise ToolError(f"height must be 16 to {MAX_SIDE} pixels.", code="invalid_arguments")
+        target = None
+        if path:
+            target = writable_target(
+                path, suffixes=(".png", ".jpg", ".jpeg"), overwrite=overwrite, what="image"
+            )
+
+        result: ToolResult[RenderInfo] = ToolResult()
+        settings = _settings(
+            project, targets, dest, rect, width=width, height=height, dpi=dpi, background=background
+        )
+        image, errors = _draw(settings)
+        for err in errors[:10]:
+            result.warn("render_error", err, Severity.WARNING)
+
+        drawn = _drawn_layers(targets, settings, result)
+        colour = _single_colour(image)
+        if colour is not None and colour == settings.backgroundColor().rgba():
+            result.warn(
+                "blank_render",
+                "Nothing visible was drawn: the image is only background. Layers may lie "
+                "outside the extent, be empty, or be styled transparent.",
+                Severity.WARNING,
+            )
+        elif colour is not None:
+            result.warn(
+                "uniform_render",
+                "The whole image is one colour: an opaque layer (such as a polygon fill) "
+                "covers the entire view. Zoom out, reorder layers or style it hollow.",
+                Severity.INFO,
+            )
+        if target is not None:
+            save_fmt = "JPG" if target.suffix.lower() in (".jpg", ".jpeg") else "PNG"
+            if not image.save(str(target), save_fmt):
+                raise ToolError(f"Could not write the image to '{target}'.", code="write_failed")
+
+        sent = _scaled(image, MODEL_SIDE)
+        data = _encode(sent, image_format)
+        result.images.append(Image(data, "image/png" if image_format == "png" else "image/jpeg"))
+        visible = settings.visibleExtent()
+        result.data = RenderInfo(
+            width=width,
+            height=height,
+            extent=extent_of(visible, dest),
+            crs=crs_info(dest),
+            scale=round(settings.scale(), 1),
+            dpi=dpi,
+            layers=drawn,
+            path=str(target) if target else None,
+            image_sent=[sent.width(), sent.height()],
+        )
+        return result
+
+
+def _visible_layers(project: Any) -> list[Any]:
+    root = project.layerTreeRoot()
+    return [lyr for lyr in root.checkedLayers() if lyr is not None and lyr.isValid()]
+
+
+def _map_crs(crs: str | None, project: Any, layers: list[Any]) -> Any:
+    if crs:
+        return parse_crs(crs)
+    if project.crs().isValid():
+        return project.crs()
+    for layer in layers:
+        if layer.crs().isValid():
+            return layer.crs()
+    raise ToolError(
+        "No map CRS: the project has none and neither do the layers.",
+        code="invalid_crs",
+        hint="Pass crs, or set one with project.set_crs.",
+    )
+
+
+def _transform(rect: Any, src: Any, dest: Any, project: Any) -> Any:
+    from qgis.core import QgsCoordinateTransform
+
+    if not src.isValid() or src == dest:
+        return rect
+    tr = QgsCoordinateTransform(src, dest, project)
+    return tr.transformBoundingBox(rect)
+
+
+def _extent(extent: Any, dest: Any, layers: list[Any], project: Any) -> Any:
+    from qgis.core import QgsRectangle
+
+    if isinstance(extent, dict):
+        try:
+            rect = QgsRectangle(
+                float(extent["xmin"]),
+                float(extent["ymin"]),
+                float(extent["xmax"]),
+                float(extent["ymax"]),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ToolError(
+                "extent needs numeric xmin, ymin, xmax and ymax.", code="invalid_arguments"
+            ) from exc
+        src = parse_crs(str(extent["crs"])) if extent.get("crs") else dest
+        rect = _transform(rect, src, dest, project)
+    elif isinstance(extent, str):
+        layer = resolve_layer(extent)
+        rect = _transform(layer.extent(), layer.crs(), dest, project)
+    else:
+        rect = QgsRectangle()
+        for layer in layers:
+            part = _transform(layer.extent(), layer.crs(), dest, project)
+            if not part.isEmpty() or part.width() > 0 or part.height() > 0:
+                if rect.isNull():
+                    rect = QgsRectangle(part)
+                else:
+                    rect.combineExtentWith(part)
+    if rect.isNull() or not all(
+        math.isfinite(v)
+        for v in (rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum())
+    ):
+        raise ToolError(
+            "Could not work out an extent to render.",
+            code="invalid_arguments",
+            hint="Pass extent explicitly.",
+        )
+    if rect.width() == 0 or rect.height() == 0:  # a single point: show some space around it
+        pad = max(rect.width(), rect.height(), 1.0 if not dest.isGeographic() else 0.001) or 1
+        rect.grow(pad * 50 if not dest.isGeographic() else pad)
+    else:
+        rect.grow(max(rect.width(), rect.height()) * 0.03)
+    return rect
+
+
+def _settings(
+    project: Any,
+    layers: list[Any],
+    dest: Any,
+    rect: Any,
+    *,
+    width: int,
+    height: int,
+    dpi: int,
+    background: str,
+) -> Any:
+    from qgis.core import QgsMapSettings
+    from qgis.PyQt.QtCore import QSize
+    from qgis.PyQt.QtGui import QColor
+
+    settings = QgsMapSettings()
+    settings.setLayers(layers)
+    settings.setDestinationCrs(dest)
+    settings.setTransformContext(project.transformContext())
+    settings.setEllipsoid(project.ellipsoid())
+    settings.setOutputSize(QSize(width, height))
+    settings.setOutputDpi(dpi)
+    settings.setExtent(rect)
+    color = QColor(0, 0, 0, 0) if background == "transparent" else QColor(background)
+    if not color.isValid():
+        raise ToolError(
+            f"background '{background}' is not a colour (use #rrggbb or 'transparent').",
+            code="invalid_arguments",
+        )
+    settings.setBackgroundColor(color)
+    return settings
+
+
+def _draw(settings: Any) -> tuple[Any, list[str]]:
+    from qgis.core import QgsMapRendererSequentialJob
+
+    job = QgsMapRendererSequentialJob(settings)
+    job.start()
+    job.waitForFinished()
+    errors = [f"{e.layerID}: {e.message}" for e in job.errors()]
+    return job.renderedImage(), errors
+
+
+def _drawn_layers(layers: list[Any], settings: Any, result: ToolResult[Any]) -> list[RenderedLayer]:
+    from orogen_qgis.describe import layer_kind
+
+    visible = settings.visibleExtent()
+    drawn = []
+    for layer in layers:
+        rect = settings.layerExtentToOutputExtent(layer, layer.extent())
+        inside = rect.intersects(visible) if not rect.isNull() else False
+        if not inside:
+            result.warn(
+                "layer_outside_extent",
+                f"'{layer.name()}' lies outside the rendered extent, so it does not appear.",
+                Severity.WARNING,
+                layer=layer.name(),
+            )
+        drawn.append(RenderedLayer(layer.id(), layer.name(), layer_kind(layer), inside))
+    return drawn
+
+
+def _single_colour(image: Any) -> int | None:
+    """The colour (ARGB) of a grid of sample pixels if they are all the same, else None."""
+    w, h = image.width(), image.height()
+    first = None
+    for i in range(BLANK_SAMPLE):
+        for j in range(BLANK_SAMPLE):
+            x = min(w - 1, int((i + 0.5) * w / BLANK_SAMPLE))
+            y = min(h - 1, int((j + 0.5) * h / BLANK_SAMPLE))
+            px = image.pixel(x, y)
+            if first is None:
+                first = (px, x, y)
+            elif px != first[0]:
+                return None
+    if first is None:
+        return None
+    return int(image.pixelColor(first[1], first[2]).rgba())  # unpremultiplied, like QColor
+
+
+def _scaled(image: Any, side: int) -> Any:
+    from qgis.PyQt.QtCore import Qt
+
+    if max(image.width(), image.height()) <= side:
+        return image
+    return image.scaled(side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+
+def _encode(image: Any, image_format: str) -> bytes:
+    from qgis.PyQt.QtCore import QBuffer, QByteArray, QIODevice
+
+    data = QByteArray()
+    buf = QBuffer(data)
+    buf.open(QIODevice.WriteOnly)
+    if image_format == "jpeg":
+        image.save(buf, "JPG", 85)
+    else:
+        image.save(buf, "PNG")
+    buf.close()
+    return bytes(data)

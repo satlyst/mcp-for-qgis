@@ -62,6 +62,13 @@ def _dump(value: Any, limit: int) -> str:
 def to_call_result(result: dict[str, Any], *, structured: bool = True) -> types.CallToolResult:
     """Build the MCP result. ``structured`` adds ``structuredContent`` (the full envelope)."""
     content: list[types.ContentBlock] = [types.TextContent(text=render_text(result))]
+    for image in result.get("images") or []:
+        if isinstance(image, dict) and image.get("data"):
+            content.append(
+                types.ImageContent(
+                    data=image["data"], mime_type=image.get("mime_type", "image/png")
+                )
+            )
     envelope = None
     if structured and not result.get("is_error"):
         envelope = {

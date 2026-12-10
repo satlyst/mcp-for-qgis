@@ -177,6 +177,65 @@ TERRAIN_ALGORITHMS = {
 }  # fmt: skip
 
 
+#: Share of an output raster allowed outside its inputs before it is flagged (edge slivers
+#: from reprojection stay below this).
+BEYOND_INPUT_SHARE = 0.02
+
+
+def check_output_extent(
+    inputs: list[Any], summaries: dict[str, OutputSummary], result: ToolResult[Any]
+) -> None:
+    """Flag raster outputs that reach beyond every input raster (real-data test 04).
+
+    Clipping with a window wider than the data pads the output; without a no-data value the
+    padding is 0, which reads as real data (a 0 m plateau that bends slope and hydrology).
+    """
+    from qgis.core import QgsCoordinateTransform, QgsProject, QgsRasterLayer, QgsRectangle
+
+    rasters = [lyr for lyr in inputs if isinstance(lyr, QgsRasterLayer) and lyr.isValid()]
+    if not rasters:
+        return
+    for summary in summaries.values():
+        if summary.kind != "raster" or summary.extent is None or not summary.value:
+            continue
+        out = QgsRasterLayer(str(summary.value), "out", "gdal")
+        if not out.isValid():
+            continue
+        out_rect = out.extent()
+        union = QgsRectangle()
+        for lyr in rasters:
+            rect = lyr.extent()
+            if lyr.crs().isValid() and out.crs().isValid() and lyr.crs() != out.crs():
+                tr = QgsCoordinateTransform(lyr.crs(), out.crs(), QgsProject.instance())
+                rect = tr.transformBoundingBox(rect)
+            if union.isNull():
+                union = QgsRectangle(rect)
+            else:
+                union.combineExtentWith(rect)
+        area = out_rect.width() * out_rect.height()
+        if area <= 0 or union.isNull():
+            continue
+        inside = out_rect.intersect(union)
+        share = 1.0 - (inside.width() * inside.height()) / area
+        if share <= BEYOND_INPUT_SHARE:
+            continue
+        has_nodata = out.dataProvider().sourceHasNoDataValue(1)
+        detail = (
+            "Those cells are no-data."
+            if has_nodata
+            else "The output has no no-data value, so those cells hold 0, which reads as real "
+            "data (e.g. a 0 m plateau). Clip to the input's extent or set a no-data value."
+        )
+        result.warn(
+            "output_beyond_input",
+            f"{summary.name} reaches beyond its input raster(s): {share:.0%} of its area has no "
+            f"source data. {detail}",
+            Severity.WARNING if has_nodata else Severity.CRITICAL,
+            output=summary.name,
+            share_outside=round(share, 3),
+        )
+
+
 def check_value_ranges(
     algorithm: str, params: dict[str, Any], summaries: dict[str, OutputSummary],
     result: ToolResult[Any],

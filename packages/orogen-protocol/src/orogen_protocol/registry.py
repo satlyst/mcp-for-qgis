@@ -238,13 +238,16 @@ def success_result(value: Any) -> dict[str, Any]:
     """Wrap a tool's return value into the wire-form success result."""
     result = value if isinstance(value, ToolResult) else ToolResult(data=value)
     data = to_jsonable(result.data)
-    return {
+    wire: dict[str, Any] = {
         "is_error": False,
         "data": data,
         "text": result.text,
         "warnings": [w.to_dict() for w in result.warnings],
         "complete": result.complete,
     }
+    if result.images:
+        wire["images"] = [image.to_dict() for image in result.images]
+    return wire
 
 
 def _error_result(exc: ToolError) -> dict[str, Any]:
