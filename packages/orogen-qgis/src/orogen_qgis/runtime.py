@@ -84,6 +84,13 @@ def start_qgis() -> Any:
     global _APP  # noqa: PLW0603 - one QgsApplication per process, by QGIS design
     if _APP is not None:
         return _APP
+    if "qgis.core" in sys.modules:
+        from qgis.core import QgsApplication
+
+        running = QgsApplication.instance()
+        if isinstance(running, QgsApplication):  # QGIS Desktop (the plugin): use it as it is
+            _APP = running
+            return running
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     for key, value in GDAL_DEFAULTS.items():
         os.environ.setdefault(key, value)

@@ -13,11 +13,17 @@ from orogen_qgis import journal, policy
 log = logging.getLogger(__name__)
 
 
-def install(registry: ToolRegistry) -> None:
-    """Run every call through the journal; keep protected layers read-only."""
+def install(registry: ToolRegistry, *, lock_layers: bool = True) -> None:
+    """Run every call through the journal; keep protected layers read-only.
+
+    QGIS Desktop passes ``lock_layers=False``: a read-only layer would stop the *user* from
+    editing too. The editing tools and the journal refuse protected layers on every call.
+    """
     from qgis.core import QgsProject
 
     registry.add_middleware(journal.middleware)
+    if not lock_layers:
+        return
     project = QgsProject.instance()
     protect(list(project.mapLayers().values()))
     project.layersAdded.connect(protect)

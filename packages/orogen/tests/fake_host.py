@@ -272,6 +272,21 @@ class Processing(Toolset):
         return result
 
 
+def _journal() -> Any:
+    """Like the real changes log: every non-read-only call gets this host's next change id."""
+    seq = iter(range(1, 1_000_000))
+
+    def middleware(spec: Any, arguments: dict[str, Any], call_next: Any) -> dict[str, Any]:
+        result = call_next()
+        if not spec.read_only and not result.get("is_error"):
+            name = os.environ.get("FAKE_HOST_ROLE", "host")
+            result["change"] = {"id": f"c{next(seq)}", "revertable": True,
+                                "changes": [f"{name}: {spec.qualified_name}"]}  # fmt: skip
+        return result
+
+    return middleware
+
+
 def main() -> None:
     if os.environ.get("FAKE_HOST_FAIL_START"):
         print("cannot import qgis.core", file=sys.stderr)
@@ -281,6 +296,8 @@ def main() -> None:
     reg.register(Layers())
     reg.register(Project())
     reg.register(Processing())
+    if os.environ.get("FAKE_HOST_JOURNAL"):
+        reg.add_middleware(_journal())
     disp = HostDispatcher(reg, {"name": "fake-host", "mode": "test", "qgis_version": "0"})
     serve_stream(disp, sys.stdin.buffer, sys.stdout.buffer)
 

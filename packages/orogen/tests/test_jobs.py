@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -252,3 +253,41 @@ async def test_stale_sidecar_does_not_block_the_output(jobs_app: OrogenApp, tmp_
     assert res["is_error"] is False, res
     assert (tmp_path / "out.txt.aux.xml").read_text() == "<aux/>"
     assert "replaced_sidecars" in codes(res)
+
+
+async def test_job_reports_the_interactive_hosts_change_not_the_workers(tmp_path: Path) -> None:
+    """Real desktop run: a job result carried the worker's change id, which names another
+    change in the interactive QGIS, so changes_revert would undo the wrong thing."""
+    application = OrogenApp(fake_host(FAKE_HOST_JOURNAL="1"), workers=1, job_wait=5)
+    await application.start()
+    try:
+        res = await application.call("processing.run", run_args(tmp_path, SECONDS=0))
+        assert res["is_error"] is False, res
+        assert res["change"]["changes"] == ["host: layers.add"]  # recorded where the layer is
+        assert res["data"]["outputs"][0]["change_id"] == res["change"]["id"]
+        no_add = await application.call(
+            "processing.run", {**run_args(tmp_path, SECONDS=0), "add_to_project": False,
+                               "overwrite": True}
+        )  # fmt: skip
+        assert no_add["is_error"] is False and "change" not in no_add  # nothing to revert here
+    finally:
+        await application.close()
+
+
+async def test_desktop_keeps_job_outputs_after_the_server_stops(tmp_path: Path) -> None:
+    """QGIS Desktop's project still shows the layers after the AI client disconnects."""
+    host = fake_host()
+    host.kind = "desktop"  # what DesktopHostClient reports
+    application = OrogenApp(host, workers=1)
+    await application.start()
+    res = await application.call(
+        "processing.run", {"algorithm": "fake:alg", "parameters": {"SECONDS": 0}}
+    )
+    temp = Path(res["data"]["outputs"][0]["value"])
+    root = application.jobs.root if application.jobs else None
+    await application.close()
+    try:
+        assert temp.exists() and root is not None and not (root / "workers").exists()
+    finally:
+        if root is not None:
+            shutil.rmtree(root, ignore_errors=True)

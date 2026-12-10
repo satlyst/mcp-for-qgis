@@ -23,6 +23,9 @@ log = logging.getLogger(__name__)
 
 SUPPORTED_PROTOCOL_VERSIONS = (1,)
 
+#: ``around_call(name, arguments, params, run) -> wire result`` (see :class:`HostDispatcher`).
+AroundCall = Callable[[str, Any, dict[str, Any], Callable[[], dict[str, Any]]], dict[str, Any]]
+
 
 class HostDispatcher:
     """Handles protocol messages for one host.
@@ -33,6 +36,11 @@ class HostDispatcher:
             QGIS version, ...).
         token: If set, ``host.hello`` must present it and no other method works before a
             successful hello. Used by socket transports; stdio pipes need no token.
+        notify: Where host → server notifications (progress) go.
+        around_call: Wraps every ``tools.call``: called with the tool name, its arguments,
+            the request's params (which may carry ``confirm``) and a function that runs the
+            call. It returns the wire result, so it can refuse (pause, approval declined) or
+            add to the result. The QGIS Desktop host uses it; headless hosts do not.
     """
 
     def __init__(
@@ -41,13 +49,17 @@ class HostDispatcher:
         host_info: dict[str, Any],
         token: str | None = None,
         notify: Callable[[dict[str, Any]], None] | None = None,
+        around_call: AroundCall | None = None,
     ) -> None:
         self.registry = registry
+        self.around_call = around_call
         self.host_info = host_info
         self._token = token
         self._authenticated = token is None
         self._notify = notify
         self.shutdown_requested = False
+        #: The params of the last successful ``host.hello`` (client name, policy...).
+        self.hello_params: dict[str, Any] = {}
 
     def set_notifier(self, notify: Callable[[dict[str, Any]], None] | None) -> None:
         """Set where host → server notifications (progress) are sent."""
@@ -98,7 +110,11 @@ class HostDispatcher:
             arguments = params.get("arguments")
             call_id = str(params.get("call_id", msg_id))
             ctx = CallContext(call_id=call_id, progress=self._progress_sender(call_id))
-            return self.registry.call(name, arguments, ctx)
+            if self.around_call is None:
+                return self.registry.call(name, arguments, ctx)
+            return self.around_call(
+                name, arguments, params, lambda: self.registry.call(name, arguments, ctx)
+            )
         raise ProtocolError(ErrorCode.METHOD_NOT_FOUND, f"unknown method '{method}'")
 
     def _hello(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -115,6 +131,8 @@ class HostDispatcher:
                 f"no common protocol version; host supports {list(SUPPORTED_PROTOCOL_VERSIONS)}",
                 {"supported": list(SUPPORTED_PROTOCOL_VERSIONS)},
             )
+        self.hello_params = dict(params)
+        self.hello_params.pop("token", None)
         return {"protocol_version": max(common), "host": self.host_info}
 
     def _progress_sender(

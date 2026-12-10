@@ -502,6 +502,9 @@ class Journal:
         self._seq = 0
         self._recorder: Recorder | None = None
         self._reverting: list[str] = []
+        #: Toolsets that only change what the user sees (map view, highlights, selection),
+        #: not data: they pass through without a project snapshot (QGIS Desktop).
+        self.skip_toolsets: set[str] = set()
 
     def recorder(self) -> Recorder | None:
         """The recorder of the call in progress, if any."""
@@ -513,7 +516,7 @@ class Journal:
         self, spec: ToolSpec, arguments: dict[str, Any], call: Callable[[], dict[str, Any]]
     ) -> dict[str, Any]:
         """Run one tool call inside the journal (the registry middleware)."""
-        if spec.read_only or self._recorder is not None:
+        if spec.read_only or self._recorder is not None or spec.toolset in self.skip_toolsets:
             return call()
         from qgis.core import QgsProject
 

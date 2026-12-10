@@ -21,6 +21,7 @@ _SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
 
 def render_text(result: dict[str, Any]) -> str:
     """The text block an agent reads for a wire-form tool result."""
+    activity = _activity(result)
     if result.get("is_error"):
         err = result.get("error", {})
         lines = [f"ERROR [{err.get('code', 'error')}]: {err.get('message', 'unknown error')}"]
@@ -29,9 +30,9 @@ def render_text(result: dict[str, Any]) -> str:
         details = err.get("details")
         if details:
             lines.append("Details: " + _dump(details, MAX_TEXT_CHARS // 4))
-        return "\n".join(lines)
+        return "\n".join(lines + activity)
 
-    parts: list[str] = []
+    parts: list[str] = list(activity)
     warnings = sorted(
         result.get("warnings") or [], key=lambda w: _SEVERITY_ORDER.get(w.get("severity"), 3)
     )
@@ -53,6 +54,17 @@ def render_text(result: dict[str, Any]) -> str:
     if data is not None or not parts:
         parts.append(_dump(data, MAX_TEXT_CHARS))
     return "\n".join(parts)
+
+
+def _activity(result: dict[str, Any]) -> list[str]:
+    """What the user did in QGIS Desktop since the agent's last call (live mode)."""
+    notes = [str(n) for n in result.get("user_activity") or []]
+    if not notes:
+        return []
+    return [
+        "USER ACTIVITY since your last call (the user changed QGIS; your picture may be stale):",
+        *(f"- the user {n}" for n in notes),
+    ]
 
 
 def _dump(value: Any, limit: int) -> str:
@@ -82,6 +94,8 @@ def to_call_result(result: dict[str, Any], *, structured: bool = True) -> types.
         }
         if isinstance(result.get("change"), dict):
             envelope["change"] = result["change"]
+        if result.get("user_activity"):
+            envelope["user_activity"] = [str(n) for n in result["user_activity"]]
     return types.CallToolResult(
         content=content, structured_content=envelope, is_error=bool(result.get("is_error"))
     )

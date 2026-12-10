@@ -339,6 +339,14 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
         )
         for out in planned:
             portable[out.name] = out.staged
+            given = str(values.get(out.name, ""))
+            if given.startswith("memory:") and output_dir:
+                result.warn(
+                    "memory_output_as_file",
+                    f"Output {out.name} ('{given}') runs in a background worker, so it is "
+                    f"written to a temporary GeoPackage and added as layer '{out.layer_name}'.",
+                    Severity.INFO,
+                )
         project = QgsProject.instance()
         crs = project.crs()
         ellipsoid = project.ellipsoid()
@@ -691,7 +699,16 @@ def _plan_outputs(
         value = str(values[info.name])
         param = alg.parameterDefinition(info.name)
         temporary = value == TEMPORARY_OUTPUT
-        if temporary and output_dir:
+        if value.startswith("memory:") and output_dir:
+            # A memory layer cannot leave the worker process: write a file in the job folder
+            # and keep the name the caller chose for the layer.
+            wanted = value[len("memory:") :].strip() or info.name
+            names = {**names, info.name: names.get(info.name) or wanted}
+            ext = param.defaultFileExtension() if hasattr(param, "defaultFileExtension") else ""
+            safe = re.sub(r"[^A-Za-z0-9_-]+", "_", wanted).strip("_") or info.name
+            value = str(Path(output_dir) / (safe + (f".{ext or 'gpkg'}")))
+            temporary = True
+        elif temporary and output_dir:
             ext = param.defaultFileExtension() if hasattr(param, "defaultFileExtension") else ""
             value = str(Path(output_dir) / (info.name + (f".{ext}" if ext else "")))
         final: str | None = value

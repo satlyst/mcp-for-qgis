@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import weakref
+from collections.abc import Callable
 from typing import Any
 
 import mcp_types as types
@@ -53,8 +54,11 @@ class NeedsInput(Exception):  # noqa: N818 - not an error: a request for the use
 class Gate:
     """Applies a :class:`Policy` to tool calls."""
 
-    def __init__(self, policy: Policy) -> None:
+    def __init__(self, policy: Policy, host_confirms: Callable[[], bool] | None = None) -> None:
         self.policy = policy
+        #: True when the attached host (QGIS Desktop) can ask the user itself. Approvals then
+        #: happen in the QGIS window, where the user is working (ADR-0027).
+        self.host_confirms = host_confirms
         self._remembered: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
         #: "Don't ask again" on 2026-07-28 (no sessions): remembered for this server process.
         self._process = _ProcessKey()
@@ -63,6 +67,10 @@ class Gate:
         self, ctx: Any, spec: Any, arguments: dict[str, Any], params: Any = None
     ) -> dict[str, Any] | None:
         """None if the call may run; otherwise the refusal (a wire-form error result).
+
+        In ask mode with a host that can ask the user (QGIS Desktop), the answer is
+        ``{"confirm": {...}}`` instead: the app passes it to the host, which shows the
+        approval dialog in QGIS before running the tool.
 
         Raises:
             NeedsInput: The user's approval must be asked with an ``input_required`` result.
@@ -87,6 +95,8 @@ class Gate:
             return _refuse("network_disabled", f"{mcp_name(name)} reaches the internet, which "
                            "the Orogen policy turns off.", "Use local data.")  # fmt: skip
         if self.policy.mode == "ask" and spec.destructive and not spec.read_only:
+            if self.host_confirms is not None and self.host_confirms():
+                return {"confirm": {"tool": mcp_name(name), "message": _message(spec, arguments)}}
             return await self._approve(ctx, spec, arguments, params)
         return None
 

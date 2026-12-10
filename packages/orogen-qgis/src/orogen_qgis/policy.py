@@ -51,17 +51,46 @@ class HostPolicy:
         if not raw:
             return cls()
         try:
-            data = json.loads(raw)
-            roots = data.get("write_roots")
-            return cls(
-                protected_layers=tuple(str(p) for p in data.get("protected_layers") or ()),
-                write_roots=None if roots is None else tuple(str(r) for r in roots),
-                python=bool(data.get("python", False)),
-                network=bool(data.get("network", True)),
-            )
+            return cls.from_dict(json.loads(raw))
         except (ValueError, TypeError, AttributeError) as exc:
             log.error("ignoring malformed %s (%s): refusing all writes", ENV, exc)
             return cls(write_roots=(), python=False)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> HostPolicy:
+        """Build from the JSON form (``OROGEN_HOST_POLICY``, or the desktop handshake).
+
+        Raises:
+            TypeError, ValueError, AttributeError: If ``data`` is malformed.
+        """
+        roots = data.get("write_roots")
+        return cls(
+            protected_layers=tuple(str(p) for p in data.get("protected_layers") or ()),
+            write_roots=None if roots is None else tuple(str(r) for r in roots),
+            python=bool(data.get("python", False)),
+            network=bool(data.get("network", True)),
+        )
+
+    def merge(self, other: HostPolicy) -> HostPolicy:
+        """The stricter combination: both must allow (QGIS Desktop: plugin settings + server).
+
+        Protected layers are combined, write folders must satisfy both (a folder allowed by
+        one side only is dropped), and Python and the network need both sides.
+        """
+        if self.write_roots is None:
+            roots = other.write_roots
+        elif other.write_roots is None:
+            roots = self.write_roots
+        else:
+            mine = [os.path.realpath(os.path.expanduser(r)) for r in self.write_roots]
+            theirs = [os.path.realpath(os.path.expanduser(r)) for r in other.write_roots]
+            kept = {a for a in mine if any(_inside(a, b) for b in theirs)}
+            kept |= {b for b in theirs if any(_inside(b, a) for a in mine)}
+            roots = tuple(sorted(kept))
+        layers = tuple(dict.fromkeys((*self.protected_layers, *other.protected_layers)))
+        return HostPolicy(protected_layers=layers, write_roots=roots,
+                          python=self.python and other.python,
+                          network=self.network and other.network)  # fmt: skip
 
     # ------------------------------------------------------------------ layers
 
