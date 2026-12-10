@@ -15,10 +15,9 @@ _APP: Any = None
 
 # Cloud-optimised GDAL defaults: without them every /vsicurl/ open lists the remote "folder" and
 # small range requests are not merged. Measured 4-7x faster remote reads. Users' values win.
+# No CPL_VSIL_CURL_ALLOWED_EXTENSIONS: a fixed list broke /vsizip//vsicurl/ and signed URLs.
 GDAL_DEFAULTS = {
     "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
-    "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.tiff,.vrt,.jp2,.json,.xml,.nc,.zarr,.gpkg,.fgb,"
-    ".parquet,.laz,.las,.copc.laz,.pmtiles,.geojson,.ovr,.msk",
     "GDAL_HTTP_MULTIPLEX": "YES",
     "GDAL_HTTP_VERSION": "2",
     "GDAL_HTTP_MERGE_CONSECUTIVE_RANGES": "YES",

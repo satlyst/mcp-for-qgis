@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from orogen_protocol import ToolError, ToolResult, Toolset, tool
+from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.describe import LayerInfo, describe_layer, layer_kind, redact
 from orogen_qgis.paths import existing_file, is_remote
 
@@ -131,7 +131,10 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         path_part = source.split("|", 1)[0]
         if not is_remote(path_part) and provider in (None, "ogr", "gdal", "pdal", "copc"):
             existing_file(path_part, "data file")
-        display = name or _default_name(path_part)
+        if "|" not in source and provider in (None, "ogr", "gdal"):
+            _refuse_multilayer(source)
+        project = _project()
+        display = unique_layer_name(project, name or _default_name(path_part))
         resolved = _guess_kind(path_part) if kind == "auto" else kind
 
         attempts: list[str] = []
@@ -146,7 +149,7 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
             if layer.isValid():
                 break
             err = layer.error().summary() if layer.error() else ""
-            attempts.append(f"{k}: {err or 'not readable'}")
+            attempts.append(f"{k}: {err.strip() or _gdal_reason(path_part) or 'not readable'}")
             layer = None
         if layer is None:
             raise ToolError(
@@ -155,10 +158,17 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
                 hint="Check the path or URI and the kind/provider. Tried " + "; ".join(attempts),
                 details={"attempts": attempts},
             )
-        project = _project()
         project.addMapLayer(layer)
         project.setDirty(True)  # headless QGIS does not mark the project dirty on its own
-        return describe_layer(layer)
+        result = describe_layer(layer)
+        if name and display != name:
+            result.warn(
+                "renamed",
+                f"A layer named '{name}' already exists, so this one is called '{display}'.",
+                Severity.INFO,
+                name=display,
+            )
+        return result
 
     @tool(destructive=True, idempotent=True)
     def remove(self, layer: str) -> dict[str, str]:
@@ -173,6 +183,63 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         project.removeMapLayer(layer_id)
         project.setDirty(True)
         return {"removed_id": layer_id, "removed_name": layer_name}
+
+
+def unique_layer_name(project: Any, name: str) -> str:
+    """``name``, or ``name_2``, ``name_3``... so every layer stays addressable by name."""
+    taken = {lyr.name() for lyr in project.mapLayers().values()}
+    if name not in taken:
+        return name
+    n = 2
+    while f"{name}_{n}" in taken:
+        n += 1
+    return f"{name}_{n}"
+
+
+def _refuse_multilayer(source: str) -> None:
+    """A file with several layers (OSM, GeoPackage, KML...) must say which one it wants.
+
+    Real-data test 01: an .osm file silently opened its *points* layer under the name "rivers".
+    """
+    from qgis.core import QgsProviderRegistry
+
+    try:
+        subs = QgsProviderRegistry.instance().querySublayers(source)
+    except (AttributeError, RuntimeError):  # pragma: no cover - very old QGIS
+        return
+    if len(subs) <= 1:
+        return
+    from qgis.core import QgsWkbTypes
+
+    options = []
+    for sub in subs[:50]:
+        geom = QgsWkbTypes.displayString(sub.wkbType()) if sub.wkbType() else ""
+        options.append({"name": sub.name(), "source": sub.uri(), "geometry": geom})
+    listing = "; ".join(f"{o['name']} ({o['geometry'] or 'table'})" for o in options)
+    raise ToolError(
+        f"'{redact(source)}' contains {len(subs)} layers: {listing}.",
+        code="multiple_layers",
+        hint="Pick one by passing its source, e.g. "
+        f"'{redact(options[0]['source'])}' (see details for all of them).",
+        details={"layers": options},
+    )
+
+
+def _gdal_reason(path: str) -> str:
+    """GDAL's own explanation of why a source does not open (QGIS often gives none)."""
+    try:
+        from osgeo import gdal
+    except ImportError:  # pragma: no cover
+        return ""
+    gdal.PushErrorHandler("CPLQuietErrorHandler")
+    try:
+        gdal.ErrorReset()
+        ds = gdal.OpenEx(path)  # raises instead when something enabled gdal.UseExceptions()
+    except RuntimeError as exc:
+        return str(exc).strip()
+    finally:
+        gdal.PopErrorHandler()
+    return "" if ds is not None else (gdal.GetLastErrorMsg() or "").strip()
 
 
 def _default_name(path: str) -> str:

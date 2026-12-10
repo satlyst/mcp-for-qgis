@@ -207,14 +207,16 @@ async def _call_meta(app: OrogenApp, name: str, args: dict[str, Any]) -> types.C
         limit = int(args.get("limit", 10))
         hits = app.catalog.search(query, limit=max(1, min(limit, 50)))
         rows = [_summary_row(s) for s in hits]
-        if not rows:
-            text = f"No tools match '{query}'. Try other words or list_toolsets."
-        else:
-            text = "\n".join(
-                f"- {r['name']}{' [read-only]' if r['read_only'] else ''}: {r['summary']}"
-                for r in rows
-            )
-        return _ok(text, {"tools": rows})
+        algorithms = await _search_algorithms(app, query)
+        lines = [
+            f"- {r['name']}{' [read-only]' if r['read_only'] else ''}: {r['summary']}" for r in rows
+        ]
+        if algorithms:
+            lines.append("Processing algorithms (run with processing_run, inspect with "
+                         "processing_describe):")  # fmt: skip
+            lines += [f"- {a['id']}: {a['name']}. {a['summary']}".rstrip() for a in algorithms]
+        text = "\n".join(lines) or f"No tools match '{query}'. Try other words or list_toolsets."
+        return _ok(text, {"tools": rows, "algorithms": algorithms})
 
     # describe_tools
     names = list(args.get("names") or [])
@@ -269,6 +271,25 @@ def _describe(spec: Any) -> dict[str, Any]:
     if spec.output_schema:
         out["output_schema"] = spec.output_schema
     return out
+
+
+async def _search_algorithms(app: OrogenApp, query: str, limit: int = 5) -> list[dict[str, Any]]:
+    """Analysis algorithms matching ``query``, via the host's processing.search (if present).
+
+    Agents start from search_tools; without this, "reproject a layer" never reaches the 700+
+    Processing algorithms (real-data test 01, F18).
+    """
+    if app.catalog.get("processing.search") is None or not query.strip():
+        return []
+    result = await app.call("processing.search", {"query": query, "limit": limit})
+    if result.get("is_error") or not isinstance(result.get("data"), list):
+        return []
+    hits: list[dict[str, Any]] = []
+    for hit in result["data"]:
+        if isinstance(hit, dict) and "id" in hit:
+            keep = ("id", "name", "provider", "summary")
+            hits.append({k: hit.get(k, "") for k in keep})
+    return hits
 
 
 def _ok(text: str, data: dict[str, Any]) -> types.CallToolResult:

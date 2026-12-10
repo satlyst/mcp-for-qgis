@@ -236,7 +236,10 @@ def _read_band(path: str) -> Any:
         from osgeo import gdal
     except ImportError:  # pragma: no cover - GDAL's numpy bindings missing
         return None
-    ds = gdal.Open(path)
+    try:
+        ds = gdal.Open(path)  # raises when gdal.UseExceptions() is on (Processing enables it)
+    except RuntimeError:
+        return None
     if ds is None:
         return None
     band = ds.GetRasterBand(1)

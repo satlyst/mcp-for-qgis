@@ -77,6 +77,10 @@ async def test_stdio_session_with_real_qgis(qgis_python: str, tmp_path: Path) ->
         hits = await client.call_tool("processing_search", {"query": "buffer"})
         assert hits.structured_content["data"][0]["id"] == "native:buffer"
 
+        found = await client.call_tool("search_tools", {"query": "how to reproject a layer"})
+        algorithms = [a["id"] for a in found.structured_content["data"]["algorithms"]]
+        assert algorithms[0] == "native:reprojectlayer"
+
         buffered = await client.call_tool(
             "processing_run",
             {"algorithm": "native:buffer", "parameters": {"INPUT": "wells", "DISTANCE": 500}},
