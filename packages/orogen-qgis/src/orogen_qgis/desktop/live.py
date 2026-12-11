@@ -25,6 +25,7 @@ import contextlib
 import math
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -89,6 +90,9 @@ class LiveState:
         self.log = MessageLog()
         self.highlights: list[Any] = []
         self.instance = ""
+        #: True once the client that made the running call has disconnected: a tool waiting
+        #: for the user (ask.on_map) then gives up instead of keeping the request on screen.
+        self.abandoned: Callable[[], bool] = lambda: False
 
     def canvas(self) -> Any:
         """The main map canvas."""
@@ -730,7 +734,8 @@ class CanvasToolset(Toolset):
         mean ("these three parcels"), then explain in the chat or with workspace_notify.
 
         Args:
-            layer: Layer of the features (with ``fids``, ``filter`` or ``selected``).
+            layer: Layer of the features: all of them, or those chosen by ``fids``, ``filter``
+                or ``selected``.
             fids: Feature ids to highlight.
             filter: QGIS expression choosing the features to highlight.
             selected: Highlight the layer's selected features.
@@ -955,10 +960,14 @@ def _vector(ref: str) -> Any:
     return layer
 
 
-def _feature_request(layer: Any, fids: list[int] | None, filter: str | None, selected: bool) -> Any:
+def _feature_request(
+    layer: Any, fids: list[int] | None, filter: str | None, selected: bool, *, all_: bool = False
+) -> Any:
     from qgis.core import QgsFeatureRequest
 
     chosen = [x for x in (fids is not None, filter is not None, selected) if x]
+    if not chosen and all_:
+        return QgsFeatureRequest()  # the whole layer
     if len(chosen) != 1:
         raise ToolError("Give exactly one of fids, filter or selected.", code="invalid_arguments")
     if fids is not None:
@@ -1009,7 +1018,7 @@ def _highlight_features(
     from qgis.core import QgsCoordinateTransform, QgsGeometry, QgsProject
     from qgis.gui import QgsHighlight
 
-    request = _feature_request(layer, fids, filter, selected)
+    request = _feature_request(layer, fids, filter, selected, all_=True)
     request.setLimit(MAX_LIST + 1)
     dest = canvas.mapSettings().destinationCrs()
     transform = QgsCoordinateTransform(layer.crs(), dest, QgsProject.instance())

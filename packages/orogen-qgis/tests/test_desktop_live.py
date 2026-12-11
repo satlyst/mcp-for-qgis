@@ -275,6 +275,9 @@ def test_highlight_points_at_features_and_clears(client: Client) -> None:
     assert missing["data"]["count"] == 1
     assert any(w["code"] == "not_found" for w in missing["warnings"])
     client.ok("canvas.clear_highlights")
+    # "Highlight the result layer": a layer alone means all of its features.
+    assert client.ok("canvas.highlight", {"layer": "parcels"})["data"]["count"] == 12
+    client.ok("canvas.clear_highlights")
 
 
 def test_selection_round_trip(client: Client) -> None:
@@ -517,3 +520,37 @@ def test_reload_replaces_the_plugin_cleanly(tmp_path: Path) -> None:
         assert "Traceback" not in (tmp_path / "stderr.txt").read_text()
     finally:
         h.stop()
+
+
+def _send_and_leave(client: Client, name: str, arguments: dict[str, Any], **extra: Any) -> None:
+    """Start a call, then disconnect without waiting for the answer."""
+    msg = {
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools.call",
+        "params": {"name": name, "arguments": arguments, "call_id": "left", **extra},
+    }
+    client.file.write((json.dumps(msg) + "\n").encode())
+    client.file.flush()
+    time.sleep(1.0)  # the dialog or map request is up
+    client.close()
+
+
+def test_a_client_that_leaves_does_not_hold_qgis(harness: Harness, client: Client) -> None:
+    """Real Desktop run: the approval dialog of a disconnected client stayed open, and its call
+    held the one-at-a-time queue, so the next client waited up to the dialog's 5 min timeout."""
+    harness.control(approve="wait", clicks={"rectangle": "ignore"})  # the user does nothing
+    try:
+        confirm = {"confirm": {"tool": "layers_rename", "message": "Rename wells"}}
+        _send_and_leave(harness.client(), "layers.rename", {"layer": "wells", "name": "w"},
+                        **confirm)  # fmt: skip
+        started = time.monotonic()
+        client.ok("workspace.context")
+        assert time.monotonic() - started < 3, "the abandoned approval dialog held QGIS"
+        _send_and_leave(harness.client(), "ask.on_map", {"kind": "rectangle", "message": "x"})
+        started = time.monotonic()
+        ctx = client.ok("workspace.context")
+        assert time.monotonic() - started < 3, "the abandoned map request held QGIS"
+        assert ctx["data"]["layers"][-1]["name"] != "w"  # never renamed
+    finally:
+        harness.control()

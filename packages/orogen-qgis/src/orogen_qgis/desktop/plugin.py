@@ -56,6 +56,7 @@ class OrogenPlugin:
         self.activity.start()
         self.state = LiveState(self.iface, self.activity)
         self.state.log.start()
+        self.state.abandoned = lambda: self.server is not None and self.server.current_abandoned()
         self.registry = self._build_registry()
         self.server = DesktopServer(
             self.registry,
@@ -151,8 +152,9 @@ class OrogenPlugin:
     def _approve(self, tool: str, message: str, arguments: Any, conn: Any) -> tuple[bool, bool]:
         from orogen_qgis.desktop.approval import ask_user
 
+        gone = lambda: bool(getattr(conn, "gone", False))  # noqa: E731 - the client left
         return ask_user(self.iface.mainWindow(), tool.replace(".", "_"), message, arguments,
-                        conn.client)  # fmt: skip
+                        conn.client, abandoned=gone)  # fmt: skip
 
     def _revert(self, change_id: str) -> dict[str, Any]:
         """Revert from the panel (the user's own action: no approval, not in activity)."""

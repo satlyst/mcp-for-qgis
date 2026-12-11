@@ -10,6 +10,7 @@ tools. Deny is the default button, Escape denies, and an unanswered dialog denie
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 #: Seconds before an unanswered approval is denied.
@@ -17,9 +18,18 @@ TIMEOUT_S = 300
 
 
 def ask_user(
-    parent: Any, tool: str, message: str, arguments: Any, client: str
+    parent: Any,
+    tool: str,
+    message: str,
+    arguments: Any,
+    client: str,
+    *,
+    abandoned: Callable[[], bool] | None = None,
 ) -> tuple[bool, bool]:
-    """Show the dialog and wait; returns ``(approved, remember)``."""
+    """Show the dialog and wait; returns ``(approved, remember)``.
+
+    The dialog closes as denied if ``abandoned`` turns true (the AI client disconnected).
+    """
     from qgis.PyQt.QtCore import QTimer
     from qgis.PyQt.QtWidgets import (
         QCheckBox,
@@ -70,6 +80,9 @@ def ask_user(
     buttons.addWidget(allow)
     layout.addLayout(buttons)
     QTimer.singleShot(TIMEOUT_S * 1000, dialog.reject)
+    watch = QTimer(dialog)
+    watch.timeout.connect(lambda: dialog.reject() if abandoned and abandoned() else None)
+    watch.start(250)
     dialog.raise_()
     dialog.activateWindow()
     deny.setFocus()

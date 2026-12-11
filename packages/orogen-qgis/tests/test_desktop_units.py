@@ -63,3 +63,18 @@ def test_activity_notes_coalesce_and_skip_agent_changes() -> None:
         activity.note(f"k{i}", f"note {i}")
     notes = activity.pending()
     assert len(notes) == MAX_NOTES and notes[-1] == f"note {MAX_NOTES + 9}"
+
+
+def test_changes_panel_shows_local_time_and_what_changed() -> None:
+    """Real Desktop run: the Changes tab showed UTC times and an empty "What" column."""
+    from datetime import datetime, timezone
+
+    from orogen_qgis.desktop.dock import change_cells
+
+    when = datetime(2026, 12, 11, 3, 2, 56, tzinfo=timezone.utc)
+    row = {"id": "c4", "time": when.isoformat(), "tool": "style.vector",
+           "changes": ["parcels: style changed", "x" * 300], "status": "applied"}  # fmt: skip
+    cells = change_cells(row)
+    assert cells[0] == "c4" and cells[2] == "style_vector" and cells[4] == "applied"
+    assert cells[1] == when.astimezone().strftime("%H:%M:%S")
+    assert cells[3].startswith("parcels: style changed; x") and len(cells[3]) == 200
