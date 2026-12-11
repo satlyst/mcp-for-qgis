@@ -81,6 +81,8 @@ class Connection:
         #: Tools the user allowed with "don't ask again" for this client.
         self.remembered: set[str] = set()
         self.connected_at = time.time()
+        #: Set when the socket closes; a dialog or request still open for this client closes.
+        self.gone = False
 
     @property
     def client(self) -> str:
@@ -107,10 +109,15 @@ class Connection:
             return policy.HostPolicy(write_roots=(), python=False)
 
     def send(self, message: dict[str, Any]) -> None:
-        """Send a message to this client."""
-        if self.socket.state() == enum(QTcpSocket, "SocketState", "ConnectedState"):
-            self.socket.write(framing.encode(message))
-            self.socket.flush()
+        """Send a message to this client; does nothing once it has disconnected."""
+        if self.gone:
+            return  # the socket may already be deleted (deleteLater ran in a nested loop)
+        try:
+            if self.socket.state() == enum(QTcpSocket, "SocketState", "ConnectedState"):
+                self.socket.write(framing.encode(message))
+                self.socket.flush()
+        except RuntimeError:  # deleted underneath us
+            self.gone = True
 
 
 class DesktopServer(QObject):  # type: ignore[misc]  # PyQt base class
@@ -265,7 +272,12 @@ class DesktopServer(QObject):  # type: ignore[misc]  # PyQt base class
             socket.disconnected.connect(lambda c=conn: self._drop(c))
             self.clients_changed.emit()
 
+    def current_abandoned(self) -> bool:
+        """True if the client whose call is running has disconnected."""
+        return self._current is not None and self._current.gone
+
     def _drop(self, conn: Connection) -> None:
+        conn.gone = True
         if conn in self.connections:
             self.connections.remove(conn)
             self._queue = deque(item for item in self._queue if item[0] is not conn)
@@ -294,27 +306,36 @@ class DesktopServer(QObject):  # type: ignore[misc]  # PyQt base class
             QTimer.singleShot(0, self._drain)
 
     def _drain(self) -> None:
-        """Handle queued messages one at a time (re-entry safe)."""
-        while self._queue and not self._busy:
-            conn, message = self._queue.popleft()
-            if conn not in self.connections:
-                continue
-            was = conn.authenticated
-            self._busy = True
-            self._current = conn
-            try:
-                reply = conn.dispatcher.handle(message)
-            finally:
-                self._busy = False
-                self._current = None
-            if reply is not None:
-                conn.send(reply)
-            if not was and conn.authenticated:
-                self.clients_changed.emit()
-            if conn.dispatcher.shutdown_requested:
-                # A desktop host is the user's QGIS: a client may disconnect, never close it.
-                conn.dispatcher.shutdown_requested = False
-                conn.socket.disconnectFromHost()
+        """Handle queued messages one at a time (re-entry safe).
+
+        An error with one message never stops the queue: other clients would wait forever.
+        """
+        try:
+            while self._queue and not self._busy:
+                self._handle_next()
+        finally:
+            self._schedule()
+
+    def _handle_next(self) -> None:
+        conn, message = self._queue.popleft()
+        if conn not in self.connections:
+            return
+        was = conn.authenticated
+        self._busy = True
+        self._current = conn
+        try:
+            reply = conn.dispatcher.handle(message)
+        finally:
+            self._busy = False
+            self._current = None
+        if reply is not None:
+            conn.send(reply)
+        if not was and conn.authenticated:
+            self.clients_changed.emit()
+        if conn.dispatcher.shutdown_requested and not conn.gone:
+            # A desktop host is the user's QGIS: a client may disconnect, never close it.
+            conn.dispatcher.shutdown_requested = False
+            conn.socket.disconnectFromHost()
 
     # ------------------------------------------------------------------ the call wrapper
 

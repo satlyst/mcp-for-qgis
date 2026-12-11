@@ -337,7 +337,13 @@ class AskToolset(Toolset):
         capture = CaptureTool(canvas, kind, layer=target, limit=max(0, int(limit)))
         started = time.monotonic()
         timed_out = _wait_for_user(
-            iface, capture, kind, message, timeout=timeout, on_start=self.started
+            iface,
+            capture,
+            kind,
+            message,
+            timeout=timeout,
+            on_start=self.started,
+            abandoned=self.state.abandoned,
         )
         seconds = round(time.monotonic() - started, 1)
         if capture.status != "done":
@@ -357,7 +363,8 @@ class AskToolset(Toolset):
 
 
 def _wait_for_user(iface: Any, capture: CaptureTool, kind: str, message: str, *,
-                   timeout: float, on_start: Any) -> bool:  # fmt: skip
+                   timeout: float, on_start: Any,
+                   abandoned: Any = None) -> bool:  # fmt: skip
     """Show the request, run a nested event loop until the user answers; True on timeout.
 
     Restores the user's map tool and removes the request whatever happens.
@@ -375,6 +382,9 @@ def _wait_for_user(iface: Any, capture: CaptureTool, kind: str, message: str, *,
         capture.cancel()
 
     timer.timeout.connect(on_timeout)
+    # The AI client disconnected: nobody will read the answer, so take the request down.
+    watch = QTimer()
+    watch.timeout.connect(lambda: capture.cancel() if abandoned and abandoned() else None)
     capture.on_finish = loop.quit
     bar = iface.messageBar()
     item = _request_bar(iface, kind, message, capture)
@@ -387,12 +397,14 @@ def _wait_for_user(iface: Any, capture: CaptureTool, kind: str, message: str, *,
             window.activateWindow()
         canvas.setFocus()
         timer.start(int(timeout * 1000))
+        watch.start(250)
         if on_start is not None:
             QTimer.singleShot(0, lambda: on_start(capture))
         if capture.status == "waiting":
             loop.exec()
     finally:
         timer.stop()
+        watch.stop()
         capture.on_finish = None
         if capture.status == "waiting":
             capture.status = "cancelled"

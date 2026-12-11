@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import shutil
 import time
+from datetime import datetime
 from typing import Any
 
 from qgis.PyQt.QtCore import Qt
@@ -113,7 +114,7 @@ class OrogenDock(QDockWidget):  # type: ignore[misc]  # PyQt base class
         server = self.server
         if server.listening:
             clients = [c.client for c in server.connections if c.authenticated]
-            who = ", ".join(clients) if clients else "no AI client connected yet"
+            who = ", ".join(clients) if clients else "no AI client connected"
             state = "<b style='color:#b26b00'>Paused</b>" if server.paused else (
                 "<b style='color:#1a7f37'>Listening</b>")  # fmt: skip
             self.status.setText(
@@ -191,12 +192,9 @@ class OrogenDock(QDockWidget):  # type: ignore[misc]  # PyQt base class
         """Reload the changes log."""
         self.changes.clear()
         for row in self._list_changes():
-            item = QTreeWidgetItem([
-                str(row.get("id", "")), str(row.get("time", ""))[11:19],
-                str(row.get("tool", "")).replace(".", "_"), str(row.get("summary", ""))[:200],
-                str(row.get("status", "")),
-            ])  # fmt: skip
-            item.setToolTip(3, str(row.get("summary", "")))
+            cells = change_cells(row)
+            item = QTreeWidgetItem(cells)
+            item.setToolTip(3, "\n".join(str(x) for x in row.get("changes") or []))
             self.changes.addTopLevelItem(item)
 
     def _revert_selected(self) -> None:
@@ -289,6 +287,20 @@ class OrogenDock(QDockWidget):  # type: ignore[misc]  # PyQt base class
 
     def _connect_client(self) -> None:
         ConnectDialog(self.server, self).exec()
+
+
+def change_cells(row: dict[str, Any]) -> list[str]:
+    """One changes-log entry as the panel's columns: id, local time, tool, what, status."""
+    stamp = str(row.get("time", ""))
+    try:
+        shown = datetime.fromisoformat(stamp).astimezone().strftime("%H:%M:%S")
+    except ValueError:
+        shown = stamp[11:19]
+    what = "; ".join(str(x) for x in row.get("changes") or [])
+    if len(what) > 200:
+        what = what[:199] + "\u2026"
+    tool = str(row.get("tool", "")).replace(".", "_")
+    return [str(row.get("id", "")), shown, tool, what, str(row.get("status", ""))]
 
 
 def _fit_columns(tree: QTreeWidget, *, stretch: int) -> None:
