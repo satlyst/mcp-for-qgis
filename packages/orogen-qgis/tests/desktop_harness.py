@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import threading
 from pathlib import Path
@@ -254,6 +255,10 @@ def main() -> int:
         plugin.unload()
         print("UNLOADED", flush=True)
     sys.stdout.flush()
+    # os._exit skips exitQgis, which is what deletes QGIS's Processing temp folder.
+    from qgis.core import QgsProcessingUtils
+
+    shutil.rmtree(QgsProcessingUtils.tempFolder(), ignore_errors=True)
     os._exit(0)  # skip interpreter teardown: Qt objects outliving QgsApplication can crash it
 
 
