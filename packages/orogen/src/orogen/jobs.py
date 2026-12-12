@@ -278,7 +278,8 @@ class JobManager:
                     _warning(
                         "ran_in_foreground",
                         f"Ran in the interactive QGIS, not as a background job: {plan['reason']}. "
-                        "Save that layer to a file to get background runs and cancellation.",
+                        "Background runs (with cancellation) need inputs that are complete on "
+                        "disk: export the layer to a file, or save its edits.",
                         "info",
                     )
                 )

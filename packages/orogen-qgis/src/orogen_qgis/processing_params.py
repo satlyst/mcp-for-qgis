@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import difflib
 import math
+import re
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from orogen_protocol import ToolError
-from orogen_qgis.paths import existing_file, is_remote, writable_target
+from orogen_qgis.paths import existing_file, guard_write, is_remote, writable_target
 
 TEMPORARY_OUTPUT = "TEMPORARY_OUTPUT"
 
@@ -498,7 +499,33 @@ def extent_value(value: Any) -> Any:
         layer = _find_layer(value)
         if layer is not None:
             return layer
+        _check_extent_text(value)
     return value
+
+
+_EXTENT_TEXT = re.compile(r"^\s*([^,\[]+),([^,\[]+),([^,\[]+),([^,\[]+?)\s*(\[.*\])?\s*$")
+
+
+def _check_extent_text(text: str) -> None:
+    """Refuse four numbers that are not in QGIS's order (xmin, xmax, ymin, ymax).
+
+    Audit 2026-12-12: "78,30,79,31" (xmin, ymin, xmax, ymax, the order most tools print) was
+    read as x 30..78, y 31..79 and the run went ahead on the wrong area.
+    """
+    match = _EXTENT_TEXT.match(text)
+    if match is None:
+        return
+    try:
+        xmin, xmax, ymin, ymax = (float(match.group(i)) for i in range(1, 5))
+    except ValueError:
+        return
+    if xmin > xmax or ymin > ymax:
+        raise ToolError(
+            f"Extent '{text}' is not in the order xmin,xmax,ymin,ymax.",
+            code="invalid_arguments",
+            hint='Pass an object instead: {"xmin":..,"ymin":..,"xmax":..,"ymax":..,'
+            '"crs":"EPSG:.."}, or a layer name to use its extent.',
+        )
 
 
 def output_suffixes(param: Any) -> tuple[str, ...] | None:
@@ -533,7 +560,10 @@ def destination_value(param: Any, info: ParameterInfo, value: Any, *, overwrite:
     if value in (None, "", TEMPORARY_OUTPUT):
         return TEMPORARY_OUTPUT
     text = str(value)
-    if text.startswith(("memory:", "ogr:", "postgres:", "postgis:")):
+    if text.startswith("ogr:"):
+        _check_ogr_destination(text, info.name, overwrite=overwrite)
+        return text
+    if text.startswith(("memory:", "postgres:", "postgis:")):
         return text
     if info.type == "folderDestination":
         p = Path(text).expanduser()
@@ -541,6 +571,7 @@ def destination_value(param: Any, info: ParameterInfo, value: Any, *, overwrite:
             raise ToolError(
                 f"{info.name}: the folder path must be absolute.", code="invalid_arguments"
             )
+        guard_write(p)
         return str(p)
     suffixes = output_suffixes(param)
     if suffixes is None:
@@ -551,6 +582,56 @@ def destination_value(param: Any, info: ParameterInfo, value: Any, *, overwrite:
     )
     refuse_if_open(target, info.name)
     return str(target)
+
+
+_OGR_DBNAME = re.compile(r"""dbname=(?:'([^']*)'|"([^"]*)"|(\S+))""")
+_OGR_TABLE = re.compile(r"""table=(?:"([^"]*)"|'([^']*)'|(\S+))""")
+
+
+def _check_ogr_destination(text: str, name: str, *, overwrite: bool) -> None:
+    """Apply the file rules to an ``ogr:dbname='file.gpkg' table="t"`` destination.
+
+    Audit 2026-12-12: these strings skipped every check, so a run replaced an existing table
+    with overwrite=false and could write outside the allowed folders.
+    """
+    from qgis.core import QgsProject, QgsProviderRegistry, QgsVectorLayer
+
+    found = _OGR_DBNAME.search(text)
+    if found is None:
+        raise ToolError(
+            f"{name}: cannot read the database file in '{text}'.",
+            code="invalid_arguments",
+            hint="Use ogr:dbname='/absolute/file.gpkg' table=\"name\" (geom), or a file path.",
+        )
+    target = Path(next(g for g in found.groups() if g is not None)).expanduser()
+    if not target.is_absolute():
+        raise ToolError(f"{name}: the database path must be absolute.", code="invalid_arguments")
+    guard_write(target)
+    table_match = _OGR_TABLE.search(text)
+    table = next((g for g in table_match.groups() if g is not None), "") if table_match else ""
+    if not target.exists() or not table:
+        return
+    resolved = str(target.resolve())
+    registry = QgsProviderRegistry.instance()
+    for layer in QgsProject.instance().mapLayers().values():
+        src = layer_file(layer)
+        if not src or not Path(src).exists() or str(Path(src).resolve()) != resolved:
+            continue
+        parts = registry.decodeUri(layer.providerType(), layer.source())
+        if str(parts.get("layerName") or "").lower() in ("", table.lower()):
+            raise ToolError(
+                f"{name}: table '{table}' in '{target}' is the data source of layer "
+                f"'{layer.name()}'. Overwriting it would leave that layer showing stale data.",
+                code="output_in_use",
+                hint="Write to a new table name, or remove the layer first (layers.remove).",
+                details={"layer_id": layer.id()},
+            )
+    if not overwrite and QgsVectorLayer(f"{target}|layername={table}", "probe", "ogr").isValid():
+        raise ToolError(
+            f"Table '{table}' already exists in '{target}'.",
+            code="already_exists",
+            hint="Choose a new table name, or pass overwrite=true if replacing it is intended.",
+        )
 
 
 def layer_file(layer: Any) -> str:
