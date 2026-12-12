@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -142,6 +143,74 @@ async def test_stdio_session_with_real_qgis(qgis_python: str, tmp_path: Path) ->
         )  # fmt: skip
         assert undone.is_error is False, text_of(undone)
         assert not alone.exists() and out.exists()
+
+
+async def test_batch_results_do_not_depend_on_how_many_run_at_once(
+    qgis_python: str, tmp_path: Path
+) -> None:
+    """Real QGIS: buffers run side by side measure exactly as those run one by one."""
+    points = tmp_path / "sites.geojson"
+    features = [
+        {"type": "Feature", "properties": {"id": i},
+         "geometry": {"type": "Point", "coordinates": [500000 + 1000 * i, 3400000]}}
+        for i in range(5)
+    ]  # fmt: skip
+    points.write_text(json.dumps({
+        "type": "FeatureCollection", "features": features,
+        "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:EPSG::32644"}},
+    }))  # fmt: skip
+    distances = [50, 100, 150, 200, 250, 300]
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "orogen", "serve", "--qgis-python", qgis_python, "--workers", "3",
+              "--log-level", "WARNING"],
+        env={**os.environ, "PYTHONNOUSERSITE": "1"},
+    )  # fmt: skip
+    async with Client(params) as client:
+        added = await client.call_tool("layers_add", {"source": str(points), "name": "sites"})
+        assert added.is_error is False, text_of(added)
+
+        async def batch(tag: str, parallel: int | None) -> list[dict[str, Any]]:
+            runs = [{"parameters": {"DISTANCE": d, "OUTPUT": str(tmp_path / f"{tag}{d}.gpkg")},
+                     "output_names": {"OUTPUT": f"{tag}{d}"}}
+                    for d in distances]  # fmt: skip
+            arguments = {
+                "algorithm": "native:buffer",
+                "runs": runs,
+                "common": {"INPUT": "sites", "DISSOLVE": True},
+                "parallel": parallel,
+            }
+            call = {"name": "batch.run", "arguments": arguments}
+            res = await client.call_tool("call_tool", call)
+            assert res.is_error is False, text_of(res)
+            data = res.structured_content["data"]
+            assert data["failed"] == 0 and data["parallel"] == (parallel or 3)
+            return [r["result"]["outputs"][0] for r in data["runs"]]
+
+        together = await batch("p", None)
+        alone = await batch("s", 1)
+        for d, a, b in zip(distances, together, alone, strict=True):
+            assert a["value"] == str(tmp_path / f"p{d}.gpkg")
+            assert a["feature_count"] == b["feature_count"] == 1
+            assert a["extent"] == b["extent"], d
+            # five points 1 km apart, buffered by d: the extent says which run this is
+            assert a["extent"]["xmin"] == pytest.approx(500000 - d, abs=1e-6)
+            assert a["extent"]["ymax"] == pytest.approx(3400000 + d, abs=1e-6)
+        areas = {}
+        for tag in "ps":
+            for d in distances:
+                agg = await client.call_tool("call_tool", {
+                    "name": "expressions.aggregate",
+                    "arguments": {"layer": f"{tag}{d}", "expression": "$area",
+                                  "aggregates": ["sum"]},
+                })  # fmt: skip
+                assert agg.is_error is False, text_of(agg)
+                areas[tag, d] = agg.structured_content["data"]
+        for d in distances:
+            assert areas["p", d]["total"] == areas["s", d]["total"], d
+        # five 20-sided buffers of 50 m, on the ellipsoid at the UTM central meridian
+        planar = 5 * 10 * 50**2 * math.sin(math.radians(18))
+        assert areas["p", 50]["total"]["sum"] == pytest.approx(planar / 0.9996**2, rel=1e-5)
 
 
 async def test_http_session_with_real_qgis(qgis_python: str, tmp_path: Path) -> None:

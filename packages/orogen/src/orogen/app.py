@@ -307,17 +307,19 @@ class OrogenApp:
                 refused_by="policy",
             )
 
-        async def run_one(call: dict[str, Any], first: bool) -> dict[str, Any]:
+        async def run_one(call: dict[str, Any], first: bool, report: bool) -> dict[str, Any]:
             # the user's approval (asked in QGIS Desktop) covers the batch: sent with run 0
             asked = confirm if first else None
+            own = progress if report else None  # runs side by side report as a batch instead
             if self.jobs is not None:
                 wait = self.jobs.timeout or 86_400.0
                 return await self.jobs.run_processing(
-                    {**call, "wait": wait}, progress=progress, confirm=asked
+                    {**call, "wait": wait}, progress=own, confirm=asked
                 )
-            return await self.call_host("processing.run", call, progress=progress, confirm=asked)
+            return await self.call_host("processing.run", call, progress=own, confirm=asked)
 
-        return await run_batch(arguments, spec, run_one)
+        workers = self.jobs.pool.size if self.jobs is not None else 1
+        return await run_batch(arguments, spec, run_one, workers=workers, progress=progress)
 
     def _mark_restart(self, result: dict[str, Any], restarted: bool) -> dict[str, Any]:
         if restarted and self.host.restarts and self.host.kind == "desktop":

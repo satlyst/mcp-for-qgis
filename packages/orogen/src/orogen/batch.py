@@ -3,13 +3,16 @@
 """``batch.run``: one Processing algorithm over many parameter sets, implemented by the server.
 
 Each set runs exactly as a ``processing.run`` call would (same checks, same measured outputs,
-a background worker when jobs are on), one after the other. A failed set does not stop the
-rest unless asked, and every set's warnings come back at the top of the result, so a batch
-cannot hide a wrong answer in its middle.
+a background worker when jobs are on). With background workers several sets run at once, up
+to the number of workers; the first set always runs alone, so a mistake shared by every set
+shows before the others start, and so the user's approval of the batch is settled once. A
+failed set does not stop the rest unless asked, and every set's warnings come back at the top
+of the result in the order of the sets, so a batch cannot hide a wrong answer in its middle.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -19,6 +22,7 @@ from orogen_protocol import ToolSpec
 from orogen_protocol.validation import validate
 
 MAX_RUNS = 100
+MAX_PARALLEL = 16
 BATCH_RUN = "batch.run"
 
 _RUN = {
@@ -53,9 +57,12 @@ BATCH_TOOLSET = ToolsetEntry(
                 "instead of repeating processing_run. Every run is checked and measured "
                 "exactly like processing_run; the result lists each run's outputs or its "
                 "error, and all warnings come first, marked with the run they belong to. "
-                "Runs happen one after the other. A failed run does not stop the others "
-                "unless stop_on_error is true; complete is false if any run failed. Give "
-                "each run its own output paths or names: outputs left out are temporary."
+                "The first run goes alone; the others then run side by side in background "
+                "workers (as many as Orogen has, see parallel) and their layers are added "
+                "as they finish. Results do not depend on how many run at once. A failed "
+                "run does not stop the others unless stop_on_error is true; complete is "
+                "false if any run failed. Give each run its own output paths or names: "
+                "outputs left out are temporary."
             ),
             input_schema={
                 "type": "object",
@@ -89,7 +96,17 @@ BATCH_TOOLSET = ToolsetEntry(
                     "stop_on_error": {
                         "type": "boolean",
                         "default": False,
-                        "description": "Stop at the first run that fails.",
+                        "description": "Start no further run once one has failed (runs "
+                        "already going finish).",
+                    },
+                    "parallel": {
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "maximum": MAX_PARALLEL,
+                        "default": None,
+                        "description": "Most runs at once. Default: one per background "
+                        "worker. Use 1 for one after the other, or fewer than the default "
+                        "when each run needs much memory (large rasters).",
                     },
                 },
                 "required": ["algorithm", "runs"],
@@ -103,12 +120,29 @@ BATCH_TOOLSET = ToolsetEntry(
     ),
 )
 
-#: Runs one set: ``async (processing.run arguments, first) -> wire result``.
-RunOne = Callable[[dict[str, Any], bool], Awaitable[dict[str, Any]]]
+#: Runs one set: ``async (processing.run arguments, first, report its progress) -> result``.
+RunOne = Callable[[dict[str, Any], bool, bool], Awaitable[dict[str, Any]]]
+#: Batch progress: (runs finished, runs in all, message).
+Progress = Callable[[float, float | None, str | None], None]
 
 
-async def run_batch(arguments: dict[str, Any], spec: ToolSpec, run_one: RunOne) -> dict[str, Any]:
-    """Run every set and gather the results (see the module docstring)."""
+async def run_batch(
+    arguments: dict[str, Any],
+    spec: ToolSpec,
+    run_one: RunOne,
+    *,
+    workers: int = 1,
+    progress: Progress | None = None,
+) -> dict[str, Any]:
+    """Run every set and gather the results (see the module docstring).
+
+    Args:
+        arguments: The call's arguments.
+        spec: The tool's spec (for validation).
+        run_one: Runs one set.
+        workers: Background workers available; 1 or less runs the sets one after the other.
+        progress: Told after each run how many are finished.
+    """
     problems = validate(arguments, spec.input_schema)
     if problems:
         return error_result(
@@ -119,15 +153,18 @@ async def run_batch(arguments: dict[str, Any], spec: ToolSpec, run_one: RunOne) 
         )
     common = arguments.get("common") or {}
     runs = arguments["runs"]
-    rows: list[dict[str, Any]] = []
-    warnings: list[dict[str, Any]] = []
-    changes: list[str] = []
-    failed = skipped = 0
-    for index, run in enumerate(runs):
-        if failed and arguments.get("stop_on_error"):
-            skipped += 1
-            rows.append({"run": index, "state": "skipped"})
-            continue
+    stop_on_error = bool(arguments.get("stop_on_error"))
+    asked = arguments.get("parallel")
+    limit = max(1, min(asked or workers, workers, MAX_PARALLEL))
+    results: list[dict[str, Any] | None] = [None] * len(runs)  # None: not started (skipped)
+    stop = asyncio.Event()
+    finished = 0
+
+    async def one(index: int) -> None:
+        nonlocal finished
+        if stop.is_set():
+            return
+        run = runs[index]
         call = {
             "algorithm": arguments["algorithm"],
             "parameters": {**common, **run["parameters"]},
@@ -135,7 +172,32 @@ async def run_batch(arguments: dict[str, Any], spec: ToolSpec, run_one: RunOne) 
             "output_names": run.get("output_names") or {},
             "overwrite": bool(arguments.get("overwrite", False)),
         }
-        result = await run_one(call, index == 0)
+        result = await run_one(call, index == 0, limit == 1)
+        results[index] = result
+        finished += 1
+        if result.get("is_error") and stop_on_error:
+            stop.set()
+        if progress is not None and limit > 1:
+            progress(float(finished), float(len(runs)), f"run {index} finished")
+
+    await one(0)
+    gate = asyncio.Semaphore(limit)
+
+    async def queued(index: int) -> None:
+        async with gate:
+            await one(index)
+
+    await asyncio.gather(*(queued(i) for i in range(1, len(runs))))
+
+    rows: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    changes: list[str] = []
+    failed = skipped = 0
+    for index, result in enumerate(results):
+        if result is None:
+            skipped += 1
+            rows.append({"run": index, "state": "skipped"})
+            continue
         for w in result.get("warnings") or []:
             warnings.append({**w, "message": f"run {index}: {w.get('message')}", "run": index})
         if result.get("is_error"):
@@ -148,6 +210,14 @@ async def run_batch(arguments: dict[str, Any], spec: ToolSpec, run_one: RunOne) 
         data = result.get("data")
         running = isinstance(data, dict) and data.get("state") in ("queued", "running")
         rows.append({"run": index, "state": "running" if running else "done", "result": data})
+    if asked and asked > limit:
+        warnings.append({
+            "code": "parallel_limited",
+            "severity": "info",
+            "message": f"parallel={asked} was asked for; {limit} run(s) went at once"
+            + (" (Orogen has that many background workers)." if workers > 1
+               else " (no background workers: Processing runs inside QGIS)."),
+        })  # fmt: skip
     if failed:
         warnings.insert(0, {
             "code": "runs_failed",
@@ -164,6 +234,7 @@ async def run_batch(arguments: dict[str, Any], spec: ToolSpec, run_one: RunOne) 
             "done": sum(r["state"] == "done" for r in rows),
             "failed": failed,
             "skipped": skipped,
+            "parallel": limit,
             "changes": changes,
         },
         "warnings": warnings,
@@ -171,4 +242,4 @@ async def run_batch(arguments: dict[str, Any], spec: ToolSpec, run_one: RunOne) 
     }
 
 
-__all__ = ["BATCH_RUN", "BATCH_TOOLSET", "MAX_RUNS", "run_batch"]
+__all__ = ["BATCH_RUN", "BATCH_TOOLSET", "MAX_PARALLEL", "MAX_RUNS", "run_batch"]
