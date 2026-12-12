@@ -13,6 +13,7 @@ from typing import Any
 from orogen_protocol import Severity, ToolResult, Toolset, tool
 from orogen_qgis import db
 from orogen_qgis.describe import LayerInfo, describe_layer, redact
+from orogen_qgis.refs import CrsRef, FileIn, LayerRef
 
 
 @dataclass
@@ -95,7 +96,7 @@ layers into tables."
         authcfg: str | None = None,
         sslmode: str | None = None,
         driver: str | None = None,
-        path: str | None = None,
+        path: FileIn | None = None,
         create: bool = False,
         save: bool = False,
         overwrite: bool = False,
@@ -438,7 +439,7 @@ layers into tables."
     @tool(destructive=False)
     def import_layer(
         self,
-        layer: str,
+        layer: LayerRef,
         connection: str,
         table: str,
         *,
@@ -448,7 +449,7 @@ layers into tables."
         primary_key: str | None = None,
         lowercase: bool = True,
         spatial_index: bool = True,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         filter: str | None = None,
     ) -> ToolResult[db.ImportResult]:
         """Write a project vector layer into a new database table, then count it there.
