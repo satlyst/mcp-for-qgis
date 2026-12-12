@@ -660,3 +660,15 @@ def test_text_is_not_silently_altered_when_stored(registry: Any, project: Any) -
         "layer": "t", "field": "d", "expression": "'1,5'", "overwrite": True,
     })  # fmt: skip
     assert calc["is_error"] and "would be stored" in str(calc["error"])
+
+
+def test_evaluate_with_fids_keeps_the_filter(registry: Any, cells: Any) -> None:
+    """Audit 2026-12-12: with fids given, the filter was dropped."""
+    everything = ok(registry.call("expressions.evaluate", {"expression": "$id", "layer": "cells"}))
+    ids = [v["value"] for v in everything["values"]]
+    assert len(ids) >= 2
+    keep = ids[0]
+    res = ok(registry.call("expressions.evaluate", {
+        "expression": "$id", "layer": "cells", "fids": ids, "filter": f"$id = {keep}",
+    }))  # fmt: skip
+    assert [v["value"] for v in res["values"]] == [keep]

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -269,3 +270,53 @@ def test_clip_beyond_the_data_is_flagged(registry: Any, project: Any, data_dir: 
         )
     )  # fmt: skip
     assert "output_beyond_input" not in severities(fine)
+
+
+def test_watershed_basins_do_not_claim_truncation(tmp_path: Path) -> None:
+    """Audit 2026-12-12: r.watershed basins tile the raster, so the edge test always fired."""
+    import numpy as np
+    from osgeo import gdal
+
+    from orogen_protocol import ToolResult
+    from orogen_qgis import outputs
+
+    path = str(tmp_path / "basins.tif")
+    ds = gdal.GetDriverByName("GTiff").Create(path, 20, 20, 1, gdal.GDT_Int32)
+    ds.GetRasterBand(1).WriteArray(np.repeat(np.arange(1, 5), 100).reshape(20, 20))
+    ds = None
+    for algorithm, name, expected in (("grass:r.watershed", "basin", False),
+                                      ("grass:r.water.outlet", "output", True)):  # fmt: skip
+        result: ToolResult[Any] = ToolResult()
+        summary = outputs.OutputSummary(name=name, type="outputRaster", value=path)
+        outputs.check_hydrology(algorithm, {name: summary}, result)
+        assert ("catchment_truncated" in {w.code for w in result.warnings}) is expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a child keeps its parent pid on Windows")
+def test_host_exits_when_its_server_is_gone() -> None:
+    """Audit 2026-12-12: a host in a long call outlived a killed server."""
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    child = ("from orogen_qgis.headless import watch_parent; import time; "
+             "watch_parent(0.1); time.sleep(120)")  # fmt: skip
+    parent = ("import subprocess, sys, time; "
+              f"p = subprocess.Popen([sys.executable, '-c', {child!r}]); "
+              "print(p.pid, flush=True); time.sleep(120)")  # fmt: skip
+    server = subprocess.Popen([sys.executable, "-c", parent], stdout=subprocess.PIPE, text=True)
+    assert server.stdout is not None
+    host = int(server.stdout.readline())
+    time.sleep(1.0)  # the host is up and watching
+    os.kill(host, 0)  # still alive
+    server.send_signal(signal.SIGKILL)
+    server.wait()
+    for _ in range(100):
+        try:
+            os.kill(host, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    os.kill(host, signal.SIGKILL)
+    pytest.fail("the host kept running after its server was killed")

@@ -13,7 +13,9 @@ import argparse
 import logging
 import os
 import sys
-from typing import BinaryIO
+import threading
+import time
+from typing import Any, BinaryIO
 
 from orogen_protocol.dispatcher import HostDispatcher, serve_stream
 from orogen_protocol.registry import ToolRegistry
@@ -48,6 +50,28 @@ def build_registry() -> ToolRegistry:
     return registry
 
 
+def watch_parent(interval: float = 2.0, exit_now: Any = os._exit) -> threading.Thread | None:
+    """Exit when the process that started this host is gone.
+
+    The host notices a closed stdin only between calls. Inside a long GDAL or Processing call
+    it would outlive a killed server and keep its files locked (audit 2026-12-12), so a
+    daemon thread watches the parent's pid. ``OROGEN_HOST_WATCH_PARENT=0`` turns it off.
+    """
+    if os.environ.get("OROGEN_HOST_WATCH_PARENT", "1") == "0":
+        return None
+    parent = os.getppid()
+
+    def watch() -> None:
+        while os.getppid() == parent:
+            time.sleep(interval)
+        log.error("the Orogen server (pid %d) is gone: stopping this host", parent)
+        exit_now(0)
+
+    thread = threading.Thread(target=watch, name="orogen-parent-watch", daemon=True)
+    thread.start()
+    return thread
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for ``orogen-qgis-host``."""
     parser = argparse.ArgumentParser(prog="orogen-qgis-host", description=__doc__)
@@ -60,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         stream=sys.stderr,
         format="%(asctime)s orogen-qgis %(levelname)s %(name)s: %(message)s",
     )
+    watch_parent()
     runtime.start_qgis()
     try:
         dispatcher = HostDispatcher(build_registry(), runtime.host_info("headless"))
