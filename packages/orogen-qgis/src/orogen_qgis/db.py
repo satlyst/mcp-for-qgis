@@ -7,9 +7,14 @@ Design and measurements: ``docs/research/database-toolset-research.md`` (ADR-001
 Guarantees per database:
 
 - **PostgreSQL/PostGIS.** Reads run with ``SET TRANSACTION READ ONLY`` and a
-  ``statement_timeout`` in the same ``PQexec``, so the server refuses any write. A script
-  runs as one implicit transaction, with rows affected counted per statement through writable
-  CTEs. A dry run raises at the end, so everything rolls back.
+  ``statement_timeout`` in the same ``PQexec``, so the server refuses any write. The user's
+  text is never spliced into that script: it travels as a dollar-quoted string with a random
+  tag and the server opens it as a cursor (reads) or runs it with ``EXECUTE`` in a ``DO``
+  block (scripts). The server therefore parses it on its own: a read must be exactly one
+  statement that returns rows, and no statement can COMMIT, so the guarantee does not rest
+  on Orogen's lexer agreeing with the server. A script is one implicit transaction, with
+  rows affected read per statement. A dry run raises at the end, so everything rolls back
+  (except sequences, which PostgreSQL never rolls back).
 - **GeoPackage, SpatiaLite.** Reads go through a read-only GDAL file handle; writes run in a
   GDAL transaction.
 - **SQL Server, Oracle, SAP HANA.** The same QGIS API, but read-only is checked lexically
@@ -22,6 +27,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import secrets
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -442,6 +448,14 @@ def connect(
         )
     if facts.get("read_only"):
         result.warn("read_only_server", "This server accepts reads only.", Severity.INFO)
+    if facts.get("standard_strings") is False:
+        result.warn(
+            "backslash_strings",
+            "This server has standard_conforming_strings = off: a backslash in a plain "
+            "'...' string is an escape. SQL with a backslash before a quote in such a string "
+            "is refused; write E'...' strings with explicit escapes.",
+            Severity.WARNING,
+        )
     if not spec.tested:
         result.warn(
             "untested_database",
@@ -549,7 +563,7 @@ def probe(conn: Conn) -> dict[str, Any]:
                 "SELECT version(), current_user, current_database(), "
                 "(SELECT extversion FROM pg_extension WHERE extname = 'postgis'), "
                 "current_setting('default_transaction_read_only') = 'on' OR "
-                "pg_is_in_recovery()",
+                "pg_is_in_recovery(), current_setting('standard_conforming_strings')",
             )[0]
             return {
                 "server": str(row[0]).split(",")[0],
@@ -557,6 +571,7 @@ def probe(conn: Conn) -> dict[str, Any]:
                 "database": row[2],
                 "spatial": _none(row[3]) and f"PostGIS {row[3]}",
                 "read_only": bool(row[4]),
+                "standard_strings": str(row[5]).lower() == "on",
             }
         if conn.spec.file:
             return _file_facts(conn)
@@ -707,8 +722,14 @@ def _auth_config(am: Any, cfg_id: str) -> Any:
 def _clean_error(message: str) -> str:
     """The server's error without QGIS's echo of the whole SQL text; secrets hidden."""
     m = re.search(r"\[((?:ERROR|FATAL|WARNING):.*?)\]?\s*$", message, re.S)
-    text = m.group(1) if m else message
-    return redact(" ".join(text.split()))[:1500]
+    text = " ".join((m.group(1) if m else message).split())
+    return redact(_OWN_BLOCK.sub("", text))[:1500]
+
+
+#: Where an error happened inside the DO block Orogen wraps user SQL in: noise to the reader.
+_OWN_BLOCK = re.compile(
+    r"\s*(?:CONTEXT:\s+)?PL/pgSQL function inline_code_block line \d+ at (?:OPEN|EXECUTE)\s*$"
+)
 
 
 def run_rows(conn: Conn, sql: str) -> list[list[Any]]:
@@ -725,10 +746,79 @@ def run_rows(conn: Conn, sql: str) -> list[list[Any]]:
         raise ToolError(_clean_error(str(e)), code="sql_error") from e
 
 
+def _timeout_ms(timeout_s: float) -> int:
+    """A statement_timeout in ms, never 0 (which would switch the timeout off)."""
+    try:
+        ms = int(float(timeout_s) * 1000)
+    except (TypeError, ValueError, OverflowError):
+        ms = 60_000
+    return max(1, min(ms, 86_400_000))
+
+
 def _pg_read(conn: Conn, sql: str, timeout_s: float) -> str:
+    """Read-only script around SQL that Orogen wrote itself (catalog queries).
+
+    Never for user text: that goes through :func:`_pg_user_read`.
+    """
     return (
-        f"SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = {int(timeout_s * 1000)}; {sql}"
+        f"SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = {_timeout_ms(timeout_s)}; {sql}"
     )
+
+
+def _tag(sql: str, role: str) -> str:
+    """A dollar-quote tag that ``sql`` does not contain, so nothing in it can close the quote."""
+    while True:
+        tag = f"$orogen_{role}_{secrets.token_hex(16)}$"
+        if tag[1:-1] not in sql:
+            return tag
+
+
+def _pg_user_read(sql: str, timeout_s: float, *, offset: int, limit: int) -> str:
+    """A script that runs untrusted ``sql`` as exactly one read-only statement returning rows.
+
+    The text is not spliced into the script. It is a dollar-quoted string with a random tag,
+    which the server opens as a cursor (``OPEN ... FOR EXECUTE``). So the server parses it on
+    its own and refuses anything but one statement that returns rows ("cannot open
+    multi-query plan as cursor"): no ``)`` or ``;`` in it can close a wrapper and no COMMIT in
+    it can end the read-only transaction, however Orogen's lexer read the text. Paging moves
+    the cursor instead of wrapping the query in ``LIMIT``.
+    """
+    block, quote = _tag(sql, "do"), _tag(sql, "q")
+    move = f"MOVE FORWARD {int(offset)} FROM _orogen_c; " if offset else ""
+    return (
+        f"SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = {_timeout_ms(timeout_s)}; "
+        f"DO {block} DECLARE c refcursor := '_orogen_c'; BEGIN OPEN c NO SCROLL FOR EXECUTE "
+        f"{quote}{sql}\n{quote}; END {block}; "
+        f"{move}FETCH FORWARD {int(limit)} FROM _orogen_c"
+    )
+
+
+def _pg_run_read(
+    conn: Conn, sql: str, timeout_s: float, *, offset: int, limit: int
+) -> tuple[list[str], list[list[Any]]]:
+    """Columns and rows of one read-only user statement, as the server parsed it.
+
+    Raises:
+        ToolError: ``multiple_statements`` or ``not_read_only`` when the server found more
+            than one statement or one that returns no rows; ``sql_error`` otherwise.
+    """
+    script = _pg_user_read(sql, timeout_s, offset=offset, limit=limit)
+    try:
+        return _exec_with_columns(conn, script)
+    except ToolError as e:
+        if "cannot open multi-query plan as cursor" in e.message:
+            raise ToolError(
+                "The server found more than one statement in the SQL; reads run exactly one.",
+                code="multiple_statements",
+                hint="Send them one at a time, or use db.execute for a script.",
+            ) from e
+        if re.search(r"cannot open .+ query as cursor", e.message):
+            raise ToolError(
+                f"The server does not read this as a statement that returns rows: {e.message}",
+                code="not_read_only",
+                hint="Use db.execute for statements that change data or structure.",
+            ) from e
+        raise
 
 
 def _gdal_open(conn: Conn, *, update: bool) -> Any:
@@ -831,14 +921,7 @@ def query(
     t0 = time.monotonic()
     kind = conn.spec.kind
     if kind == "postgres":
-        wrapped = stmt.text
-        if stmt.verb in ("select", "with", "values", "table"):
-            wrapped = (
-                f"SELECT * FROM (\n{stmt.text}\n) AS _orogen_q LIMIT {limit + 1} OFFSET {offset}"
-            )
-        cols, raw = _exec_with_columns(conn, _pg_read(conn, wrapped, timeout_s))
-        if wrapped == stmt.text:
-            raw = raw[offset:]
+        cols, raw = _pg_run_read(conn, stmt.text, timeout_s, offset=offset, limit=limit + 1)
         more = len(raw) > limit
         rows = [[_value(v, geometry) for v in r] for r in raw[:limit]]
         enforced = "transaction"
@@ -863,20 +946,50 @@ def query(
     return result
 
 
-def _single_statement(conn: Conn, sql: str, *, purpose: str) -> sqltext.Statement:
+def _split(conn: Conn, sql: str) -> list[sqltext.Statement]:
+    """The statements of ``sql``, classified.
+
+    Raises:
+        ToolError: ``invalid_sql`` for text the lexer refuses (unterminated or ambiguous
+            quoting, unbalanced parentheses, a NUL) and for an empty script.
+    """
     try:
         parts = sqltext.split_statements(sql, conn.spec.dialect)
-    except sqltext.SqlLexError as e:
+        stmts = [sqltext.classify(p, conn.spec.dialect) for p in parts]
+    except (sqltext.SqlLexError, ValueError) as e:
         raise ToolError(f"The SQL could not be read: {e}", code="invalid_sql") from e
-    if not parts:
+    if not stmts:
         raise ToolError("The SQL is empty.", code="invalid_sql")
-    if len(parts) > 1:
+    return stmts
+
+
+def _single_statement(conn: Conn, sql: str, *, purpose: str) -> sqltext.Statement:
+    """The one statement of a read (``db.query``, a query layer).
+
+    Besides splitting, it refuses what has no place in a single read: a semicolon inside
+    parentheses and transaction control words outside strings.
+    """
+    stmts = _split(conn, sql)
+    inner = [
+        t
+        for t in sqltext.tokenize(stmts[0].text, conn.spec.dialect)
+        if t.kind == "punct" and t.text == ";"
+    ]
+    if len(stmts) > 1 or inner:
         raise ToolError(
-            f"db.{purpose} runs one statement; got {len(parts)}.",
+            f"db.{purpose} runs one statement; got {max(len(stmts), 2)}.",
             code="multiple_statements",
             hint="Send them one at a time, or use db.execute for a script.",
         )
-    return sqltext.classify(parts[0], conn.spec.dialect)
+    stmt = stmts[0]
+    if stmt.transaction_control:
+        raise ToolError(
+            f"db.{purpose} runs inside its own read-only transaction; the SQL has transaction "
+            "control words (COMMIT, ROLLBACK, SAVEPOINT, START TRANSACTION, SET TRANSACTION...).",
+            code="transaction_control",
+            hint='If one of them is a column or table name, put it in double quotes ("commit").',
+        )
+    return stmt
 
 
 def _exec_with_columns(conn: Conn, sql: str) -> tuple[list[str], list[list[Any]]]:
@@ -1288,7 +1401,14 @@ WHERE (n.nspname, c.relname) IN ({names})"""
 
 
 def _lit(text: str) -> str:
-    return "'" + text.replace("'", "''") + "'"
+    """A PostgreSQL string literal that reads the same whatever standard_conforming_strings is.
+
+    Names from the catalog go through here; one with a backslash becomes an ``E'...'`` string.
+    """
+    body = text.replace("'", "''")
+    if "\\" in body:
+        return "E'" + body.replace("\\", "\\\\") + "'"
+    return "'" + body + "'"
 
 
 def quote_ident(conn: Conn, *parts: str) -> str:
@@ -1757,20 +1877,17 @@ def execute(
 ) -> ToolResult[ExecuteResult]:
     """Run a script (see ``db.execute``)."""
     result: ToolResult[ExecuteResult] = ToolResult()
-    try:
-        parts = sqltext.split_statements(sql, conn.spec.dialect)
-    except sqltext.SqlLexError as e:
-        raise ToolError(f"The SQL could not be read: {e}", code="invalid_sql") from e
-    if not parts:
-        raise ToolError("The SQL is empty.", code="invalid_sql")
-    stmts = [sqltext.classify(p, conn.spec.dialect) for p in parts]
-    control = [s.verb.upper() for s in stmts if s.transaction_control]
+    stmts = _split(conn, sql)
+    control = [i + 1 for i, s in enumerate(stmts) if s.transaction_control]
     if control:
         raise ToolError(
-            f"db.execute manages the transaction itself; remove {', '.join(control)}.",
+            "db.execute manages the transaction itself; remove the transaction control "
+            f"(BEGIN, COMMIT, ROLLBACK, SAVEPOINT, SET TRANSACTION...) from statement "
+            f"{', '.join(str(i) for i in control)}.",
             code="transaction_control",
             hint="Each call is one transaction: everything is kept, or nothing (dry_run=true "
-            "rolls back on purpose).",
+            'rolls back on purpose). A column with such a name needs double quotes ("commit").',
+            details={"statements": control},
         )
     losses = [(i + 1, s.data_loss) for i, s in enumerate(stmts) if s.data_loss]
     if losses and not allow_data_loss and not dry_run:
@@ -1825,7 +1942,13 @@ def execute(
         elapsed_ms=int((time.monotonic() - t0) * 1000),
     )
     if dry_run:
-        result.warn("dry_run", "Dry run: nothing was changed (rolled back).", Severity.INFO)
+        note = "Dry run: nothing was changed (rolled back)."
+        if conn.spec.kind == "postgres":
+            note += (
+                " Sequences are the exception: PostgreSQL never rolls back nextval(), so "
+                "serial and identity columns the script filled have skipped those numbers."
+            )
+        result.warn("dry_run", note, Severity.INFO)
     return result
 
 
@@ -1837,31 +1960,39 @@ def _head(text: str) -> str:
 def _pg_execute(
     conn: Conn, stmts: list[sqltext.Statement], *, dry_run: bool, timeout_s: float, alone: bool
 ) -> tuple[dict[int, int], bool]:
-    """One PQexec = one implicit transaction; counts via writable CTEs into a temp table."""
+    """One PQexec = one implicit transaction; each statement runs by ``EXECUTE`` in a DO block.
+
+    The statements are not spliced into the script: each is a dollar-quoted string with a
+    random tag, run by PL/pgSQL's ``EXECUTE``, and its row count is read with ``GET
+    DIAGNOSTICS``. Transaction commands cannot run there ("EXECUTE of transaction commands is
+    not implemented"), so no text, however it was split, can commit part of the script or
+    escape a dry run. The timeout covers the whole script.
+    """
     from qgis.core import QgsProviderConnectionException
 
     if alone:
         run_rows(conn, stmts[0].text)
         return {}, True
+    everything = "\n".join(s.text for s in stmts)
+    block, quote = _tag(everything, "do"), _tag(everything, "q")
     lines = [
-        f"SET LOCAL statement_timeout = {int(timeout_s * 1000)};",
+        f"SET LOCAL statement_timeout = {_timeout_ms(timeout_s)};",
         "CREATE TEMP TABLE _orogen_counts (i int, n bigint) ON COMMIT DROP;",
+        f"DO {block} DECLARE _orogen_n bigint; BEGIN",
     ]
     for i, s in enumerate(stmts):
+        lines.append(f"EXECUTE {quote}{s.text}\n{quote};")
         if s.dml:
             lines.append(
-                f"WITH _orogen_t AS (\n{sqltext.with_returning(s)}\n) INSERT INTO "
-                f"_orogen_counts SELECT {i}, count(*) FROM _orogen_t;"
+                "GET DIAGNOSTICS _orogen_n = ROW_COUNT; "
+                f"INSERT INTO _orogen_counts VALUES ({i}, _orogen_n);"
             )
-        else:
-            lines.append(s.text + ";")
     if dry_run:
         lines.append(
-            "DO $orogen$ BEGIN RAISE EXCEPTION '" + DRY_RUN + " %', (SELECT "
-            "coalesce(string_agg(i || '=' || n, ','), '') FROM _orogen_counts); END $orogen$;"
+            "RAISE EXCEPTION '" + DRY_RUN + " %', (SELECT "
+            "coalesce(string_agg(i || '=' || n, ','), '') FROM _orogen_counts);"
         )
-    else:
-        lines.append("SELECT i, n FROM _orogen_counts ORDER BY i;")
+    lines += [f"END {block};", "SELECT i, n FROM _orogen_counts ORDER BY i;"]
     script = "\n".join(lines)
     try:
         rows = list(conn.qconn.executeSql(script))
@@ -2114,8 +2245,17 @@ def _unknown_wkb() -> Any:
     return owner.Unknown if owner is not None else QgsWkbTypes.Unknown
 
 
-def check_filter(conn: Conn, filter_sql: str) -> None:
-    """A WHERE clause must be one expression: no statements, no writes."""
+def check_filter(conn: Conn, filter_sql: str, table: Any = None) -> None:
+    """A WHERE clause must be one expression: no statements, no writes.
+
+    QGIS splices a layer's filter into its own queries, which do not run read-only. So on
+    PostgreSQL, when ``table`` (a ``TableProperty``) is given, the server is asked as well:
+    ``SELECT ... WHERE <filter>`` must be exactly one statement to its own parser.
+
+    Raises:
+        ToolError: ``invalid_sql``.
+    """
+    hint = "E.g. \"area_km2 > 100 AND name LIKE 'A%'\"."
     try:
         toks = sqltext.tokenize(filter_sql, conn.spec.dialect)
     except sqltext.SqlLexError as e:
@@ -2126,24 +2266,41 @@ def check_filter(conn: Conn, filter_sql: str) -> None:
         if (t.kind == "punct" and t.text == ";")
         or (
             t.kind == "word"
-            and t.low in sqltext.WRITE_WORDS | {"drop", "create", "alter", "truncate", "grant"}
+            and t.low in sqltext.WRITE_WORDS | sqltext.DDL_WORDS | {"grant", "replace"}
+            and not (t.low == "replace" and _is_call(toks, t))
         )
     ]
-    if bad:
+    if sqltext.transaction_words(toks) and not bad:
+        bad = ["transaction control"]
+    if bad or not toks:
         raise ToolError(
-            f"The filter must be a WHERE condition only; found '{bad[0]}'.",
+            f"The filter must be a WHERE condition only; found '{bad[0] if bad else 'nothing'}'.",
             code="invalid_sql",
-            hint="E.g. \"area_km2 > 100 AND name LIKE 'A%'\".",
+            hint=hint,
         )
+    if conn.spec.kind == "postgres" and table is not None:
+        source = quote_ident(conn, table.schema(), table.tableName())
+        try:
+            _pg_run_read(conn, f"SELECT 1 FROM {source} WHERE {filter_sql}", 30, offset=0, limit=0)
+        except ToolError as e:
+            raise ToolError(
+                f"The server does not accept the filter as a WHERE condition: {e.message}",
+                code="invalid_sql",
+                hint=hint,
+            ) from e
+
+
+def _is_call(toks: list[sqltext.Token], t: sqltext.Token) -> bool:
+    """True if the word ``t`` is followed by ``(``: ``replace(name, 'a', 'b')``."""
+    k = toks.index(t)
+    return k + 1 < len(toks) and toks[k + 1].text == "("
 
 
 def _detect_geometry_column(conn: Conn, sql: str) -> str | None:
     """The geometry column of a query's result, from its first row (QGIS does not guess)."""
     try:
         if conn.spec.kind == "postgres":
-            cols, rows = _exec_with_columns(
-                conn, _pg_read(conn, f"SELECT * FROM (\n{sql}\n) AS _orogen_q LIMIT 1", 60)
-            )
+            cols, rows = _pg_run_read(conn, sql, 60, offset=0, limit=1)
             for name, value in zip(cols, rows[0] if rows else [], strict=False):
                 if isinstance(value, str) and _HEX_WKB.match(value):
                     return name
@@ -2169,6 +2326,10 @@ def query_layer(
         raise ToolError(
             f"{conn.spec.label} connections cannot make query layers in QGIS.", code="unsupported"
         )
+    if conn.spec.kind == "postgres":
+        # QGIS wraps the text in its own queries, outside a read-only transaction: have the
+        # server confirm first that it is exactly one statement returning rows.
+        _pg_run_read(conn, stmt.text, 60, offset=0, limit=0)
     opts = QgsAbstractDatabaseProviderConnection.SqlVectorLayerOptions()
     opts.sql = stmt.text
     opts.layerName = name
