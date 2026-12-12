@@ -441,3 +441,194 @@ def test_thiessen_weights_for_symmetric_gauges(registry: Any, project: Any, tmp_
     (row,) = report(res)["areal_precipitation"]
     assert row["mean"] == pytest.approx(20.0, rel=1e-6)
     assert json.loads(row["weights"]) == pytest.approx({"0": 0.5, "1": 0.5}, rel=1e-3)
+
+
+# ------------------------------------------------------------------- audited defects
+
+
+def test_dem_values_are_read_with_the_bands_scale_and_offset(tmp_path: Path) -> None:
+    from osgeo import gdal
+
+    from orogen_qgis.hydro.grid import read_raster
+    from orogen_qgis.hydro.precip import raster_mean
+
+    stored = np.array([[100, 150], [-32768, 0]], dtype=np.int16)
+    ds = gdal.GetDriverByName("GTiff").Create(str(tmp_path / "s.tif"), 2, 2, 1, gdal.GDT_Int16)
+    ds.SetGeoTransform((ORIGIN[0], CELL, 0, ORIGIN[1], 0, -CELL))
+    ds.SetProjection(utm_wkt())
+    band = ds.GetRasterBand(1)
+    band.SetNoDataValue(-32768)
+    band.SetScale(0.1)
+    band.SetOffset(500.0)
+    band.WriteArray(stored)
+    ds = None
+    values, valid, _ = read_raster(str(tmp_path / "s.tif"))
+    assert valid.tolist() == [[True, True], [False, True]]  # no-data is tested on stored values
+    assert values[valid].tolist() == pytest.approx([510.0, 515.0, 500.0])
+
+    from qgis.core import QgsGeometry, QgsRectangle
+
+    box = QgsRectangle(ORIGIN[0], ORIGIN[1] - 2 * CELL, ORIGIN[0] + 2 * CELL, ORIGIN[1])
+    mean, cells, _ = raster_mean(QgsGeometry.fromRect(box), str(tmp_path / "s.tif"))
+    assert cells == 3
+    assert mean == pytest.approx((510 + 515 + 500) / 3)
+
+
+def test_no_cell_reaching_the_threshold_is_an_empty_network() -> None:
+    from orogen_qgis.hydro import flow, network
+
+    z = np.tile(np.arange(6, 0, -1, dtype=float), (5, 1)) * 10
+    valid = np.ones(z.shape, bool)
+    g = grid(5, 6)
+    fd = flow.d8_directions(z, valid, g)
+    topo = flow.topology(fd.rcv, valid)
+    area = network.d8_area(fd, topo, g)
+    net = network.extract_network(fd, topo, area, 1000.0, g)
+    assert net.links == []
+    assert net.outlets == []
+    assert not net.stream_mask.any()
+
+
+def test_threshold_above_every_cell_fails_or_warns_cleanly(
+    registry: Any, project: Any, tmp_path: Path
+) -> None:
+    dem = write_tif(tmp_path / "dem.tif", valley())
+    x, y = xy(117.7, 39.4)
+    (tmp_path / "outlet.csv").write_text(f"id,x,y\nA,{x},{y}\n")
+    ok(registry.call("layers.add", {"source": dem, "name": "dem"}))
+    ok(
+        registry.call(
+            "layers.add",
+            {"source": str(tmp_path / "outlet.csv"), "name": "outlet", "crs": "EPSG:32644",
+             "x_field": "x", "y_field": "y"},
+        )
+    )  # fmt: skip
+    d8 = str(tmp_path / "d8.tif")
+    ok(
+        registry.call(
+            "processing.run",
+            {
+                "algorithm": "orogen:hydro_flow",
+                "parameters": {"DEM": "dem", "DIRECTION": d8,
+                               "ACCUMULATION": str(tmp_path / "acc.tif")},
+                "add_to_project": False,
+            },
+        )
+    )  # fmt: skip
+    res = registry.call(
+        "processing.run",
+        {
+            "algorithm": "orogen:hydro_streams",
+            "parameters": {"DIRECTION": d8, "THRESHOLD": 5000},
+            "add_to_project": False,
+        },
+    )
+    assert res["is_error"] is True
+    assert "no streams" in res["error"]["message"]
+    assert "THRESHOLD" in json.dumps(res["error"])
+    res = ok(
+        registry.call(
+            "processing.run",
+            {
+                "algorithm": "orogen:hydro_stream_threshold",
+                "parameters": {"DIRECTION": d8, "DEM": "dem", "THRESHOLDS": "5000"},
+                "add_to_project": False,
+            },
+        )
+    )
+    assert report(res)["table"] == []
+    assert "no_threshold_passed" in codes(res)
+    res = ok(
+        registry.call(
+            "processing.run",
+            {
+                "algorithm": "orogen:hydro_basin_analysis",
+                "parameters": {"DEM": "dem", "OUTLETS": "outlet", "ID_FIELD": "id",
+                               "SNAP_RADIUS": 0, "THRESHOLD": 5000},
+                "add_to_project": False,
+            },
+        )
+    )  # fmt: skip
+    assert "no_streams" in codes(res)
+    assert "STREAMS" not in {o["name"] for o in res["data"]["outputs"]}
+
+
+def pitted() -> Any:
+    z = np.full((7, 7), 10.0)
+    z[3, 3] = 1.0  # a 9 m pit
+    z[3, 6] = 5.0  # notch on the east edge
+    return z
+
+
+def test_unconditioned_output_is_not_tagged_as_conditioned(
+    registry: Any, project: Any, tmp_path: Path
+) -> None:
+    from osgeo import gdal
+
+    from orogen_qgis.hydro.analysis import CONDITIONED_KEY
+
+    dem = write_tif(tmp_path / "dem.tif", pitted())
+    outputs = {}
+    for cond in ("none", "fill"):
+        outputs[cond] = str(tmp_path / f"dem_{cond}.tif")
+        registry.call(
+            "processing.run",
+            {
+                "algorithm": "orogen:hydro_flow",
+                "parameters": {"DEM": dem, "CONDITION": cond,
+                               "DIRECTION": str(tmp_path / f"d8_{cond}.tif"),
+                               "ACCUMULATION": str(tmp_path / f"acc_{cond}.tif"),
+                               "CONDITIONED_DEM": outputs[cond]},
+                "add_to_project": False,
+            },
+        )  # fmt: skip
+    assert gdal.Open(outputs["none"]).GetMetadataItem(CONDITIONED_KEY) is None
+    assert gdal.Open(outputs["fill"]).GetMetadataItem(CONDITIONED_KEY) == "fill"
+
+
+@pytest.mark.parametrize("tag", ["none", "", "fill"])
+def test_conditioned_tag_is_trusted_only_when_the_dem_drains(tag: str) -> None:
+    from orogen_qgis.hydro.analysis import CONDITIONED_KEY, Report, flow_from_dem
+    from orogen_qgis.hydro.flow import Monitor
+
+    # "none"/"" never meant conditioned; "fill" on a DEM with a pit is a stale tag (the tag
+    # survives clipping and warping). Either way the pit must be conditioned away.
+    z = pitted()
+    valid = np.ones(z.shape, bool)
+    g = grid(7, 7)
+    g.metadata[CONDITIONED_KEY] = tag
+    rep = Report()
+    zc, fd = flow_from_dem(z, valid, g, condition="fill", report=rep, mon=Monitor())
+    assert fd.sinks.size == 0
+    assert zc[3, 3] == 10.0
+    assert rep.data["conditioning"]["method"] == "fill"
+    assert ("conditioned_tag_stale" in {w["code"] for w in rep.warnings}) == (tag == "fill")
+
+
+def test_conditioned_tag_on_a_draining_dem_skips_conditioning() -> None:
+    from orogen_qgis.hydro import flow
+    from orogen_qgis.hydro.analysis import CONDITIONED_KEY, Report, flow_from_dem
+
+    z = pitted()
+    valid = np.ones(z.shape, bool)
+    g = grid(7, 7)
+    filled, _ = flow.condition(z, valid, g, method="fill")
+    g.metadata[CONDITIONED_KEY] = "fill"
+    rep = Report()
+    zc, fd = flow_from_dem(filled, valid, g, condition="breach", report=rep, mon=flow.Monitor())
+    assert zc is filled
+    assert fd.sinks.size == 0
+    assert rep.data["conditioning"]["method"].startswith("skipped")
+    assert rep.warnings == []
+
+
+def test_breach_length_limit_shorter_than_a_cell_is_still_a_limit() -> None:
+    from orogen_qgis.hydro import flow
+
+    z = np.full((9, 9), 10.0)
+    z[4, 4] = 1.0  # the breach to any edge is several 30 m cells long
+    valid = np.ones(z.shape, bool)
+    out, rep = flow.condition(z, valid, grid(9, 9), method="breach", max_breach_length=10.0)
+    assert rep.breaches_abandoned == 1
+    assert rep.pits_breached == 0
+    assert out[4, 4] == 10.0  # filled instead

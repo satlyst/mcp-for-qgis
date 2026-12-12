@@ -139,6 +139,15 @@ def same_grid(a: Grid, b: Grid, what: str) -> None:
         )
 
 
+def conditioned_method(metadata: dict[str, str]) -> str:
+    """The method a DEM's tag says it was conditioned with, or "" when it was not.
+
+    Older outputs of ``hydro_flow`` with CONDITION = none carry the tag ``none``.
+    """
+    tag = str(metadata.get(CONDITIONED_KEY) or "").strip().lower()
+    return "" if tag == "none" else tag
+
+
 def flow_from_dem(
     z: Array,
     valid: Array,
@@ -150,11 +159,29 @@ def flow_from_dem(
     max_breach_depth: float = 0.0,
     max_breach_length: float = 0.0,
 ) -> tuple[Array, FlowDirections]:
-    """Condition (unless already done) and compute D8 directions, reporting what changed."""
+    """Condition (unless already done) and compute D8 directions, reporting what changed.
+
+    A DEM tagged as conditioned is trusted only if it really has no sinks: the tag survives
+    clipping and warping, which can bring depressions back.
+    """
     zc = z
-    if condition != "none" and grid.metadata.get(CONDITIONED_KEY):
-        report.data["conditioning"] = {"method": "skipped: the DEM is already conditioned"}
-    elif condition != "none":
+    fd = None
+    tagged = conditioned_method(grid.metadata)
+    if condition != "none" and tagged:
+        fd = flow.d8_directions(z, valid, grid, mon.part(0, 0.3))
+        if fd.sinks.size:
+            report.warn(
+                "conditioned_tag_stale",
+                f"The DEM is tagged as conditioned ({tagged}) but {fd.sinks.size:,} interior "
+                "cell(s) do not drain (it was probably clipped, resampled or reprojected since). "
+                f"It was conditioned again ({condition}).",
+                "info",
+                cells=int(fd.sinks.size),
+            )
+            fd = None
+        else:
+            report.data["conditioning"] = {"method": "skipped: the DEM is already conditioned"}
+    if condition != "none" and fd is None:
         zc, cr = flow.condition(
             z,
             valid,
@@ -162,16 +189,19 @@ def flow_from_dem(
             method=condition,
             max_breach_depth=max_breach_depth,
             max_breach_length=max_breach_length,
-            monitor=mon.part(0, 0.7),
+            monitor=mon.part(0.3 if tagged else 0, 0.7),
         )
         condition_report(cr, report)
-    fd = flow.d8_directions(zc, valid, grid, mon.part(0.7, 1.0))
+    if fd is None:
+        fd = flow.d8_directions(zc, valid, grid, mon.part(0.7, 1.0))
     report.data["flats_resolved_cells"] = fd.flats_resolved
     if fd.sinks.size:
+        claimed = f" although it is tagged as conditioned ({tagged})" if tagged else ""
         report.warn(
             "undrained_sinks",
             f"{fd.sinks.size:,} interior cell(s) have no outflow: water stops there and "
-            "catchments, streams and accumulation break at them. The DEM was not conditioned.",
+            "catchments, streams and accumulation break at them. The DEM was not conditioned"
+            f"{claimed}.",
             "critical" if condition == "none" else "warning",
             cells=int(fd.sinks.size),
             hint="Run with CONDITION = breach (or fill), or condition the DEM first.",

@@ -532,7 +532,9 @@ class FlowRouting(HydroAlgorithm):
                 valid,
                 grid,
                 dtype="float64",
-                metadata={CONDITIONED_KEY: cond, "OROGEN_UNITS": "m"},
+                # tagged only when it was conditioned: later runs skip conditioning on the tag
+                metadata={"OROGEN_UNITS": "m"}
+                | ({CONDITIONED_KEY: cond} if cond != "none" else {}),
             )
             result["CONDITIONED_DEM"] = dem_out
         return result
