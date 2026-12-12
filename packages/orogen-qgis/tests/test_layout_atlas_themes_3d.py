@@ -7,6 +7,7 @@ outlet's page position, the renderer's stretch, each feature's box, pixel colour
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
 import shutil
@@ -388,6 +389,191 @@ def test_atlas_refuses_what_would_go_wrong(districts: Any) -> None:
     assert err(call("layout.export_atlas", {"layout": "nope", "path": "/tmp/x.pdf"})) == (
         "not_found"
     )
+
+
+def test_atlas_folder_export_obeys_the_write_policy(
+    districts: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit: one file per page went to any folder, unchecked and missing from the changes log."""
+    from orogen_qgis import policy
+
+    ok(districts.call("layout.create_atlas", {"name": "atlas", "coverage": "districts"}))
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))  # tmp_path is under /tmp
+    before = policy.current()
+    policy.set_current(policy.HostPolicy(write_roots=(str(allowed),)))
+    try:
+        outside = tmp_path / "outside"
+        args = {"layout": "atlas", "dpi": 72, "preview": False}
+        refused = districts.call("layout.export_atlas", {**args, "path": str(outside)})
+        assert err(refused) == "path_not_allowed"
+        assert not outside.exists()  # refused before anything was made
+        out = allowed / "pages"
+        res = ok(districts.call("layout.export_atlas", {**args, "path": str(out)}))
+    finally:
+        policy.set_current(before)
+    files = sorted(str(p) for p in out.iterdir())
+    assert len(files) == 3
+    assert {f"created {f}" for f in files} <= set(res["change"]["changes"])
+
+
+def test_atlas_filter_may_end_in_a_comment(districts: Any) -> None:
+    """Audit: a trailing ``--`` comment swallowed the rest of the atlas filter: no pages."""
+    res = ok(
+        districts.call(
+            "layout.create_atlas",
+            {"name": "a", "coverage": "districts", "filter": "\"grp\" = 'A' -- only group A"},
+        )
+    )
+    assert res["data"]["pages"] == 2 and res["data"]["page_names"] == ["Alpha", "Beta"]
+
+
+# ------------------------------------------------------------------ scale bar, north arrow
+
+
+def ground_km(lon0: float, lat0: float, lon1: float, lat1: float) -> float:
+    """Distance between two nearby points on WGS 84, from its radii of curvature (km)."""
+    import math
+
+    a, e2 = 6378137.0, 0.00669437999014
+    phi = math.radians((lat0 + lat1) / 2)
+    w = math.sqrt(1 - e2 * math.sin(phi) ** 2)
+    east = a / w * math.cos(phi) * math.radians(lon1 - lon0)  # along the parallel
+    north = a * (1 - e2) / w**3 * math.radians(lat1 - lat0)  # along the meridian
+    return math.hypot(east, north) / 1000
+
+
+def bar_mm_per_km(layout: str) -> float:
+    """Millimetres of scale bar per kilometre it is labelled with."""
+    bar = layout_item(layout, "scalebar")
+    unit_km = {"km": 1.0, "m": 0.001}[bar.unitLabel()]
+    labelled_km = bar.unitsPerSegment() / bar.mapUnitsPerScaleBarUnit() * unit_km
+    # QGIS does not tell a segment's length: one more segment widens the bar by exactly that
+    count = bar.numberOfSegments()
+    bar.setNumberOfSegments(count + 1)
+    wide = bar.sizeWithUnits().width()
+    bar.setNumberOfSegments(count)
+    return float((wide - bar.sizeWithUnits().width()) / labelled_km)
+
+
+def map_mm_per_km(layout: str) -> float:
+    """Millimetres of page per ground kilometre along the middle of the map."""
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsCoordinateTransform,
+        QgsPointXY,
+        QgsProject,
+    )
+
+    item = layout_item(layout, "map")
+    ext = item.extent()
+    to_wgs = QgsCoordinateTransform(
+        item.crs(), QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance()
+    )
+    steps = 64  # short pieces: the formula is for nearby points
+    xs = [ext.xMinimum() + ext.width() * i / steps for i in range(steps + 1)]
+    pts = [to_wgs.transform(QgsPointXY(x, ext.center().y())) for x in xs]
+    km = sum(ground_km(p.x(), p.y(), q.x(), q.y()) for p, q in itertools.pairwise(pts))
+    return float(item.sizeWithUnits().width() / km)
+
+
+NORTH = "POLYGON((10 60, 12 60, 12 61, 10 61, 10 60))"  # southern Norway, about 60.5 N
+
+
+@pytest.mark.parametrize("ellipsoid", ["NONE", "EPSG:7030"])
+def test_scale_bar_in_degrees_is_true_far_from_the_equator(
+    registry: Any, project: Any, ellipsoid: str
+) -> None:
+    """Audit: at 60.5 N the bar was 48.8 mm where 83.6 mm was right (no project ellipsoid)."""
+    ok(registry.call("project.set_crs", {"crs": "EPSG:4326"}))
+    project.setEllipsoid(ellipsoid)
+    memory("area", "Polygon", [(NORTH, {})], crs="EPSG:4326")
+    res = ok(registry.call("layout.create_map", {"name": "north", "grid": True}))
+    assert bar_mm_per_km("north") == pytest.approx(map_mm_per_km("north"), rel=0.005)
+    assert "scalebar_geographic" in codes(res)
+
+
+def test_scale_bar_in_web_mercator_shows_ground_distance(registry: Any, project: Any) -> None:
+    """Audit: Web Mercator stretches distances by 1/cos(latitude): 2 times at 60 N."""
+    ok(registry.call("project.set_crs", {"crs": "EPSG:3857"}))
+    for name, ellipsoid in (("plain", "NONE"), ("ell", "EPSG:7030")):
+        project.setEllipsoid(ellipsoid)
+        if not project.mapLayersByName("area"):
+            memory("area", "Polygon", [(NORTH, {})], crs="EPSG:4326")
+        res = ok(registry.call("layout.create_map", {"name": name}))
+        assert bar_mm_per_km(name) == pytest.approx(map_mm_per_km(name), rel=0.005), name
+        warning = next(w for w in res["warnings"] if w["code"] == "scalebar_projection_scale")
+        assert warning["severity"] == "warning"
+        assert warning["details"]["stretch"] == pytest.approx(2.03, abs=0.05)
+    # UTM is true to scale: no such warning, and the bar is still right
+    ok(registry.call("project.set_crs", {"crs": "EPSG:32632"}))
+    res = ok(registry.call("layout.create_map", {"name": "utm"}))
+    assert not codes(res) & {"scalebar_projection_scale", "scalebar_geographic"}
+    assert bar_mm_per_km("utm") == pytest.approx(map_mm_per_km("utm"), rel=0.005)
+
+
+def test_atlas_scale_bar_that_cannot_be_right_is_critical(registry: Any, project: Any) -> None:
+    ok(registry.call("project.set_crs", {"crs": "EPSG:4326"}))
+    memory("area", "Polygon", [(NORTH, {"name": "N"})], crs="EPSG:4326", fields=("name",))
+    project.setEllipsoid("NONE")
+    res = ok(registry.call("layout.create_atlas", {"name": "bad", "coverage": "area"}))
+    warning = next(w for w in res["warnings"] if w["code"] == "scalebar_wrong")
+    assert warning["severity"] == "critical"
+    project.setEllipsoid("EPSG:7030")  # QGIS then measures every page on the ellipsoid
+    res = ok(registry.call("layout.create_atlas", {"name": "good", "coverage": "area"}))
+    assert "scalebar_wrong" not in codes(res)
+
+
+def test_north_arrow_points_to_true_north(registry: Any, project: Any) -> None:
+    """Audit: the arrow pointed up the page (grid north), 90 degrees off in a polar CRS."""
+    import math
+
+    from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsPointXY
+
+    ok(registry.call("project.set_crs", {"crs": "EPSG:3995"}))  # Arctic polar stereographic
+    memory("area", "Polygon", [("POLYGON((88 70, 92 70, 92 72, 88 72, 88 70))", {})],
+           crs="EPSG:4326")  # fmt: skip
+    ok(registry.call("layout.create_map", {"name": "polar"}))
+    arrow, map_item = layout_item("polar", "north_arrow"), layout_item("polar", "map")
+    to_wgs = QgsCoordinateTransform(map_item.crs(), QgsCoordinateReferenceSystem("EPSG:4326"),
+                                    project)  # fmt: skip
+    centre = map_item.extent().center()
+    here = to_wgs.transform(centre)
+    north = to_wgs.transform(QgsPointXY(here.x(), here.y() + 0.01),
+                             QgsCoordinateTransform.TransformDirection.ReverseTransform
+                             if hasattr(QgsCoordinateTransform, "TransformDirection")
+                             else QgsCoordinateTransform.ReverseTransform)  # fmt: skip
+    # direction of true north on the page, clockwise from "up"
+    want = math.degrees(math.atan2(north.x() - centre.x(), north.y() - centre.y())) % 360
+    assert 80 < want < 280  # far from grid north, so the test means something
+    assert arrow.pictureRotation() % 360 == pytest.approx(want, abs=1.0)
+    ok(registry.call("project.set_crs", {"crs": "EPSG:4326"}))
+    ok(registry.call("layout.create_map", {"name": "plain"}))
+    assert layout_item("plain", "north_arrow").pictureRotation() == pytest.approx(0, abs=0.01)
+
+
+def test_data_cover_draws_rules_that_use_map_variables(registry: Any, project: Any) -> None:
+    """The corner check renders the data itself: without the map variables it saw nothing."""
+    from qgis.core import QgsRuleBasedRenderer, QgsSymbol
+
+    from orogen_qgis.toolsets import layout as lay
+
+    ok(registry.call("project.set_crs", {"crs": "EPSG:32644"}))
+    layer = memory("blocks", "Polygon", [("POLYGON((0 0, 1000 0, 1000 1000, 0 1000, 0 0))", {})])
+    root = QgsRuleBasedRenderer.Rule(None)
+    symbol = QgsSymbol.defaultSymbol(layer.geometryType())
+    root.appendChild(QgsRuleBasedRenderer.Rule(symbol, 0, 0, "@map_scale > 0"))
+    layer.setRenderer(QgsRuleBasedRenderer(root))
+    ok(registry.call("layout.create_map", {"name": "rules"}))
+    frame = frame_mm("rules")
+    spec = lay.PageSpec(title=None, subtitle=None, page="A4", orientation="landscape",
+                        layers=[layer], theme=None, crs=project.crs(), rect=None, fit=True,
+                        legend=False, legend_layers=None, units={}, scalebar=True,
+                        north_arrow=True, grid=False, credits=None)  # fmt: skip
+    share = lay._data_cover(layout_item("rules", "map"), spec, frame)
+    assert share(frame) > 0.5
 
 
 # ---------------------------------------------------------------------- bookmarks, themes
