@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 import pytest
 
-from orogen.hosts import HostClient, HostError
+from orogen.hosts import HostClient, HostError, RpcHost
+from orogen_protocol import framing
 from orogen_protocol.errors import ErrorCode
 
 from .conftest import fake_host
@@ -105,3 +107,49 @@ async def test_stop_is_idempotent(host: HostClient) -> None:
     await host.stop()
     await host.stop()
     assert not host.alive
+
+
+class _Recording(RpcHost):
+    """A host that never answers; records what is written to it."""
+
+    def __init__(self, *, cancel: bool) -> None:
+        super().__init__(start_timeout=1, call_timeout=5)
+        self.host_info = {"name": "qgis", "cancel": cancel}
+        self.sent: list[dict[str, Any]] = []
+
+    @property
+    def alive(self) -> bool:
+        return True
+
+    async def _write(self, data: bytes) -> None:
+        self.sent.append(framing.decode(data))
+
+
+async def test_a_call_given_up_is_cancelled_on_a_host_that_listens() -> None:
+    """QGIS Desktop reads messages while a call waits: when the client cancels the request,
+    or the wait for the answer times out, the work in QGIS is told to stop."""
+    host = _Recording(cancel=True)
+    with pytest.raises(HostError) as err:
+        await host.call_tool("processing.run", {}, timeout=0.05)
+    assert err.value.code == ErrorCode.TIMEOUT
+    await asyncio.sleep(0)
+    call, cancel = host.sent
+    assert cancel["method"] == "tools.cancel" and "id" not in cancel
+    assert cancel["params"] == {"call_id": call["params"]["call_id"]}
+
+    task = asyncio.ensure_future(host.call_tool("processing.run", {}))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0)
+    assert [m["method"] for m in host.sent[2:]] == ["tools.call", "tools.cancel"]
+    assert host.sent[3]["params"] == {"call_id": host.sent[2]["params"]["call_id"]}
+
+
+async def test_a_host_that_cannot_listen_is_not_sent_a_cancel() -> None:
+    host = _Recording(cancel=False)  # a headless host reads its next message after the call
+    with pytest.raises(HostError):
+        await host.call_tool("processing.run", {}, timeout=0.05)
+    await asyncio.sleep(0)
+    assert [m["method"] for m in host.sent] == ["tools.call"]

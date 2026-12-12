@@ -60,6 +60,9 @@ class HostDispatcher:
         self.shutdown_requested = False
         #: The params of the last successful ``host.hello`` (client name, policy...).
         self.hello_params: dict[str, Any] = {}
+        #: Calls in progress by call id (more than one only if a host handles messages
+        #: while a call runs, as the QGIS Desktop host does).
+        self._calls: dict[str, CallContext] = {}
 
     def set_notifier(self, notify: Callable[[dict[str, Any]], None] | None) -> None:
         """Set where host → server notifications (progress) are sent."""
@@ -110,12 +113,30 @@ class HostDispatcher:
             arguments = params.get("arguments")
             call_id = str(params.get("call_id", msg_id))
             ctx = CallContext(call_id=call_id, progress=self._progress_sender(call_id))
-            if self.around_call is None:
-                return self.registry.call(name, arguments, ctx)
-            return self.around_call(
-                name, arguments, params, lambda: self.registry.call(name, arguments, ctx)
-            )
+            self._calls[call_id] = ctx
+            try:
+                if self.around_call is None:
+                    return self.registry.call(name, arguments, ctx)
+                return self.around_call(
+                    name, arguments, params, lambda: self.registry.call(name, arguments, ctx)
+                )
+            finally:
+                self._calls.pop(call_id, None)
+        if method == "tools.cancel":
+            return {"cancelled": self.cancel(str(params.get("call_id")))}
         raise ProtocolError(ErrorCode.METHOD_NOT_FOUND, f"unknown method '{method}'")
+
+    def cancel(self, call_id: str) -> bool:
+        """Ask the running call ``call_id`` to stop (``tools.cancel``); False if not running.
+
+        Only a host that reads messages while a call runs can receive this in time. The tool
+        sees it as ``CallContext.cancelled``.
+        """
+        ctx = self._calls.get(call_id)
+        if ctx is None:
+            return False
+        ctx.cancel()
+        return True
 
     def _hello(self, params: dict[str, Any]) -> dict[str, Any]:
         if self._token is not None:

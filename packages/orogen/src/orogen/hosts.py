@@ -66,6 +66,8 @@ class RpcHost:
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._progress: dict[str, ProgressCallback] = {}
         self._start_lock = asyncio.Lock()
+        #: ``tools.cancel`` messages on their way (kept so they are not garbage-collected).
+        self._cancels: set[asyncio.Future[None]] = set()
         #: Safety policy sent in the handshake, for hosts that do not take it from their
         #: environment (QGIS Desktop is already running).
         self.handshake_policy: dict[str, Any] | None = None
@@ -179,11 +181,36 @@ class RpcHost:
             params["confirm"] = confirm
         try:
             result = await self.request("tools.call", params, timeout=timeout)
+        except asyncio.CancelledError:
+            self._cancel_on_host(call_id)  # the client gave up: stop the work in QGIS too
+            raise
+        except HostError as exc:
+            if exc.code == ErrorCode.TIMEOUT:
+                self._cancel_on_host(call_id)
+            raise
         finally:
             self._progress.pop(call_id, None)
         if not isinstance(result, dict) or "is_error" not in result:
             raise HostError(f"Malformed tool result from host: {result!r:.200}")
         return result
+
+    def _cancel_on_host(self, call_id: str) -> None:
+        """Tell a host that listens while it works (QGIS Desktop) to stop a call.
+
+        Sent without waiting: the caller is being cancelled itself. Other hosts read their
+        next message only after the call, so nothing is sent to them.
+        """
+        if not self.host_info.get("cancel") or not self.alive:
+            return
+
+        async def send() -> None:
+            message = jsonrpc.notification("tools.cancel", {"call_id": call_id})
+            with contextlib.suppress(ConnectionError, RuntimeError, OSError):
+                await self._write(framing.encode(message))
+
+        task = asyncio.ensure_future(send())
+        self._cancels.add(task)
+        task.add_done_callback(self._cancels.discard)
 
     # ------------------------------------------------------------------ incoming
 
