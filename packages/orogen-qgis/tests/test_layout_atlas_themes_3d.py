@@ -799,3 +799,81 @@ def test_3d_view_looks_where_asked(registry: Any, project: Any, tmp_path: Path) 
     assert err(call("map.render_3d", {"dem": "hill", "pitch": 95})) == "invalid_arguments"
     assert err(call("map.render_3d", {"dem": "hill", "crs": "EPSG:4326"})) == "invalid_crs"
     assert err(call("map.render_3d", {"dem": "sw"})) == "invalid_arguments"
+
+
+def test_3d_child_finds_the_plugins_own_packages(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Audit: a zip-installed plugin keeps orogen_qgis in its lib folder, which only the
+    running QGIS had on its path: the child process could not import the renderer."""
+    import subprocess
+
+    import orogen_protocol
+    import orogen_qgis
+    from orogen_qgis import view3d
+
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("DISPLAY", ":0")
+    _, env = view3d.launcher()
+    paths = env["PYTHONPATH"].split(os.pathsep)
+    for package in (orogen_qgis, orogen_protocol):
+        assert str(Path(package.__file__).resolve().parents[1]) in paths
+    # -S: no site-packages, as when the packages are not installed in the interpreter
+    code = "import orogen_qgis.scene3d, orogen_protocol; print(orogen_qgis.scene3d.FOV_DEG)"
+    done = subprocess.run([view3d.python(), "-S", "-c", code], env=env, capture_output=True,
+                          text=True, timeout=60, check=False)  # fmt: skip
+    assert done.returncode == 0 and done.stdout.strip() == "45.0", done.stderr
+    monkeypatch.setenv("PYTHONPATH", "/somewhere/else")
+    kept = view3d.launcher()[1]["PYTHONPATH"].split(os.pathsep)
+    assert kept[-1] == "/somewhere/else" and len(kept) >= 2  # the caller's path is kept, last
+
+
+def test_3d_launcher_fits_the_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Audit: xcb was forced and Xvfb asked for on Windows and macOS too."""
+    from orogen_protocol import ToolError
+    from orogen_qgis import view3d
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")  # how the host itself may run
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr(view3d.shutil, "which", lambda name: None)  # no xvfb-run
+    for platform in ("win32", "darwin"):
+        monkeypatch.setattr(view3d.sys, "platform", platform)
+        prefix, env = view3d.launcher()
+        assert prefix == [] and "QT_QPA_PLATFORM" not in env  # the platform's own plugin
+    monkeypatch.setattr(view3d.sys, "platform", "linux")
+    with pytest.raises(ToolError) as caught:
+        view3d.launcher()
+    assert caught.value.code == "gl_unavailable" and "Xvfb" in str(caught.value.hint)
+    monkeypatch.setenv("DISPLAY", ":7")
+    prefix, env = view3d.launcher()
+    assert prefix == [] and env["QT_QPA_PLATFORM"] == "xcb"
+    monkeypatch.setattr(view3d.shutil, "which", lambda name: "/usr/bin/xvfb-run")
+    prefix, env = view3d.launcher()
+    assert prefix[0] == "/usr/bin/xvfb-run" and env["LIBGL_ALWAYS_SOFTWARE"] == "1"
+
+
+def test_3d_timeout_is_capped(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Audit: any timeout was taken, so one call could hold QGIS for hours."""
+    from orogen_protocol import ToolError
+    from orogen_qgis import view3d
+
+    waited: list[float] = []
+
+    class FakeChild:
+        returncode = 0
+        pid = 0
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            waited.append(float(timeout or 0))
+            return '{"ok": true, "seconds": 1.5}\n', ""
+
+    monkeypatch.setattr(view3d.subprocess, "Popen", FakeChild)
+    monkeypatch.setattr(view3d, "launcher", lambda: ([], {}))
+    assert view3d.run({}, tmp_path, 1e9) == 1.5
+    assert view3d.run({}, tmp_path, 30) == 1.5
+    assert waited == [view3d.MAX_TIMEOUT, 30.0] and view3d.MAX_TIMEOUT <= 900
+    for bad in (0, -5, float("nan")):
+        with pytest.raises(ToolError) as caught:
+            view3d.run({}, tmp_path, bad)
+        assert caught.value.code == "invalid_arguments"
