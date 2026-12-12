@@ -248,9 +248,11 @@ layers into tables."
     ) -> ToolResult[db.QueryResult]:
         """Run one read-only SQL statement and return a page of rows.
 
-        Read-only is enforced by the database: a read-only transaction (PostgreSQL) or a
-        read-only file handle (GeoPackage, SpatiaLite). The limit is pushed into the
-        query. Geometries come back as summaries (type, SRID, bbox, short WKT) unless
+        Read-only is enforced by the database: a read-only transaction in which the server
+        itself accepts exactly one statement (PostgreSQL), or a read-only file handle
+        (GeoPackage, SpatiaLite). Only the page asked for is fetched. SQL that could be read
+        in two ways is refused (e.g. a backslash before a quote in a plain PostgreSQL
+        string). Geometries come back as summaries (type, SRID, bbox, short WKT) unless
         ``geometry`` says otherwise. Warns when ST_Area / ST_Length / ST_Distance run on
         degrees. To change data use db.execute; to map a query use db.add_layer with sql.
 
@@ -284,17 +286,20 @@ layers into tables."
         """Run SQL that changes data or structure, as one transaction, with rows affected.
 
         The whole call is kept or nothing is (PostgreSQL, GeoPackage, SpatiaLite). ``dry_run``
-        runs everything and rolls back, reporting what would change. Statements that can
-        destroy data are refused without ``allow_data_loss``: DROP TABLE/SCHEMA, TRUNCATE,
-        DELETE/UPDATE without WHERE, dropping a column. Project layers on the database are
-        reloaded afterwards.
+        runs everything and rolls back, reporting what would change (PostgreSQL sequences
+        still advance: nextval() is never rolled back). Statements that can destroy data are
+        refused without ``allow_data_loss``: DROP TABLE/SCHEMA, TRUNCATE, DELETE/UPDATE
+        without WHERE (also inside WITH or EXPLAIN ANALYZE), dropping a column. Project
+        layers on the database are reloaded afterwards.
+
+        On PostgreSQL write CREATE TABLE ... AS SELECT, not SELECT ... INTO.
 
         Args:
             connection: Connection name, or the path of a .gpkg/.sqlite file.
             sql: One or more statements separated by semicolons (no BEGIN/COMMIT).
             dry_run: Run, report row counts, then roll back.
             allow_data_loss: Allow statements that delete tables, columns or all rows.
-            timeout_s: Cancel after this many seconds (PostgreSQL).
+            timeout_s: Cancel the whole script after this many seconds (PostgreSQL).
         """
         return db.execute(
             db.resolve(connection),
@@ -343,8 +348,6 @@ layers into tables."
             from orogen_protocol import ToolError
 
             raise ToolError("Give table or sql (one of them).", code="invalid_arguments")
-        if filter:
-            db.check_filter(conn, filter)
         if sql is not None:
             display = unique_layer_name(project, name or "query")
             layer = db.query_layer(
@@ -359,6 +362,8 @@ layers into tables."
                 )
         else:
             t = db.find_table(conn, str(table), schema)
+            if filter:
+                db.check_filter(conn, filter, t)
             display = unique_layer_name(project, name or t.tableName())
             kind = db._kind_of(t)
             if kind in ("view", "materialized_view") and not key and conn.spec.kind == "postgres":

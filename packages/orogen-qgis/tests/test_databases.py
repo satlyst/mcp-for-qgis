@@ -35,6 +35,11 @@ def codes(result: dict[str, Any]) -> dict[str, str]:
     return {w["code"]: w["severity"] for w in result["warnings"]}
 
 
+def count(registry: Any, connection: str, table: str) -> int:
+    sql = f"select count(*) from {table}"
+    return int(ok(registry.call("db.query", {"connection": connection, "sql": sql}))["rows"][0][0])
+
+
 def memory_layer(project: Any, name: str = "basins", crs: str = "EPSG:32644") -> Any:
     """Polygons with awkward field names; feature 3 is a self-intersecting bow-tie."""
     from qgis.core import QgsFeature, QgsGeometry, QgsVectorLayer
@@ -140,6 +145,17 @@ def test_redact_quoted_secrets_but_not_key_columns() -> None:
     assert redact("password='a\\'b c' port=5") == "password=REDACTED port=5"
     assert redact("https://h/x?key=abc&y=1") == "https://h/x?key=REDACTED&y=1"
     assert redact("authcfg=ab12cd3 dbname=x") == "authcfg=ab12cd3 dbname=x"
+
+
+def test_catalog_literals_read_the_same_under_both_string_settings() -> None:
+    from orogen_qgis.db import _lit
+    from orogen_qgis.sqltext import tokenize
+
+    assert _lit("it's") == "'it''s'"
+    for name in ("a\\", "a\\'; drop table t; --", "\\'"):
+        literal = _lit(name)
+        assert literal.startswith("E'")
+        assert [t.kind for t in tokenize(f"select {literal}", "postgres")] == ["word", "string"]
 
 
 def test_decode_postgis_ewkb() -> None:
@@ -359,6 +375,69 @@ def test_gpkg_overwrite_refuses_a_loaded_table(gpkg: tuple[Any, str]) -> None:
         )
     )
     assert res["code"] == "output_in_use"
+
+
+def test_gpkg_sql_that_reads_two_ways_is_refused(gpkg: tuple[Any, str]) -> None:
+    registry, _path = gpkg
+    ok(
+        registry.call(
+            "db.import_layer", {"layer": "basins", "connection": "work", "table": "basins"}
+        )
+    )
+    for sql in (
+        "select 1 -- x\r; drop table basins",  # a comment SQLite ends only at a line feed
+        "select 1 \x00; drop table basins",
+        "select name from basins)",
+    ):
+        for tool in ("db.query", "db.execute"):
+            res = err(registry.call(tool, {"connection": "work", "sql": sql}))
+            assert res["code"] == "invalid_sql", (tool, sql, res)
+    inner = err(
+        registry.call("db.query", {"connection": "work", "sql": "select (1; delete from basins)"})
+    )
+    assert inner["code"] == "multiple_statements"
+    control = err(
+        registry.call("db.query", {"connection": "work", "sql": "select 1 union select 2 commit"})
+    )
+    assert control["code"] == "transaction_control"
+    assert count(registry, "work", "basins") == 6
+
+
+def test_gpkg_classification_of_reads_and_writes(gpkg: tuple[Any, str]) -> None:
+    registry, _path = gpkg
+    ok(
+        registry.call(
+            "db.import_layer", {"layer": "basins", "connection": "work", "table": "basins"}
+        )
+    )
+    # replace() is a function here, not REPLACE INTO.
+    rows = ok(
+        registry.call(
+            "db.query",
+            {"connection": "work", "sql": "select replace(name, 'b', 'c') from basins limit 1"},
+        )
+    )["rows"]
+    assert rows == [["c0"]]
+    assert ok(registry.call("db.query", {"connection": "work", "sql": "pragma user_version"}))
+    setter = err(registry.call("db.query", {"connection": "work", "sql": "pragma user_version(7)"}))
+    assert setter["code"] == "not_read_only"
+    # WITH ... DELETE without WHERE deletes every row: refused like a bare DELETE.
+    hidden = "with x as (select 1) delete from basins"
+    assert err(registry.call("db.execute", {"connection": "work", "sql": hidden}))["code"] == (
+        "data_loss"
+    )
+    assert count(registry, "work", "basins") == 6
+    dry = ok(registry.call("db.execute", {"connection": "work", "sql": hidden, "dry_run": True}))
+    assert dry["statements"][0]["rows_affected"] == 6 and count(registry, "work", "basins") == 6
+    # A trigger body has semicolons of its own.
+    trigger = (
+        "create table log (n integer); create trigger basins_log after delete on basins "
+        "begin insert into log values (old.pk); insert into log values (-old.pk); end; "
+        "delete from basins where pk = 1"
+    )
+    done = ok(registry.call("db.execute", {"connection": "work", "sql": trigger}))
+    assert [s["rows_affected"] for s in done["statements"]] == [None, None, 1]
+    assert count(registry, "work", "log") == 2
 
 
 def test_spatialite_layer_counts_after_import(registry: Any, project: Any, tmp_path: Path) -> None:
@@ -687,3 +766,168 @@ def test_pg_dry_run_shows_what_a_data_loss_script_would_do(pg: Any) -> None:
     assert ok(pg.call("db.query", {"connection": "pg", "sql": "select count(*) > 0 from pts"}))[
         "rows"
     ] == [[True]]
+
+
+@pytest.fixture
+def victim(pg: Any) -> Iterator[Any]:
+    """A table that hostile SQL tries to drop or change; (registry, connection object)."""
+    from orogen_qgis import db
+
+    make = "drop table if exists victim; create table victim (id serial primary key, a int)"
+    ok(pg.call("db.execute", {"connection": "pg", "sql": make, "allow_data_loss": True}))
+    yield pg, db.resolve("pg")
+    ok(
+        pg.call(
+            "db.execute",
+            {"connection": "pg", "sql": "drop table if exists victim", "allow_data_loss": True},
+        )
+    )
+
+
+#: One read-only statement to a lexer that ends ``--`` comments only at a line feed; a
+#: SELECT, COMMIT and DROP to PostgreSQL once the text is spliced into a wrapper.
+CARRIAGE_RETURN = "SELECT 1) AS q -- \r; COMMIT; DROP TABLE victim; SELECT * FROM (SELECT 1"
+
+
+def test_pg_query_cannot_leave_its_read_only_transaction(victim: tuple[Any, Any]) -> None:
+    pg, _conn = victim
+    refused = {
+        CARRIAGE_RETURN: "invalid_sql",
+        "select 1 -- \r; commit; drop table victim": "multiple_statements",
+        "select 1 /* /* */ */; commit; drop table victim": "multiple_statements",
+        "select 1 \x00; drop table victim": "invalid_sql",
+        "select 'a\\'' ; commit; drop table victim; --'": "invalid_sql",
+        "select 1 from victim where true commit": "transaction_control",
+        "select (1; drop table victim)": "multiple_statements",
+        "with gone as (delete from victim returning id) select * from gone": "not_read_only",
+        "explain analyze delete from victim": "not_read_only",
+    }
+    for sql, code in refused.items():
+        assert err(pg.call("db.query", {"connection": "pg", "sql": sql}))["code"] == code, sql
+    layer = err(pg.call("db.add_layer", {"connection": "pg", "sql": CARRIAGE_RETURN}))
+    assert layer["code"] == "invalid_sql"
+    hidden = "id > 0 -- \r; drop table victim"
+    for filter_sql in (hidden, "id > 0) or (1 = 1; drop table victim"):
+        res = err(
+            pg.call("db.add_layer", {"connection": "pg", "table": "pts", "filter": filter_sql})
+        )
+        assert res["code"] == "invalid_sql", filter_sql
+    assert count(pg, "pg", "victim") == 0
+    from orogen_qgis import db
+
+    for name in ("a\\", "it's", "a\\'b"):  # catalog names with quotes and backslashes
+        assert db.run_rows(db.resolve("pg"), f"select {db._lit(name)}") == [[name]]
+    # Text that reads the same either way still runs.
+    fine = "select replace('a--b', '--', E'\\'') as x -- trailing\r\n, $q$;$q$ as y /* ; */"
+    assert ok(pg.call("db.query", {"connection": "pg", "sql": fine}))["rows"] == [["a'b", ";"]]
+    paged = ok(
+        pg.call(
+            "db.query",
+            {"connection": "pg", "sql": "select id from pts order by id", "offset": 18, "limit": 5},
+        )
+    )
+    assert [r[0] for r in paged["rows"]][:2] == [19, 20] and paged["more"] is False
+
+
+def test_pg_server_refuses_what_the_lexer_might_miss(victim: tuple[Any, Any]) -> None:
+    """The guarantee does not rest on the lexer: these calls skip it."""
+    from orogen_protocol import ToolError
+    from orogen_qgis import db
+    from orogen_qgis.sqltext import Statement
+
+    pg, conn = victim
+    reads = {
+        CARRIAGE_RETURN: "sql_error",  # a syntax error: nothing closes Orogen's own script
+        "select 1; commit; drop table victim; select 1": "multiple_statements",
+        "commit": "not_read_only",
+        "drop table victim": "not_read_only",
+        "select 1 into victim2": "not_read_only",
+        "insert into victim (a) values (1) returning id": "sql_error",  # read-only transaction
+        "select nextval('victim_id_seq')": "sql_error",
+        "select set_config('transaction_read_only', 'off', true)": "sql_error",
+    }
+    for sql, code in reads.items():
+        with pytest.raises(ToolError) as caught:
+            db._pg_run_read(conn, sql, 10, offset=0, limit=5)
+        assert caught.value.code == code, (sql, caught.value.message)
+    with pytest.raises(ToolError, match="does not accept"):  # asked of the server's parser
+        db.check_filter(conn, "id > 0 or", db.find_table(conn, "pts", None))
+    # A dry run cannot be made to commit, whatever one "statement" turns out to contain.
+    scripts = [
+        "insert into victim (a) values (1); commit",
+        "insert into victim (a) values (1)) select 1; commit; select (1",
+        "insert into victim (a) values (1); do $$ begin commit; end $$",
+        "insert into victim (a) values (1); savepoint s",
+    ]
+    for text in scripts:
+        stmt = Statement(text=text, verb="insert", reads_only=False, dml=True)
+        with pytest.raises(ToolError, match="rolled back"):
+            db._pg_execute(conn, [stmt], dry_run=True, timeout_s=10, alone=False)
+    assert count(pg, "pg", "victim") == 0
+    for sql in ("drop table victim \x00", "insert into victim (a) values (1); commit"):
+        res = err(pg.call("db.execute", {"connection": "pg", "sql": sql, "dry_run": True}))
+        assert res["code"] in ("invalid_sql", "transaction_control"), sql
+    assert count(pg, "pg", "victim") == 0
+
+
+def test_pg_backslash_strings_cannot_hide_statements(
+    victim: tuple[Any, Any], pg_db: dict[str, Any]
+) -> None:
+    """With standard_conforming_strings off, 'a\\'' ends at the second quote."""
+    from orogen_protocol import ToolError
+    from orogen_qgis import db
+
+    pg, _conn = victim
+    role = f"orogen_scs_{uuid.uuid4().hex[:6]}"
+    setup = (
+        f"create role {role} login password 'Pw-{role}'; grant select on pts, victim to {role}; "
+        f"alter role {role} set standard_conforming_strings = off"
+    )
+    ok(pg.call("db.execute", {"connection": "pg", "sql": setup}))
+    try:
+        args = {k: pg_db[k] for k in ("host", "port", "database")}
+        res = pg.call(
+            "db.connect",
+            {"kind": "postgres", "name": "scs", "user": role, "password": f"Pw-{role}", **args},
+        )
+        assert codes(res)["backslash_strings"] == "warning"
+        hostile = "select 'a\\'' ; commit; drop table victim; --'"
+        assert err(pg.call("db.query", {"connection": "scs", "sql": hostile}))["code"] == (
+            "invalid_sql"
+        )
+        with pytest.raises(ToolError) as caught:  # past the lexer: the server counts three
+            db._pg_run_read(db.resolve("scs"), hostile, 10, offset=0, limit=5)
+        assert caught.value.code == "multiple_statements"
+        same = ok(pg.call("db.query", {"connection": "scs", "sql": "select E'a\\'b', 'c''d'"}))
+        assert same["rows"] == [["a'b", "c'd"]]
+    finally:
+        db._SESSION.pop("scs", None)
+        drop = f"revoke all on pts, victim from {role}; drop role {role}"
+        ok(pg.call("db.execute", {"connection": "pg", "sql": drop}))
+    assert count(pg, "pg", "victim") == 0
+
+
+def test_pg_execute_sees_writes_behind_with_and_explain(victim: tuple[Any, Any]) -> None:
+    pg, _conn = victim
+    fill = "insert into victim (a) select generate_series(1, 5)"
+    done = ok(pg.call("db.execute", {"connection": "pg", "sql": fill}))
+    assert done["statements"][0]["rows_affected"] == 5
+    for sql in (
+        "with x as (select 1) delete from victim",
+        "explain analyze delete from victim",
+        "with gone as (delete from victim returning id) select count(*) from gone",
+    ):
+        assert err(pg.call("db.execute", {"connection": "pg", "sql": sql}))["code"] == "data_loss"
+    script = "with x as (select 2 as a) delete from victim using x where victim.a <= x.a"
+    dry = pg.call("db.execute", {"connection": "pg", "sql": script, "dry_run": True})
+    assert ok(dry)["statements"][0]["rows_affected"] == 2
+    note = next(w["message"] for w in dry["warnings"] if w["code"] == "dry_run")
+    assert "nextval" in note  # sequences are not rolled back
+    assert count(pg, "pg", "victim") == 5
+    slow = err(
+        pg.call(
+            "db.execute",
+            {"connection": "pg", "sql": f"{fill}; select pg_sleep(5)", "timeout_s": 0.5},
+        )
+    )
+    assert "statement timeout" in slow["message"] and count(pg, "pg", "victim") == 5
