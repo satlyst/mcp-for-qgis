@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from orogen.batch import BATCH_RUN, BATCH_TOOLSET, run_batch
 from orogen.catalog import Catalog, ToolsetEntry
 from orogen.hosts import HostClient, HostError, ProgressCallback, RpcHost
 from orogen.job_tools import JOB_TOOLS, JOBS_TOOLSET, run_job_tool, with_wait_argument
@@ -94,6 +95,7 @@ class OrogenApp:
             host.handshake_policy = json.loads(next(iter(host_env.values())))
         self.catalog = Catalog()
         self.catalog.add_local(SAFETY_TOOLSET)
+        self.catalog.add_local(BATCH_TOOLSET)
         self.startup_error: str | None = None
         self.jobs: JobManager | None = None
         self._start_task: asyncio.Task[None] | None = None
@@ -252,6 +254,10 @@ class OrogenApp:
             return {"is_error": False, "data": self.policy.summary(), "warnings": []}
         if qualified in JOB_TOOLS and self.jobs is not None:
             return await run_job_tool(self.jobs, qualified, dict(arguments or {}), spec, progress)
+        if qualified == BATCH_RUN:
+            return self._mark_restart(
+                await self._run_batch(dict(arguments or {}), spec, progress, confirm), restarted
+            )
         if qualified == "processing.run" and self.jobs is not None:
             problems = _wait_problems(arguments or {})
             if problems:
@@ -282,6 +288,36 @@ class OrogenApp:
             return ("If QGIS was closed or its Orogen server stopped, the next call reconnects "
                     "once it is running again.")  # fmt: skip
         return "If the host crashed, the next call restarts it with an empty project."
+
+    async def _run_batch(
+        self,
+        arguments: dict[str, Any],
+        spec: ToolSpec,
+        progress: ProgressCallback | None,
+        confirm: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """batch.run: each set goes the way a processing.run call does."""
+        pattern = self.policy.blocked("processing.run")
+        if pattern is not None:  # a batch is no way around a blocked processing_run
+            return error_result(
+                "tool_blocked",
+                f"batch_run runs processing_run, which is blocked by the Orogen policy (rule "
+                f"'{pattern}').",
+                "Ask the user to change [tools] blocked in their policy file.",
+                refused_by="policy",
+            )
+
+        async def run_one(call: dict[str, Any], first: bool) -> dict[str, Any]:
+            # the user's approval (asked in QGIS Desktop) covers the batch: sent with run 0
+            asked = confirm if first else None
+            if self.jobs is not None:
+                wait = self.jobs.timeout or 86_400.0
+                return await self.jobs.run_processing(
+                    {**call, "wait": wait}, progress=progress, confirm=asked
+                )
+            return await self.call_host("processing.run", call, progress=progress, confirm=asked)
+
+        return await run_batch(arguments, spec, run_one)
 
     def _mark_restart(self, result: dict[str, Any], restarted: bool) -> dict[str, Any]:
         if restarted and self.host.restarts and self.host.kind == "desktop":

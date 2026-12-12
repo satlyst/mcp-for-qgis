@@ -55,7 +55,8 @@ async def test_meta_tools(app: OrogenApp) -> None:
     async with Client(build_server(app)) as client:
         listed = await client.call_tool("list_toolsets", {})
         assert "- demo (" in text_of(listed)
-        assert listed.structured_content["data"]["toolsets"][0]["name"] == "demo"
+        names = [t["name"] for t in listed.structured_content["data"]["toolsets"]]
+        assert "demo" in names and "batch" in names
 
         found = await client.call_tool("search_tools", {"query": "add layer file"})
         assert found.structured_content["data"]["tools"][0]["name"] == "layers.add"
@@ -78,7 +79,7 @@ async def test_meta_tools(app: OrogenApp) -> None:
         assert not full.is_error  # the demo tools have no output schema to show
 
         bad_ts = await client.call_tool("describe_tools", {"toolset": "nope"})
-        assert bad_ts.is_error and "Toolsets: demo, layers" in text_of(bad_ts)
+        assert bad_ts.is_error and "Toolsets: batch, demo, layers" in text_of(bad_ts)
         empty = await client.call_tool("describe_tools", {})
         assert empty.is_error
 
