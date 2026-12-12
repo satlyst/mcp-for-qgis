@@ -253,8 +253,13 @@ class JobManager:
         arguments: dict[str, Any],
         *,
         progress: ProgressCallback | None = None,
+        confirm: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Plan on the interactive host, run on a worker, wait up to the budget."""
+        """Plan on the interactive host, run on a worker, wait up to the budget.
+
+        ``confirm`` (ask mode, QGIS Desktop) goes with the plan: the host asks the user there,
+        before anything runs, and also applies its own blocked tools to the run.
+        """
         args = dict(arguments)
         wait = args.pop("wait", None)
         wait = self.wait if wait is None else max(0.0, float(wait))
@@ -266,7 +271,8 @@ class JobManager:
             "output_names": args.get("output_names") or {},
             "overwrite": bool(args.get("overwrite", False)),
         }
-        planned = await self.host_call("processing.plan", plan_args)
+        extra = {"confirm": confirm} if confirm is not None else {}
+        planned = await self.host_call("processing.plan", plan_args, **extra)
         if planned.get("is_error"):
             return dict(planned)
         plan = planned["data"]

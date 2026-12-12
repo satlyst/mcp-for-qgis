@@ -468,6 +468,20 @@ def test_python_execute(project: Any, registry: Any, tmp_path: Path, host_policy
         "ctypes"
         in err(registry, "python.execute", code="import ctypes; ctypes.CDLL(None)")["message"]
     )
+    # audit 2026-12-12: threads, the policy itself and UDP got past the guard
+    thread = "import threading; threading.Thread(target=print).start()"
+    assert "threads" in err(registry, "python.execute", code=thread)["message"]
+    swap = ("from orogen_qgis import policy\n"
+            "policy.set_current(policy.HostPolicy(python=True))")  # fmt: skip
+    assert "cannot be changed" in err(registry, "python.execute", code=swap)["message"]
+    assert host_policy.current().write_roots == (str(allowed),)
+    host_policy.set_current(host_policy.HostPolicy(python=True, network=False))
+    udp = (
+        "import socket\n"
+        "socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('127.0.0.1', 9))"
+    )
+    assert "Network" in err(registry, "python.execute", code=udp)["message"]
+    host_policy.set_current(host_policy.HostPolicy(python=True, write_roots=(str(allowed),)))
     assert err(registry, "python.execute", code="def (")["code"] == "invalid_arguments"
     add_layer = "project.addMapLayer(QgsVectorLayer('Point', 'py', 'memory')).name()"
     changed = ok(registry, "python.execute", code=add_layer)
@@ -489,3 +503,38 @@ def test_python_toolset_only_when_enabled(qgis_app: Any, host_policy: Any) -> No
     assert "python.execute" not in build_registry()
     host_policy.set_current(host_policy.HostPolicy(python=True))
     assert "python.execute" in build_registry()
+
+
+def test_protection_follows_the_layer_and_its_file(
+    project: Any, registry: Any, tmp_path: Path, host_policy: Any
+) -> None:
+    """Audit 2026-12-12: renaming a protected layer, or adding its file again, unprotected it."""
+    layer = make_sites(registry, tmp_path)
+    ok(registry, "features.add", layer=layer, features=[{"geometry": "POINT (0 0)"}])
+    host_policy.set_current(host_policy.HostPolicy(protected_layers=("sites",)))
+    ok(registry, "layers.rename", layer="sites", name="anything")  # a display change
+    add = {"layer": "anything", "features": [{"geometry": "POINT (1 1)"}]}
+    assert err(registry, "features.add", **add)["code"] == "protected_layer"
+    assert err(registry, "layers.remove", layer="anything")["code"] == "protected_layer"
+    ok(registry, "layers.add", source=str(tmp_path / "sites.gpkg"), name="copy")
+    again = {"layer": "copy", "features": [{"geometry": "POINT (2 2)"}]}
+    assert err(registry, "features.add", **again)["code"] == "protected_layer"
+    assert len(features(registry, "copy")) == 1
+
+
+def test_protected_path_patterns_see_through_links(
+    project: Any, registry: Any, tmp_path: Path, host_policy: Any
+) -> None:
+    make_sites(registry, tmp_path)
+    real = tmp_path / "sites.gpkg"
+    link = tmp_path / "link.gpkg"
+    link.symlink_to(real)
+    ok(registry, "layers.add", source=str(link), name="linked")
+    host_policy.set_current(host_policy.HostPolicy(protected_layers=(str(real),)))
+    add = {"layer": "linked", "features": [{"geometry": "POINT (1 1)"}]}
+    assert err(registry, "features.add", **add)["code"] == "protected_layer"
+    # a name with pattern characters matches itself
+    ok(registry, "layers.create", name="roads [2024]", geometry="point", crs="EPSG:4326")
+    host_policy.set_current(host_policy.HostPolicy(protected_layers=("roads [2024]",)))
+    add = {"layer": "roads [2024]", "features": [{"geometry": "POINT (1 1)"}]}
+    assert err(registry, "features.add", **add)["code"] == "protected_layer"

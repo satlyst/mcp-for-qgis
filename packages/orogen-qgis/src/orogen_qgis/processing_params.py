@@ -563,7 +563,16 @@ def destination_value(param: Any, info: ParameterInfo, value: Any, *, overwrite:
     if text.startswith("ogr:"):
         _check_ogr_destination(text, info.name, overwrite=overwrite)
         return text
-    if text.startswith(("memory:", "postgres:", "postgis:")):
+    if text.startswith(("postgres:", "postgis:")):
+        # These would replace a database table with none of the checks db.import_layer makes
+        # (existing table, overwrite, the layer still reading it): audit 2026-12-12.
+        raise ToolError(
+            f"{info.name}: Processing outputs cannot be written straight into a database.",
+            code="not_supported",
+            hint="Write the output to a file (or leave it temporary), then load it into the "
+            "database with db.import_layer, which checks for an existing table.",
+        )
+    if text.startswith("memory:"):
         return text
     if info.type == "folderDestination":
         p = Path(text).expanduser()

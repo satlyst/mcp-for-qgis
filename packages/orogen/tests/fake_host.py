@@ -40,6 +40,16 @@ class Demo(Toolset):
     name = "demo"
     description = "Demo tools for tests."
 
+    @tool(read_only=True)
+    def picture(self, path: str | None = None, overwrite: bool = False) -> dict[str, Any]:
+        """A read-only tool that writes a file when given a path (like map.render).
+
+        Args:
+            path: Where to save the picture.
+            overwrite: Replace an existing file.
+        """
+        return {"saved": path, "overwrite": overwrite}
+
     @tool(read_only=True, idempotent=True)
     def info(self) -> dict[str, int]:
         """Project info stand-in."""

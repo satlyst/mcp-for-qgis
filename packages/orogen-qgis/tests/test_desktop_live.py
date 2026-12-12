@@ -389,6 +389,27 @@ def test_approval_dialog_deny_allow_remember(harness: Harness, client: Client) -
     fresh.close()
 
 
+def test_dont_ask_again_covers_one_target_and_overwrite_asks(
+    harness: Harness, client: Client, tmp_path: Path
+) -> None:
+    """Audit 2026-12-12: one tick approved every later call; overwrite never asked."""
+    confirm = {"confirm": {"tool": "layers_rename", "message": "Rename"}}
+    harness.control(approve="remember")
+    wells = {"layer": "wells", "name": "wells"}
+    assert not client.call("layers.rename", wells, **confirm)["is_error"]
+    harness.control(approve="deny")
+    assert not client.call("layers.rename", wells, **confirm)["is_error"]  # same target
+    other = client.call("layers.rename", {"layer": "parcels", "name": "parcels"}, **confirm)
+    assert _code(other) == "not_approved"  # another layer is asked again
+    out = str(tmp_path / "wells.gpkg")
+    assert not client.call("layers.export", {"layer": "wells", "path": out})["is_error"]
+    replace = client.call("layers.export", {"layer": "wells", "path": out, "overwrite": True})
+    assert _code(replace) == "not_approved"  # replacing a file asks, though export is not
+    harness.control(approve="allow")
+    assert not client.call("layers.export", {"layer": "wells", "path": out,
+                                             "overwrite": True})["is_error"]  # fmt: skip
+
+
 def test_destructive_tools_ask_by_default(harness: Harness, client: Client) -> None:
     harness.control(approve="deny")
     result = client.call("layers.remove", {"layer": "wells"})  # no confirm from the server
@@ -450,7 +471,7 @@ def test_plugin_settings_restrict_the_ai(tmp_path: Path) -> None:
     folder = tmp_path / "allowed"
     folder.mkdir()
     h = Harness(tmp_path, settings={
-        "blocked_tools": "layers_remove\nstyle.*", "protected_layers": "parcels",
+        "blocked_tools": "layers_remove\nstyle.*\nprocessing_run", "protected_layers": "parcels",
         "allowed_folders": str(folder), "confirm_destructive": False,
     })  # fmt: skip
     try:
@@ -458,6 +479,9 @@ def test_plugin_settings_restrict_the_ai(tmp_path: Path) -> None:
                              "python": False, "network": True})  # fmt: skip
         assert _code(c.call("layers.remove", {"layer": "wells"})) == "tool_blocked"
         assert _code(c.call("style.vector", {"layer": "wells"})) == "tool_blocked"
+        # a background run reaches QGIS as processing.plan: blocking the run blocks that too
+        plan = c.call("processing.plan", {"algorithm": "native:buffer", "parameters": {}})
+        assert _code(plan) == "tool_blocked" and "processing.run" in plan["error"]["message"]
         delete = {"layer": "parcels", "filter": "\"name\" = 'p00'"}
         assert _code(c.call("features.delete", delete)) == "protected_layer"
         delete_wells = {"layer": "wells", "filter": '"id" = 1'}  # protected by the server
