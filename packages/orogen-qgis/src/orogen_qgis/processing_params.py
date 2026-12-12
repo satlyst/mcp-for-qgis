@@ -392,24 +392,9 @@ def algorithm_schema(alg: Any) -> tuple[list[ParameterInfo], dict[str, Any]]:
 
 
 def _find_layer(ref: str) -> Any:
-    from qgis.core import QgsProject
+    from orogen_qgis import refs
 
-    project = QgsProject.instance()
-    layer = project.mapLayer(ref)
-    if layer is not None:
-        return layer
-    matches = project.mapLayersByName(ref) or [
-        lyr for lyr in project.mapLayers().values() if lyr.name().lower() == ref.lower()
-    ]
-    if len(matches) > 1:
-        ids = [lyr.id() for lyr in matches]
-        raise ToolError(
-            f"{len(matches)} layers are named '{ref}'.",
-            code="ambiguous_layer",
-            hint=f"Use a layer id instead: {', '.join(ids)}",
-            details={"ids": ids},
-        )
-    return matches[0] if matches else None
+    return refs.find_layer(ref)
 
 
 def _looks_like_path(value: str) -> bool:
