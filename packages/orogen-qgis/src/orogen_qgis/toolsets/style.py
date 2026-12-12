@@ -17,11 +17,15 @@ from typing import Any, Literal
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.attributes import canonical_fields, vector_layer
 from orogen_qgis.compat import enum
-from orogen_qgis.paths import guard_write
+from orogen_qgis.paths import guard_write, is_remote
 from orogen_qgis.toolsets.layers import resolve_layer
 
 #: Most categories a categorized style will create.
 MAX_CATEGORIES = 60
+#: Pixels QGIS reads to estimate a raster's statistics when it does not read them all.
+SAMPLE_PIXELS = 250_000
+#: Largest local raster (pixels) whose min/max are computed from every pixel (about 0.2 s).
+EXACT_PIXELS = 25_000_000
 #: Metres per degree of latitude (for hillshades on geographic DEMs).
 METRES_PER_DEGREE = 111_320.0
 
@@ -313,12 +317,13 @@ class StyleToolset(Toolset):
             enabled: False turns labels off.
         """
         from qgis.core import (
-            QgsExpression,
             QgsPalLayerSettings,
             QgsTextBufferSettings,
             QgsTextFormat,
             QgsVectorLayerSimpleLabeling,
         )
+
+        from orogen_qgis.exprs import prepare
 
         lyr = vector_layer(resolve_layer(layer))
         result: ToolResult[StyleResult] = ToolResult()
@@ -337,12 +342,8 @@ class StyleToolset(Toolset):
             settings.isExpression = False
             out.field = settings.fieldName
         else:
-            expr = QgsExpression(str(expression))
-            if expr.hasParserError():
-                raise ToolError(
-                    f"The label expression is not valid: {expr.parserErrorString()}",
-                    code="invalid_arguments",
-                )
+            # QGIS reads an unknown field as NULL: every label would be empty, silently
+            prepare(str(expression), lyr, result, what="label expression")
             settings.fieldName = str(expression)
             settings.isExpression = True
             out.field = str(expression)
@@ -501,8 +502,9 @@ def _categorized(
 
     name = canonical_fields(layer, [name], result)[0]
     idx = layer.fields().indexOf(name)
-    values = sorted(layer.uniqueValues(idx, MAX_CATEGORIES + 1), key=lambda v: (v is None, str(v)))
-    values = [v for v in values if not (hasattr(v, "isNull") and v.isNull())]
+    # two more than the cap: NULL may be among them, and it is not a category
+    found = layer.uniqueValues(idx, MAX_CATEGORIES + 2)
+    values = sorted((v for v in found if not _is_null(v)), key=_category_order)
     if len(values) > MAX_CATEGORIES:
         raise ToolError(
             f"'{name}' has more than {MAX_CATEGORIES} distinct values; a categorized style "
@@ -522,7 +524,41 @@ def _categorized(
         out.classes.append(StyleClass(label, _hex(symbol.color()), value=_plain(value)))
     out.renderer = "categorizedSymbol"
     out.field = name
+    nulls = _null_count(layer, name)
+    if nulls:
+        result.warn(
+            "null_values",
+            f"{nulls} feature(s) have no value (NULL) in '{name}': they get no symbol and are "
+            "not drawn. Fill the field, or style them with a rule.",
+            Severity.WARNING,
+            features=nulls,
+        )
     return QgsCategorizedSymbolRenderer(name, categories)
+
+
+def _is_null(value: Any) -> bool:
+    """True for NULL as PyQGIS gives it: None, or a null QVariant (PyQt5)."""
+    return value is None or bool(hasattr(value, "isNull") and value.isNull())
+
+
+def _category_order(value: Any) -> tuple[int, float, str]:
+    """Numbers in numeric order (0, 1, 2, 10, not 0, 1, 10, 2), then everything else as text."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return (0, float(value), "")
+    return (1, 0.0, str(value))
+
+
+def _null_count(layer: Any, name: str) -> int:
+    from qgis.core import QgsExpression, QgsFeatureRequest
+
+    from orogen_qgis.compat import no_geometry_flag
+
+    request = QgsFeatureRequest().setFilterExpression(
+        f"{QgsExpression.quotedColumnRef(name)} IS NULL"
+    )
+    request.setFlags(no_geometry_flag())
+    request.setNoAttributes()
+    return sum(1 for _ in layer.getFeatures(request))
 
 
 def _graduated(
@@ -559,6 +595,16 @@ def _graduated(
     renderer.updateClasses(layer, classes)
     renderer.updateColorRamp(ramp.clone())
     ranges = renderer.ranges()
+    if any(not (math.isfinite(r.lowerValue()) and math.isfinite(r.upperValue())) for r in ranges):
+        # a logarithm of zero or a negative number: QGIS returns breaks that are not numbers
+        raise ToolError(
+            f"No {method} classes could be made from '{name}'"
+            + (": logarithmic classes need values above 0, and it has values of 0 or below."
+               if method == "log" else ": its values gave breaks that are not numbers."),
+            code="invalid_arguments",
+            hint="Use another method (quantile, jenks, equal), or style an expression that "
+            "is always above 0.",
+        )  # fmt: skip
     if ranges:
         _tidy_labels(renderer, ranges[0].lowerValue(), ranges[-1].upperValue(), len(ranges))
         ranges = renderer.ranges()
@@ -616,14 +662,33 @@ def _range(
     """The colour scale's min and max, from the arguments or the data."""
     provider = layer.dataProvider()
     if lo is None or hi is None:
+        # Every pixel of a local file of moderate size (sample size 0), else a sample: reading
+        # all of a huge or remote raster would take minutes.
+        pixels = int(layer.width()) * int(layer.height())
+        exact = (
+            0 < pixels <= EXACT_PIXELS
+            and layer.providerType() == "gdal"
+            and not is_remote(layer.source())
+        )
+        sample = 0 if exact or pixels <= SAMPLE_PIXELS else SAMPLE_PIXELS
+        if sample and not any(w.code == "approximate_range" for w in result.warnings):
+            result.warn(
+                "approximate_range",
+                f"The colour scale's min and max are approximate: they come from a sample of "
+                f"about {SAMPLE_PIXELS:,} of the raster's {pixels:,} pixels, so single extreme "
+                "values can be missed. Pass min and max for an exact scale.",
+                Severity.INFO,
+                sample_pixels=SAMPLE_PIXELS,
+                pixels=pixels,
+            )
         # Keyword form: picks the QGIS >= 3.40 overload (default: all statistics).
-        stats = provider.bandStatistics(band, extent=layer.extent(), sampleSize=250_000)
+        stats = provider.bandStatistics(band, extent=layer.extent(), sampleSize=sample)
         dlo, dhi = stats.minimumValue, stats.maximumValue
         if stretch == "stddev":
             dlo, dhi = stats.mean - 2 * stats.stdDev, stats.mean + 2 * stats.stdDev
         elif stretch == "percent" and dhi > dlo:
             # Newer GDAL returns NaN for the cut of a constant band; keep min/max then.
-            clo, chi = provider.cumulativeCut(band, 0.02, 0.98, layer.extent(), 250_000)
+            clo, chi = provider.cumulativeCut(band, 0.02, 0.98, layer.extent(), sample)
             if math.isfinite(clo) and math.isfinite(chi) and chi > clo:
                 dlo, dhi = clo, chi
         lo = dlo if lo is None else lo

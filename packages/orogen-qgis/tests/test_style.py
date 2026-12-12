@@ -165,3 +165,96 @@ def test_labels_and_qml(layers: Any, tmp_path: Path) -> None:
         ]
         == "not_found"
     )
+
+
+def _table(name: str, values: list[Any], kind: str = "integer") -> Any:
+    """A point layer with one field ``v`` holding ``values`` (None = NULL)."""
+    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsProject, QgsVectorLayer
+
+    layer = QgsVectorLayer(f"Point?crs=EPSG:4326&field=v:{kind}", name, "memory")
+    feats = []
+    for i, value in enumerate(values):
+        feat = QgsFeature(layer.fields())
+        feat.setAttributes([value])
+        feat.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(i * 0.01, 0)))
+        feats.append(feat)
+    assert layer.dataProvider().addFeatures(feats)[0]
+    layer.updateExtents()
+    QgsProject.instance().addMapLayer(layer)
+    return layer
+
+
+def test_categories_count_sort_and_null(registry: Any, project: Any) -> None:
+    """Audit: NULL took a slot of the 60-class cap, numbers sorted as text, NULLs went unsaid."""
+    args = {"mode": "categorized", "field": "v"}
+    _table("over", [None, None, *range(61)])  # 61 values: one more than a style may have
+    over = registry.call("style.vector", {"layer": "over", **args})
+    assert over["error"]["code"] == "invalid_arguments"  # not 60 classes with one dropped
+    _table("full", [None, *range(60)])  # exactly 60 values and a NULL: all 60 get a class
+    full = ok(registry.call("style.vector", {"layer": "full", **args}))
+    assert [c["value"] for c in full["data"]["classes"]] == list(range(60))
+    _table("few", [10, 2, None, 1, 11, 0, None])
+    few = ok(registry.call("style.vector", {"layer": "few", **args}))
+    assert [c["value"] for c in few["data"]["classes"]] == [0, 1, 2, 10, 11]  # not 0,1,10,11,2
+    warning = next(w for w in few["warnings"] if w["code"] == "null_values")
+    assert warning["details"]["features"] == 2 and "2 feature" in warning["message"]
+    _table("clean", [3, 1, 2])
+    assert "null_values" not in codes(ok(registry.call("style.vector", {"layer": "clean", **args})))
+    _table("words", ["b", "a", None], kind="string")
+    words = ok(registry.call("style.vector", {"layer": "words", **args}))
+    assert [c["value"] for c in words["data"]["classes"]] == ["a", "b"]
+
+
+def test_log_classes_need_positive_values(registry: Any, project: Any) -> None:
+    """Audit: method="log" on a field with 0 or a negative value was an internal error."""
+    args = {"mode": "graduated", "field": "v", "method": "log", "classes": 3}
+    for name, values in (("zero", [0, 1, 10, 100, 1000]), ("minus", [-5, 1, 10, 100, 1000])):
+        _table(name, values, kind="double")
+        res = registry.call("style.vector", {"layer": name, **args})
+        assert res["error"]["code"] == "invalid_arguments", res
+        assert "above 0" in res["error"]["message"]
+    _table("plus", [1, 10, 100, 1000, 10000], kind="double")
+    good = ok(registry.call("style.vector", {"layer": "plus", **args}))
+    assert good["data"]["min"] == pytest.approx(1) and good["data"]["max"] == pytest.approx(10000)
+
+
+def test_label_expression_fields_are_checked(layers: Any) -> None:
+    """Audit: an expression naming a field the layer lacks labelled nothing, silently."""
+    bad = layers.call("style.labels", {"layer": "pts", "expression": "\"nam\" || ' m'"})
+    assert bad["error"]["code"] == "not_found" and "name" in bad["error"]["hint"]
+    broken = layers.call("style.labels", {"layer": "pts", "expression": '"name" ||'})
+    assert broken["error"]["code"] == "invalid_arguments"
+    ok(layers.call("style.labels", {"layer": "pts", "expression": 'upper("name")'}))
+
+
+def test_raster_range_is_exact_or_says_it_is_not(
+    registry: Any, project: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit: min/max came from a 250,000-pixel sample, so a peak could be missed, unsaid."""
+    import numpy as np
+    from osgeo import gdal, osr
+
+    from orogen_qgis.toolsets import style
+
+    path = tmp_path / "peak.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(str(path), 1200, 1000, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform((500000, 10, 0, 3400000, 0, -10))
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(32644)
+    ds.SetProjection(srs.ExportToWkt())
+    z = np.full((1000, 1200), 100.0, dtype="float32")
+    z[501, 400] = 9000.0  # one peak and one pit among 1.2 million pixels
+    z[752, 1001] = -40.0
+    ds.GetRasterBand(1).WriteArray(z)
+    ds = None
+    ok(registry.call("layers.add", {"source": str(path), "name": "peak"}))
+    args = {"layer": "peak", "mode": "gray", "stretch": "minmax"}
+    exact = ok(registry.call("style.raster", args))
+    assert (exact["data"]["min"], exact["data"]["max"]) == (-40.0, 9000.0)
+    assert "approximate_range" not in codes(exact)
+    monkeypatch.setattr(style, "EXACT_PIXELS", 1_000_000)  # now this raster counts as large
+    rough = ok(registry.call("style.raster", args))
+    warning = next(w for w in rough["warnings"] if w["code"] == "approximate_range")
+    assert "sample" in warning["message"] and "approximate" in warning["message"]
+    given = ok(registry.call("style.raster", {**args, "min": 0, "max": 200}))
+    assert "approximate_range" not in codes(given)  # nothing was estimated
