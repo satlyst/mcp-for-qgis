@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from orogen_protocol import Severity, ToolError, ToolResult
-from orogen_qgis.coverage import fetch
+from orogen_qgis.coverage import fetch, require_http
 
 CATALOGS = {
     "earth_search": "https://earth-search.aws.element84.com/v1",
@@ -95,6 +95,7 @@ def provider(url: str) -> str:
 
 def _post(url: str, body: dict[str, Any]) -> dict[str, Any]:
     data = json.dumps(body).encode()
+    require_http(url)  # a "next" link comes from the server
     req = urllib.request.Request(  # noqa: S310 - http(s) catalogue URL
         url, data=data, headers={"Content-Type": "application/json", "User-Agent": "orogen-qgis"}
     )

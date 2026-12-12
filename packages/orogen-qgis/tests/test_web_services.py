@@ -710,3 +710,116 @@ def test_display_layers_live(registry: Any, project: Any) -> None:
         },
     )
     assert ok(vt)["kind"] == "vector_tile" and "style_not_applied" not in codes(vt)
+
+
+# ----------------------------------------------------------------------------------------
+# Service addresses and URL schemes
+# ----------------------------------------------------------------------------------------
+
+_CAPABILITIES = {
+    "WMS": "<WMS_Capabilities><Capability><Layer><Name>dem</Name><Title>DEM</Title></Layer>"
+    "</Capability></WMS_Capabilities>",
+    "WFS": "<WFS_Capabilities><FeatureTypeList><FeatureType><Name>ns:roads</Name>"
+    "<Title>Roads</Title></FeatureType></FeatureTypeList></WFS_Capabilities>",
+    "WMTS": "<Capabilities><Contents><Layer><Identifier>dem</Identifier><Title>DEM</Title>"
+    "<TileMatrixSetLink><TileMatrixSet>GoogleMapsCompatible</TileMatrixSet>"
+    "</TileMatrixSetLink></Layer></Contents></Capabilities>",
+}
+
+
+@pytest.mark.parametrize(
+    ("service", "layer"), [("wms", "dem"), ("wmts", "dem"), ("wfs", "ns:roads")]
+)
+def test_ows_layers_keep_the_servers_own_url_parameters(
+    qgis_app: Any, monkeypatch: pytest.MonkeyPatch, service: str, layer: str
+) -> None:
+    """MapServer's map= and access tokens are part of the service's address."""
+    from qgis.core import QgsDataSourceUri
+
+    from orogen_qgis import web
+
+    asked: list[str] = []
+
+    def fake_fetch(url: str) -> bytes:
+        asked.append(url)
+        return _CAPABILITIES[service.upper()].encode()
+
+    monkeypatch.setattr(web, "_fetch", fake_fetch)
+    address = "https://example.org/cgi-bin/mapserv?map=/maps/dem.map&token=s3cr3t"
+    plan = web.plan_web_layer(
+        service,  # type: ignore[arg-type]
+        address + "&SERVICE=WMS&REQUEST=GetCapabilities&LAYERS=other",
+        layer=layer, crs=None, image_format=None, page_size=None, max_features=None,
+    )  # fmt: skip
+    assert asked
+    for url in asked:
+        query = dict(urllib.parse.parse_qsl(url.split("?", 1)[1]))
+        assert query["map"] == "/maps/dem.map" and query["token"] == "s3cr3t"
+        assert query["SERVICE"] == service.upper() and "LAYERS" not in query
+        assert url.count("?") == 1
+    if service == "wfs":
+        assert f"url='{address}'" in plan.uri
+    else:
+        decoded = QgsDataSourceUri()
+        decoded.setEncodedUri(plan.uri)
+        assert decoded.param("url") == address
+        assert decoded.param("layers") == layer
+    assert web.service_base("https://example.org/wms?SERVICE=WMS") == "https://example.org/wms"
+
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://example.org/x", "/etc/passwd"])
+def test_only_http_urls_are_fetched(url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Links in a server's reply (STAC next, exportImage href) must not reach local files."""
+    import urllib.request
+
+    from orogen_protocol import ToolError
+    from orogen_qgis import coverage, stac, web
+
+    def no_open(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the URL was opened")
+
+    monkeypatch.setattr(urllib.request, "urlopen", no_open)
+    for call in (coverage.fetch, web._fetch, lambda u: stac._post(u, {})):
+        with pytest.raises(ToolError) as err:
+            call(url)
+        assert err.value.code == "invalid_arguments"
+
+
+def test_stac_next_link_to_a_local_file_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from orogen_protocol import ToolError
+    from orogen_qgis import stac
+
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"features": [{"id": "leaked"}], "links": []}')
+    page = {"features": [{"id": "a"}], "links": [{"rel": "next", "href": secret.as_uri()}]}
+    monkeypatch.setattr(stac, "_post", lambda url, body: page)
+    with pytest.raises(ToolError, match="only http and https"):
+        stac._page_all("https://example.org/stac", {}, 10)
+
+
+def test_soilgrids_uncertainty_is_not_converted_as_the_property(tmp_path: Path) -> None:
+    import numpy as np
+    from osgeo import gdal
+
+    from orogen_protocol import ToolResult
+    from orogen_qgis import coverage
+
+    base = "https://maps.isric.org/mapserv?map=/map/phh2o.map"
+    out = str(tmp_path / "u.tif")
+    seen = {}
+    for name in ("phh2o_0-5cm_uncertainty", "phh2o_0-5cm_mean"):
+        ds = gdal.GetDriverByName("GTiff").Create(out, 2, 2, 1, gdal.GDT_Int16)
+        ds.GetRasterBand(1).WriteArray(np.full((2, 2), 30, np.int16))
+        ds = None
+        bands = [coverage.BandInfo("b1", None)]
+        result: ToolResult[Any] = ToolResult()
+        coverage._units(base, name, bands, values="physical", out=out, result=result)
+        seen[name] = (bands[0], codes(result), float(gdal.Open(out).ReadAsArray()[0, 0]))
+    band, warned, value = seen["phh2o_0-5cm_uncertainty"]
+    assert value == 30.0  # as stored: not divided by pH's factor
+    assert (band.units, band.divided_by) == (None, None)
+    assert warned == {"units_uncertain": "warning"}
+    band, warned, value = seen["phh2o_0-5cm_mean"]
+    assert value == pytest.approx(3.0) and band.units == "pH" and "converted_units" in warned

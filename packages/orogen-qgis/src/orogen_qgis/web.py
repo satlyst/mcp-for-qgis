@@ -104,6 +104,7 @@ def plan_web_layer(
         return WebLayerPlan(
             f"url='{base}'", "arcgisfeatureserver", _arcgis_name(base), kind="vector"
         )
+    base = service_base(url)  # keeps the server's own parameters (map=, token=)
     names = _capability_layers(service, base)
     if not layer:
         shown = ", ".join(n for n, _ in names[:40]) + (" ..." if len(names) > 40 else "")
@@ -126,7 +127,7 @@ def plan_web_layer(
         )
     if service == "wms":
         params = {
-            "url": base,
+            "url": _uri_value(base),
             "layers": layer,
             "styles": "",
             "format": image_format or "image/png",
@@ -136,7 +137,7 @@ def plan_web_layer(
     if service == "wmts":
         tms = _wmts_matrix_set(base, layer, crs)
         params = {
-            "url": base,
+            "url": _uri_value(base),
             "layers": layer,
             "styles": "default",
             "format": image_format or "image/png",
@@ -230,11 +231,50 @@ def _xyz(url: str | None, preset: str | None) -> WebLayerPlan:
     return WebLayerPlan(bytes(uri.encodedUri()).decode(), "wms", name, attribution)
 
 
+#: Request parameters of WMS, WMTS and WFS calls (lower case): not part of a service's address.
+_REQUEST_PARAMS = {
+    "layers", "layer", "styles", "style", "transparent", "bgcolor", "exceptions", "dpi", "srs",
+    "tilematrixset", "tilematrix", "tilerow", "tilecol", "typename", "typenames", "srsname",
+    "outputformat", "count", "maxfeatures", "startindex", "resulttype",
+}  # fmt: skip
+
+
+def service_base(url: str) -> str:
+    """The service's address: the URL without OGC request parameters.
+
+    Parameters that belong to the server stay (MapServer's ``map=``, access tokens); without
+    them the capabilities and every later request go to the wrong service or are refused.
+    """
+    from orogen_qgis import coverage
+
+    base = coverage._strip_ows_params(url)
+    if "?" not in base:
+        return base
+    path, query = base.split("?", 1)
+    keep = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True)
+        if k.lower() not in _REQUEST_PARAMS
+    ]
+    return path + ("?" + urllib.parse.urlencode(keep, safe="/:") if keep else "")
+
+
+def _uri_value(base: str) -> str:
+    """A service URL as a value of a QGIS ``key=value&...`` URI: its own query is escaped."""
+    if "?" not in base:
+        return base
+    path, query = base.split("?", 1)
+    return f"{path}?{urllib.parse.quote(query, safe='/:,')}"
+
+
 def _query(params: dict[str, str]) -> str:
     return "&".join(f"{k}={v}" for k, v in params.items())
 
 
 def _fetch(url: str) -> bytes:
+    from orogen_qgis.coverage import require_http
+
+    require_http(url)
     req = urllib.request.Request(url, headers={"User-Agent": "orogen-qgis"})  # noqa: S310
     try:
         with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:  # noqa: S310 - http(s) only
@@ -251,7 +291,7 @@ def _capability_layers(service: str, base: str) -> list[tuple[str, str]]:
     kind = {"wms": "WMS", "wmts": "WMTS", "wfs": "WFS"}[service]
     sep = "&" if "?" in base else "?"
     url = f"{base}{sep}SERVICE={kind}&REQUEST=GetCapabilities"
-    if kind == "WMTS" and base.lower().endswith(".xml"):
+    if kind == "WMTS" and base.split("?", 1)[0].lower().endswith(".xml"):
         url = base
     root = _parse(_fetch(url), kind)
     out: list[tuple[str, str]] = []
@@ -277,7 +317,10 @@ def _capability_layers(service: str, base: str) -> list[tuple[str, str]]:
 
 
 def _wmts_matrix_set(base: str, layer: str, crs: str | None) -> str:
-    url = base if base.lower().endswith(".xml") else f"{base}?SERVICE=WMTS&REQUEST=GetCapabilities"
+    sep = "&" if "?" in base else "?"
+    url = f"{base}{sep}SERVICE=WMTS&REQUEST=GetCapabilities"
+    if base.split("?", 1)[0].lower().endswith(".xml"):
+        url = base
     root = _parse(_fetch(url), "WMTS")
     sets: list[str] = []
     for el in root.iter():
