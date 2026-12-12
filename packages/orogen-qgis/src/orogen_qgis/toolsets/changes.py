@@ -91,14 +91,17 @@ class ChangesToolset(Toolset):
         """Undo a change from the changes log.
 
         Data edits are inverted, styles and layer settings restored, removed layers re-added
-        (with their ids) and added layers removed. Refused if a later change touched the same
-        layers (use cascade) or the features were edited since (use force).
+        (with their ids) and added layers removed. Only what that call changed is put back:
+        other bookmarks, layouts, themes and settings stay as they are. Refused if a later
+        change touched the same things (use cascade), or if the features, style, layout,
+        bookmark or theme were changed again since, for example by the user (use force).
 
         Args:
             change_id: The change id from changes_list (e.g. c12).
-            cascade: Also revert later changes that touched the same layers, newest first.
-            force: Revert even if the features were edited since (those edits are lost).
-            delete_files: Also delete files the change created.
+            cascade: Also revert later changes that touched the same things, newest first.
+            force: Revert even if what the call changed was changed again since (those
+                later changes are lost).
+            delete_files: Also delete files the change created (they cannot be restored).
         """
         outcome = JOURNAL.revert(change_id, cascade=cascade, force=force,
                                  delete_files=delete_files)  # fmt: skip

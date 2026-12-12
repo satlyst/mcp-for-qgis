@@ -538,3 +538,181 @@ def test_protected_path_patterns_see_through_links(
     host_policy.set_current(host_policy.HostPolicy(protected_layers=("roads [2024]",)))
     add = {"layer": "roads [2024]", "features": [{"geometry": "POINT (1 1)"}]}
     assert err(registry, "features.add", **add)["code"] == "protected_layer"
+
+
+# --------------------------------------------------------------------------- reverts keep faith
+
+
+def test_field_rename_is_logged_and_reverts(
+    project: Any, registry: Any, tmp_path: Path, host_policy: Any
+) -> None:
+    from orogen_qgis.toolsets.python import PythonToolset
+
+    layer = make_sites(registry, tmp_path)
+    ok(registry, "features.add", layer=layer,
+       features=[{"attributes": {"h": 3, "v": 1.5}, "geometry": "POINT (0 0)"}])  # fmt: skip
+    renamed = ok(registry, "fields.rename", layer=layer, field="h", new_name="height")["change"]
+    assert renamed["changes"] == ["sites: field(s) renamed: h to height"] and renamed["revertable"]
+    assert features(registry, layer)[0]["height"] == 3
+    ok(registry, "changes.revert", change_id=renamed["id"])
+    row = features(registry, layer)[0]
+    assert row["h"] == 3 and "height" not in row  # the old name is back, with its values
+    # A rename and a new value in one save: both are undone.
+    host_policy.set_current(host_policy.HostPolicy(python=True))
+    registry.register(PythonToolset())
+    code = (
+        "lyr = project.mapLayersByName('sites')[0]\n"
+        "lyr.startEditing()\n"
+        "lyr.renameAttribute(lyr.fields().indexFromName('v'), 'value')\n"
+        "lyr.changeAttributeValue(1, lyr.fields().indexFromName('value'), 9.5)\n"
+        "lyr.commitChanges()"
+    )
+    both = ok(registry, "python.execute", code=code)["change"]
+    assert features(registry, layer)[0]["value"] == 9.5
+    # Renamed again by hand since: the revert says so instead of reporting success.
+    lyr = project.mapLayersByName(layer)[0]
+    lyr.startEditing()
+    lyr.renameAttribute(lyr.fields().indexFromName("value"), "val")
+    lyr.commitChanges()
+    conflict = err(registry, "changes.revert", change_id=both["id"])
+    assert conflict["code"] == "conflict" and "value" in conflict["message"]
+    lyr.startEditing()
+    lyr.renameAttribute(lyr.fields().indexFromName("val"), "value")
+    lyr.commitChanges()
+    ok(registry, "changes.revert", change_id=both["id"])
+    assert features(registry, layer)[0]["v"] == 1.5
+    # A failed call is rolled back through the same path.
+    failing = code.replace("'v'", "'h'").replace("'value'", "'hh'") + "\nraise ValueError('boom')"
+    error = err(registry, "python.execute", code=failing)
+    assert any("field(s) renamed: h to hh" in line for line in error["details"]["rolled_back"])
+    assert features(registry, layer)[0]["h"] == 3
+
+
+def test_restored_memory_layer_keeps_older_reverts_right(project: Any, registry: Any) -> None:
+    ok(registry, "layers.create", name="mem", geometry="point", crs="EPSG:3857",
+       fields=[{"name": "k", "type": "integer"}])  # fmt: skip
+    ok(registry, "features.add", layer="mem", features=[
+        {"attributes": {"k": i}, "geometry": f"POINT ({i} 0)"} for i in range(1, 6)
+    ])  # fmt: skip
+    upd = ok(
+        registry, "features.update", layer="mem", updates=[{"fid": 4, "attributes": {"k": 40}}]
+    )["change"]["id"]
+    ok(registry, "features.delete", layer="mem", fids=[3])
+    removed = ok(registry, "layers.remove", layer="mem")["change"]["id"]
+    ok(registry, "changes.revert", change_id=removed)
+    # The memory layer came back with new feature ids (1, 2, 4, 5 are now 1 to 4).
+    assert {r["k"]: r["_fid"] for r in features(registry, "mem")} == {1: 1, 2: 2, 40: 3, 5: 4}
+    ok(registry, "changes.revert", change_id=upd, cascade=True)
+    assert sorted(r["k"] for r in features(registry, "mem")) == [1, 2, 3, 4, 5]
+
+
+def test_fid_map_translates_by_time_or_says_it_cannot() -> None:
+    from orogen_qgis.journal import FidMap
+
+    fids = FidMap()
+    before = fids.epoch("a")
+    # A restored layer: 1, 2, 4, 5 are now 1 to 4. Ids are reused, so 5 is 4 and not 4 -> 3.
+    fids.record("a", {1: 1, 2: 2, 4: 3, 5: 4}, total=True)
+    assert [fids("a", f, before) for f in (1, 4, 5)] == [1, 3, 4]
+    assert fids("a", 4, fids.epoch("a")) == 4  # named after the renumbering: unchanged
+    assert fids("a", 3, before) == FidMap.NO_FEATURE  # deleted before it; today's 3 is another
+    fids.record("a", {fids.track("a", 3, before): 9})  # a revert added the old 3 back
+    assert fids("a", 3, before) == 9 and fids("a", 4, before) == 3 and fids.known("a", before)
+    fids.lose("a")
+    assert not fids.known("a", before) and fids.known("a", fids.epoch("a"))
+
+
+def test_revert_keeps_what_the_user_changed_since(
+    project: Any, registry: Any, tmp_path: Path
+) -> None:
+    from qgis.core import (
+        QgsBookmark,
+        QgsCoordinateReferenceSystem,
+        QgsRectangle,
+        QgsReferencedRectangle,
+    )
+    from qgis.PyQt.QtGui import QColor
+
+    extent = {"xmin": 0, "ymin": 0, "xmax": 1, "ymax": 1, "crs": "EPSG:4326"}
+    home = ok(registry, "bookmarks.add", name="home", extent=extent)["change"]["id"]
+    work = ok(registry, "bookmarks.add", name="work", extent=extent)["change"]["id"]
+    mine = QgsBookmark()  # added by hand, after the tool calls
+    mine.setName("mine")
+    mine.setExtent(
+        QgsReferencedRectangle(QgsRectangle(0, 0, 2, 2), QgsCoordinateReferenceSystem("EPSG:4326"))
+    )
+    manager = project.bookmarkManager()
+    manager.addBookmark(mine)
+    ok(registry, "changes.revert", change_id=home)  # another bookmark's entry is no conflict
+    assert [b["name"] for b in ok(registry, "bookmarks.list")["data"]] == ["work", "mine"]
+    moved = next(b for b in manager.bookmarks() if b.name() == "work")
+    moved.setGroup("edited by hand")
+    manager.updateBookmark(moved)
+    conflict = err(registry, "changes.revert", change_id=work)
+    assert conflict["code"] == "conflict" and "work" in conflict["message"]
+    assert len(manager.bookmarks()) == 2  # nothing was touched
+    ok(registry, "changes.revert", change_id=work, force=True)
+    assert [b["name"] for b in ok(registry, "bookmarks.list")["data"]] == ["mine"]
+
+    make_sites(registry, tmp_path)
+    styled = ok(registry, "style.vector", layer="sites", color="#ff0000")["change"]["id"]
+    sites = project.mapLayersByName("sites")[0]
+    sites.renderer().symbol().setColor(QColor("#00ff00"))  # restyled by hand since
+    conflict = err(registry, "changes.revert", change_id=styled)
+    assert conflict["code"] == "conflict" and "style of sites" in conflict["message"]
+    assert sites.renderer().symbol().color().name() == "#00ff00"
+    sites.renderer().symbol().setColor(QColor("#ff0000"))  # as the call left it
+    named = ok(registry, "layers.rename", layer="sites", name="places")["change"]["id"]
+    node = project.layerTreeRoot().findLayer(sites.id())
+    node.setItemVisibilityChecked(False)  # by hand: a setting the call did not change
+    ok(registry, "changes.revert", change_id=named)
+    assert sites.name() == "sites" and not node.itemVisibilityChecked()
+    ok(registry, "changes.revert", change_id=styled)
+    assert sites.renderer().symbol().color().name() not in ("#ff0000", "#00ff00")
+
+
+def test_removed_join_target_reverts(project: Any, registry: Any) -> None:
+    for name in ("towns", "census"):
+        fields = [{"name": "code", "type": "integer"}, {"name": name[:3], "type": "integer"}]
+        ok(registry, "layers.create", name=name, geometry="point", crs="EPSG:3857", fields=fields)
+        row = {"attributes": {"code": 1, name[:3]: 7}, "geometry": "POINT (0 0)"}
+        ok(registry, "features.add", layer=name, features=[row])
+    ok(registry, "fields.join", layer="towns", join_layer="census", field="code",
+       join_field="code")  # fmt: skip
+    assert features(registry, "towns")[0]["census_cen"] == 7
+    removed = ok(registry, "layers.remove", layer="census")["change"]
+    assert removed["revertable"]
+    ok(registry, "changes.revert", change_id=removed["id"])
+    assert features(registry, "towns")[0]["census_cen"] == 7  # the join works again
+
+
+def test_files_only_revert_is_marked(project: Any, registry: Any, tmp_path: Path) -> None:
+    ok(registry, "layers.create", name="mem", geometry="point")
+    out = tmp_path / "out.geojson"
+    entry = ok(registry, "layers.export", layer="mem", path=str(out))["change"]["id"]
+    gone = ok(registry, "changes.revert", change_id=entry, delete_files=True)
+    assert gone["data"]["files_deleted"] == [str(out)] and not out.exists()
+    log = {e["id"]: e for e in ok(registry, "changes.list", limit=50)["data"]["changes"]}
+    assert log[entry]["status"] == "reverted" and not log[entry]["revertable"]
+    revert = log[log[entry]["reverted_by"]]
+    assert revert["changes"] == [f"deleted {out}"] and revert["reverts"] == [entry]
+    assert not revert["revertable"] and "cannot be restored" in revert["problems"][0]
+    assert err(registry, "changes.revert", change_id=entry)["code"] == "already_reverted"
+
+
+def test_job_output_file_is_noted(
+    project: Any, registry: Any, tmp_path: Path, data_dir: Path
+) -> None:
+    import shutil
+
+    folder = tmp_path / "processing_orogen_0123456789abcdef0123456789abcdef" / "j0123456789"
+    folder.mkdir(parents=True)
+    out = folder / "OUTPUT.geojson"
+    shutil.copy(data_dir / "points.geojson", out)
+    added = ok(registry, "layers.add", source=str(out))["change"]  # as a finished job does
+    assert f"created {out}" in added["changes"] and added["revertable"]
+    assert last_change(registry)["files"] == [{"path": str(out), "created": True}]
+    plain = ok(registry, "layers.add", source=str(data_dir / "points.geojson"), name="own")
+    assert plain["change"]["changes"] == ["own: layer added"]  # the user's file: not ours
+    ok(registry, "changes.revert", change_id=added["id"], delete_files=True)
+    assert not out.exists() and [lyr.name() for lyr in project.mapLayers().values()] == ["own"]
