@@ -7,9 +7,13 @@ Orogen is a [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) ser
 their results and produce maps, either headless (servers, batch jobs, CI) or live inside QGIS
 Desktop.
 
-> **Status: pre-alpha.** The first end-to-end slice works: `orogen serve` speaks MCP over stdio,
-> runs QGIS in a separate headless host process, and offers `project` and `layers` tools with
-> units and warnings in every result. See the [roadmap](docs/design.md#7-milestones).
+> **Status: pre-alpha, feature-broad.** `orogen serve` speaks MCP over stdio or HTTP and drives
+> QGIS either as a separate headless process or inside the user's open QGIS Desktop (plugin).
+> About 85 tools in 23 toolsets: project and layers, Processing with background jobs and batch
+> runs, expressions and fields, editing with a revertable changes log, styling, maps, layouts
+> and atlases, databases, web services, STAC, hydrology, meshes and point clouds, plus a safety
+> policy (permission modes, protected layers, allowed folders). Every result states units and
+> puts warnings first. See the [roadmap](docs/design.md#7-milestones).
 
 ## Why another QGIS MCP?
 
