@@ -130,6 +130,8 @@ def extract_network(
         m = ~start[r]
         link_of[r[m]] = link_of[s[m]]
     cells = np.flatnonzero(stream)
+    if cells.size == 0:  # no cell reaches the threshold: an empty network, not an error
+        return Network([], stream, link_of, [])
     cells = cells[np.lexsort((topo.rank[cells], link_of[cells]))]
     bounds: Array = np.flatnonzero(np.diff(link_of[cells])) + 1
     groups = np.split(cells, bounds)

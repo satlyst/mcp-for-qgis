@@ -157,7 +157,10 @@ def condition(
     report = ConditionReport(method)
     out = np.where(valid, z, np.nan).astype(np.float64)
     if method == "breach":
-        max_cells = int(max_breach_length / grid.nominal_cell) if max_breach_length else 0
+        # 0 cells means "no limit" to _breach, so a positive limit shorter than a cell is 1 cell
+        max_cells = (
+            max(1, int(max_breach_length / grid.nominal_cell)) if max_breach_length > 0 else 0
+        )
         _breach(
             out,
             valid,

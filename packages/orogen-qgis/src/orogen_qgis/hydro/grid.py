@@ -193,7 +193,10 @@ def make_grid(
 
 
 def read_raster(path: str, *, band: int = 1) -> tuple[Array, Array, Grid]:
-    """Read one band as float64 with its validity mask and grid.
+    """Read one band as float64 physical values with its validity mask and grid.
+
+    The band's scale and offset are applied (``stored * scale + offset``), so a DEM stored as
+    scaled integers reads in its real units.
 
     Returns:
         ``(values, valid, grid)``: no-data and non-finite cells are invalid.
@@ -220,7 +223,12 @@ def read_raster(path: str, *, band: int = 1) -> tuple[Array, Array, Grid]:
     valid = np.isfinite(values)
     nodata = b.GetNoDataValue()
     if nodata is not None:
-        valid &= values != nodata
+        valid &= values != nodata  # no-data is a stored value: test it before scaling
+    scale, offset = b.GetScale(), b.GetOffset()
+    scale = 1.0 if scale in (None, 0) else float(scale)
+    offset = 0.0 if offset is None else float(offset)
+    if scale != 1.0 or offset != 0.0:
+        values = values * scale + offset
     grid.metadata.update(b.GetMetadata() or {})
     return values, valid, grid
 
