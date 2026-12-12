@@ -262,7 +262,8 @@ layers into tables."
             limit: Rows per page (1 to 1000).
             offset: Rows to skip (next page).
             geometry: summary, wkt or none.
-            timeout_s: Cancel the query after this many seconds (PostgreSQL).
+            timeout_s: Cancel the query after this many seconds. PostgreSQL cancels it on the
+                server; for GeoPackage and SpatiaLite it is checked between rows only.
         """
         return db.query(
             db.resolve(connection),
@@ -331,14 +332,17 @@ layers into tables."
         """Add a database table, view, raster table or query result to the project as a layer.
 
         The layer can then be styled, analysed (Processing) and exported (layers.export).
-        Views and queries need a unique ``key`` column for QGIS to identify features.
+        Views and queries need a unique ``key`` column for QGIS to identify features. A
+        connection opened with a password and no auth config puts that password into the
+        layer's source (``password_in_layer_source``): saving the project would write it.
 
         Args:
             connection: Connection name, or the path of a .gpkg/.sqlite file.
             table: Table or view name (or give sql).
             schema: Schema of the table.
             sql: A SELECT whose result becomes the layer (instead of table).
-            filter: SQL WHERE condition applied to the table, e.g. "area_km2 > 100".
+            filter: SQL WHERE condition applied to the table, e.g. "area_km2 > 100". Not
+                with sql: put the condition in the query's own WHERE.
             geometry_column: Geometry column, when the table has several.
             key: Unique integer column (needed for views and queries).
             name: Layer name in the project (default: the table name).
@@ -354,6 +358,14 @@ layers into tables."
             from orogen_protocol import ToolError
 
             raise ToolError("Give table or sql (one of them).", code="invalid_arguments")
+        if filter and sql is not None:
+            from orogen_protocol import ToolError
+
+            raise ToolError(
+                "filter applies to a table; with sql it would be ignored.",
+                code="invalid_arguments",
+                hint="Put the condition in the query's own WHERE clause.",
+            )
         if sql is not None:
             display = unique_layer_name(project, name or "query")
             layer = db.query_layer(
@@ -394,6 +406,16 @@ layers into tables."
                 )
             layer = db.table_layer(
                 conn, t, geometry_column=geometry_column, key=key, filter_sql=filter, name=display
+            )
+        if not conn.spec.file and db.password_in_source(layer):
+            result.warn(
+                "password_in_layer_source",
+                "This layer's source contains the connection's password, because the "
+                "connection has no auth config: saving the project writes the password into "
+                "the project file as plain text. Reconnect with db.connect(save=true) (the "
+                "password moves into QGIS's encrypted auth database) or with a service / "
+                "authcfg, and add the layer again before saving.",
+                Severity.WARNING,
             )
         project.addMapLayer(layer)
         project.setDirty(True)

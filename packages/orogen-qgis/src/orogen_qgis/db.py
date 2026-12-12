@@ -836,11 +836,26 @@ def _gdal_open(conn: Conn, *, update: bool) -> Any:
 
 
 def _gdal_read(
-    conn: Conn, sql: str, offset: int, limit: int, geometry: GeometryOut = "summary"
+    conn: Conn,
+    sql: str,
+    offset: int,
+    limit: int,
+    geometry: GeometryOut = "summary",
+    *,
+    timeout_s: float | None = None,
 ) -> tuple[list[str], list[list[Any]], bool]:
-    """Run ``sql`` on a read-only GDAL handle: (columns, rows, more)."""
+    """Run ``sql`` on a read-only GDAL handle: (columns, rows, more).
+
+    GDAL does not expose SQLite's interrupt or progress handler, so ``timeout_s`` is checked
+    between rows: it stops a long walk through a big result (or a big ``offset``), not one
+    long step inside SQLite such as an aggregate over a huge join.
+
+    Raises:
+        ToolError: ``sql_error``, or ``timeout``.
+    """
     from osgeo import gdal
 
+    deadline = None if timeout_s is None else time.monotonic() + max(float(timeout_s), 0.001)
     ds = _gdal_open(conn, update=False)
     gdal.UseExceptions()
     try:
@@ -862,6 +877,12 @@ def _gdal_read(
         rows: list[list[Any]] = []
         more = False
         for k, feat in enumerate(lyr):
+            if deadline is not None and k % 256 == 0 and time.monotonic() > deadline:
+                raise ToolError(
+                    f"The query was stopped after {timeout_s:g} s ({k:,} rows read).",
+                    code="timeout",
+                    hint="Narrow it with WHERE, or raise timeout_s.",
+                )
             if k < offset:
                 continue
             if len(rows) == limit:
@@ -927,7 +948,7 @@ def query(
         rows = [[_value(v, geometry) for v in r] for r in raw[:limit]]
         enforced = "transaction"
     elif conn.spec.file:
-        cols, rows, more = _gdal_read(conn, stmt.text, offset, limit, geometry)
+        cols, rows, more = _gdal_read(conn, stmt.text, offset, limit, geometry, timeout_s=timeout_s)
         enforced = "read_only_file"
     else:
         cols, rows, more = _iter_query(conn, stmt.text, offset, limit, geometry)
@@ -2277,14 +2298,14 @@ def table_layer(
     Raises:
         ToolError: ``open_failed`` with QGIS's reason.
     """
-    from qgis.core import QgsDataSourceUri, QgsRasterLayer, QgsVectorLayer
+    from qgis.core import QgsRasterLayer, QgsVectorLayer
 
     schema, table = t.schema(), t.tableName()
     if _kind_of(t) == "raster":
         if conn.spec.kind == "geopackage":
             layer = QgsRasterLayer(f"GPKG:{conn.path}:{table}", name, "gdal")
         elif conn.spec.kind == "postgres":
-            u = QgsDataSourceUri(conn.uri)
+            u = _layer_uri(conn)
             u.setDataSource(schema, table, t.geometryColumn() or "rast")
             layer = QgsRasterLayer(str(u.uri(False)), name, "postgresraster")
         else:
@@ -2296,7 +2317,7 @@ def table_layer(
         if filter_sql:
             layer.setSubsetString(filter_sql)
     else:
-        u = QgsDataSourceUri(conn.uri)
+        u = _layer_uri(conn)
         geoms = _geometry_columns(t)
         geom = geometry_column or (geoms[0].name if geoms else "")
         pk = key or (",".join(t.primaryKeyColumns()) if _kind_of(t) == "table" else "")
@@ -2317,6 +2338,29 @@ def table_layer(
             hint="Check the key column (views need one), the geometry column and the filter.",
         )
     return layer
+
+
+def _layer_uri(conn: Conn) -> Any:
+    """The connection's URI for a layer source, without a password an auth config supplies.
+
+    A layer's source is written into the project file as it is. With an auth config the
+    credentials stay in QGIS's encrypted auth database, so the user name and password are
+    dropped from the source.
+    """
+    from qgis.core import QgsDataSourceUri
+
+    u = QgsDataSourceUri(conn.uri)
+    if u.authConfigId() and u.password():
+        u.setPassword("")
+        u.setUsername("")
+    return u
+
+
+def password_in_source(layer: Any) -> bool:
+    """True if the layer's source holds a password (a project file would keep it as text)."""
+    from qgis.core import QgsDataSourceUri
+
+    return bool(QgsDataSourceUri(layer.source()).password())
 
 
 KEY_NAMES = ("id", "gid", "fid", "objectid", "ogc_fid", "pk")

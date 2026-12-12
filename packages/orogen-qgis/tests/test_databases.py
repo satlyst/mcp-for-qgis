@@ -451,6 +451,58 @@ def test_gpkg_classification_of_reads_and_writes(gpkg: tuple[Any, str]) -> None:
     assert count(registry, "work", "log") == 2
 
 
+def test_gpkg_add_layer_refuses_filter_with_sql(gpkg: tuple[Any, str]) -> None:
+    registry, _path = gpkg
+    ok(
+        registry.call(
+            "db.import_layer", {"layer": "basins", "connection": "work", "table": "basins"}
+        )
+    )
+    res = err(
+        registry.call(
+            "db.add_layer",
+            {
+                "connection": "work",
+                "key": "pk",
+                "sql": "select pk, name, geom from basins",
+                "filter": "pk < 3",
+            },
+        )
+    )
+    assert res["code"] == "invalid_arguments" and "WHERE" in res["hint"]
+    kept = ok(
+        registry.call(
+            "db.add_layer",
+            {
+                "connection": "work",
+                "table": "basins",
+                "filter": "replace(name, 'b', 'c') in ('c0', 'c1')",
+            },
+        )
+    )
+    assert kept["feature_count"] == 2
+
+
+def test_gpkg_query_stops_at_the_timeout(gpkg: tuple[Any, str]) -> None:
+    registry, _path = gpkg
+    ok(
+        registry.call(
+            "db.import_layer", {"layer": "basins", "connection": "work", "table": "basins"}
+        )
+    )
+    walk = (
+        "with recursive c(n) as (select 1 union all select n + 1 from c where n < 30000000) "
+        "select n from c"
+    )
+    res = err(
+        registry.call(
+            "db.query",
+            {"connection": "work", "sql": walk, "offset": 29_999_999, "timeout_s": 0.2},
+        )
+    )
+    assert res["code"] == "timeout" and "rows read" in res["message"]
+
+
 def test_gpkg_writes_obey_the_write_policy(
     gpkg: tuple[Any, str], tmp_path: Path, host_policy: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -544,6 +596,18 @@ def test_spatialite_cannot_open_other_files_through_sql(
     ):
         res = err(registry.call(tool, {"connection": name, "sql": sql}))
         assert res["code"] == "not_allowed", (sql, res)
+
+
+def test_layer_sources_leave_the_password_to_an_auth_config(qgis_app: Any) -> None:
+    from orogen_qgis import db
+
+    spec = db.SPECS["postgres"]
+    both = db.Conn("x", spec, None, "dbname='d' host=h user='u' password='s3cret' authcfg=abc1234")
+    uri = db._layer_uri(both)
+    assert uri.authConfigId() == "abc1234" and not uri.password() and not uri.username()
+    assert "s3cret" not in uri.uri(False)
+    plain = db._layer_uri(db.Conn("x", spec, None, "dbname='d' host=h user='u' password='s3cret'"))
+    assert plain.password() == "s3cret"  # nothing else can supply it: add_layer warns
 
 
 def test_spatialite_layer_counts_after_import(registry: Any, project: Any, tmp_path: Path) -> None:
@@ -1070,3 +1134,37 @@ def test_pg_protected_layer_tables_are_not_written(
     copy = "create table pts_copy as select * from pts; drop table pts_copy"
     ok(pg.call("db.execute", {"connection": "pg", "sql": copy, "allow_data_loss": True}))
     assert count(pg, "pg", "pts") >= 20
+
+
+def test_pg_layer_password_is_flagged_or_left_to_the_auth_config(
+    pg: Any, pg_db: dict[str, Any]
+) -> None:
+    from qgis.core import QgsApplication
+
+    from orogen_qgis.toolsets.layers import resolve_layer
+
+    am = QgsApplication.authManager()
+    am.setPasswordHelperEnabled(False)  # never touch the developer's system keychain
+    if not am.masterPasswordIsSet():
+        assert am.setMasterPassword("orogen-test-master", True)
+    role = pg_db["role"]
+    login = {
+        "kind": "postgres",
+        "host": pg_db["host"],
+        "port": pg_db["port"],
+        "database": pg_db["database"],
+        "user": role,
+        "password": f"Pw-{role}",
+    }
+    ok(pg.call("db.connect", {"name": "plain", **login}))
+    plain = pg.call("db.add_layer", {"connection": "plain", "table": "pts", "name": "plain_pts"})
+    assert codes(plain)["password_in_layer_source"] == "warning"
+    ok(pg.call("db.connect", {"name": "kept", "save": True, **login}))
+    try:
+        kept = pg.call("db.add_layer", {"connection": "kept", "table": "pts", "name": "kept_pts"})
+        assert "password_in_layer_source" not in codes(kept)
+        source = resolve_layer("kept_pts").source()
+        assert "authcfg=" in source and f"Pw-{role}" not in source
+        assert ok(kept)["feature_count"] >= 20
+    finally:
+        ok(pg.call("db.disconnect", {"connection": "kept"}))
