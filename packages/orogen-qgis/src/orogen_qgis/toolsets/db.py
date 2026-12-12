@@ -292,6 +292,12 @@ layers into tables."
         without WHERE (also inside WITH or EXPLAIN ANALYZE), dropping a column. Project
         layers on the database are reloaded afterwards.
 
+        The write policy applies: a GeoPackage/SpatiaLite file must lie in the allowed
+        folders and must not be the source of a protected layer (the same for files named by
+        VACUUM INTO and ATTACH), and the write is noted in the changes log; it cannot be
+        reverted. On a server, statements naming the table of a protected layer are refused.
+        That check reads the SQL text only: it does not see writes through functions,
+        triggers or views, so give protected server tables a read-only role as well.
         On PostgreSQL write CREATE TABLE ... AS SELECT, not SELECT ... INTO.
 
         Args:

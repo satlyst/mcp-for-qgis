@@ -11,6 +11,7 @@ drops its own database. Results and the cases behind them:
 from __future__ import annotations
 
 import os
+import tempfile
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -33,6 +34,16 @@ def err(result: dict[str, Any]) -> dict[str, Any]:
 
 def codes(result: dict[str, Any]) -> dict[str, str]:
     return {w["code"]: w["severity"] for w in result["warnings"]}
+
+
+@pytest.fixture
+def host_policy() -> Iterator[Any]:
+    """Set the host policy for one test; restored afterwards."""
+    from orogen_qgis import policy
+
+    before = policy.current()
+    yield policy
+    policy.set_current(before)
 
 
 def count(registry: Any, connection: str, table: str) -> int:
@@ -438,6 +449,101 @@ def test_gpkg_classification_of_reads_and_writes(gpkg: tuple[Any, str]) -> None:
     done = ok(registry.call("db.execute", {"connection": "work", "sql": trigger}))
     assert [s["rows_affected"] for s in done["statements"]] == [None, None, 1]
     assert count(registry, "work", "log") == 2
+
+
+def test_gpkg_writes_obey_the_write_policy(
+    gpkg: tuple[Any, str], tmp_path: Path, host_policy: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry, path = gpkg
+    ok(
+        registry.call(
+            "db.import_layer", {"layer": "basins", "connection": "work", "table": "basins"}
+        )
+    )
+    ok(registry.call("db.add_layer", {"connection": "work", "table": "basins", "name": "mapped"}))
+    link = tmp_path / "link.gpkg"
+    link.symlink_to(path)
+    delete = "delete from basins where pk = 1"
+
+    # A protected layer's file cannot be changed through SQL, by any name for the file.
+    host_policy.set_current(host_policy.HostPolicy(protected_layers=("mapped",)))
+    for connection in ("work", path, str(link)):
+        for dry_run in (False, True):
+            res = err(
+                registry.call(
+                    "db.execute", {"connection": connection, "sql": delete, "dry_run": dry_run}
+                )
+            )
+            assert res["code"] == "protected_layer", (connection, dry_run, res)
+    again = err(
+        registry.call("db.import_layer", {"layer": "basins", "connection": "work", "table": "b2"})
+    )
+    assert again["code"] == "protected_layer"
+    assert count(registry, "work", "basins") == 6
+
+    # Writes stay inside the allowed folders: the database, VACUUM INTO and ATTACH targets.
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))  # tmp_path is under /tmp
+    host_policy.set_current(host_policy.HostPolicy(write_roots=(str(allowed),)))
+    assert err(registry.call("db.execute", {"connection": "work", "sql": delete}))["code"] == (
+        "path_not_allowed"
+    )
+    inside = str(allowed / "inside.gpkg")
+    ok(registry.call("db.connect", {"kind": "geopackage", "path": inside, "create": True}))
+    ok(
+        registry.call(
+            "db.import_layer", {"layer": "basins", "connection": inside, "table": "basins"}
+        )
+    )
+    outside = str(tmp_path / "copy.gpkg")
+    for sql in (
+        f"vacuum into '{outside}'",
+        f"attach database '{path}' as other; delete from other.basins where pk = 1",
+    ):
+        res = err(registry.call("db.execute", {"connection": inside, "sql": sql}))
+        assert res["code"] == "path_not_allowed", (sql, res)
+    for sql in (
+        f"attach database '{allowed}/' || 'x.gpkg' as other",
+        "vacuum into 'relative.gpkg'",
+        "attach database 'file:/x.gpkg?mode=rwc' as other",
+    ):
+        res = err(registry.call("db.execute", {"connection": inside, "sql": sql}))
+        assert res["code"] == "invalid_arguments", (sql, res)
+    assert not Path(outside).exists() and count(registry, path, "basins") == 6
+
+    copy = str(allowed / "copy.gpkg")
+    ok(registry.call("db.execute", {"connection": inside, "sql": f"vacuum into '{copy}'"}))
+    assert Path(copy).exists()
+    log = ok(registry.call("changes.list", {"limit": 1}))["changes"][0]
+    assert log["tool"] == "db.execute"
+    assert {f["path"]: f["created"] for f in log["files"]} == {inside: False, copy: True}
+    ok(registry.call("db.execute", {"connection": inside, "sql": delete}))
+    log = ok(registry.call("changes.list", {"limit": 1}))["changes"][0]
+    assert log["tool"] == "db.execute" and [f["path"] for f in log["files"]] == [inside]
+    assert log["revertable"] is False
+
+
+def test_spatialite_cannot_open_other_files_through_sql(
+    registry: Any, project: Any, tmp_path: Path
+) -> None:
+    path = str(tmp_path / "work.sqlite")
+    name = ok(registry.call("db.connect", {"kind": "spatialite", "path": path, "create": True}))[
+        "name"
+    ]
+    other = tmp_path / "other.geojson"
+    other.write_text(
+        '{"type": "FeatureCollection", "features": [{"type": "Feature", "properties": '
+        '{"a": 1}, "geometry": {"type": "Point", "coordinates": [0, 0]}}]}'
+    )
+    # GDAL's VirtualOGR module opens any file for update from inside the database.
+    for tool, sql in (
+        ("db.execute", f"create virtual table o using VirtualOGR('{other}', 1)"),
+        ("db.query", f"select ogr_datasource_load_layers('{other}', 1)"),
+    ):
+        res = err(registry.call(tool, {"connection": name, "sql": sql}))
+        assert res["code"] == "not_allowed", (sql, res)
 
 
 def test_spatialite_layer_counts_after_import(registry: Any, project: Any, tmp_path: Path) -> None:
@@ -931,3 +1037,36 @@ def test_pg_execute_sees_writes_behind_with_and_explain(victim: tuple[Any, Any])
         )
     )
     assert "statement timeout" in slow["message"] and count(pg, "pg", "victim") == 5
+
+
+def test_pg_protected_layer_tables_are_not_written(
+    victim: tuple[Any, Any], host_policy: Any
+) -> None:
+    pg, _conn = victim
+    ok(pg.call("db.add_layer", {"connection": "pg", "table": "pts", "name": "locked"}))
+    ok(
+        pg.call(
+            "db.add_layer",
+            {"connection": "pg", "key": "id", "sql": "select id, a from victim", "name": "seen"},
+        )
+    )
+    host_policy.set_current(host_policy.HostPolicy(protected_layers=("locked", "seen")))
+    for sql in (
+        "update pts set name = 'x' where id = 1",
+        "with x as (select 1) delete from public.pts where id = 1",
+        "insert into victim (a) values (1)",
+        "alter table pts add column extra int",
+        "drop schema public cascade",
+    ):
+        for dry_run in (False, True):
+            res = err(
+                pg.call(
+                    "db.execute",
+                    {"connection": "pg", "sql": sql, "dry_run": dry_run, "allow_data_loss": True},
+                )
+            )
+            assert res["code"] == "protected_layer", (sql, res)
+    # Reading a protected table into another one is not a change to it.
+    copy = "create table pts_copy as select * from pts; drop table pts_copy"
+    ok(pg.call("db.execute", {"connection": "pg", "sql": copy, "allow_data_loss": True}))
+    assert count(pg, "pg", "pts") >= 20
