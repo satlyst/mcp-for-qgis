@@ -31,3 +31,6 @@ htmlcov/
 # Private study material: never commit (Epic EULA-covered notes)
 UNREAL_MCP_ARCHITECTURE.md
 unreal_mcp_live/
+
+# QGIS writes a scratch style database into the working directory
+*_styles.db
