@@ -17,9 +17,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
+from orogen_qgis.journal import THEME_PIN_PREFIX
 from orogen_qgis.toolsets.layers import resolve_layer
 
-PIN_PREFIX = "theme: "
+#: Styles pinned for a theme; the change journal keeps them with the theme (journal.capture).
+PIN_PREFIX = THEME_PIN_PREFIX
 
 
 @dataclass
