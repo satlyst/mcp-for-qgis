@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from orogen_protocol import Severity, ToolError, ToolResult
-from orogen_qgis import sqltext
+from orogen_qgis import refs, sqltext
 from orogen_qgis.describe import redact
 
 Kind = Literal["postgres", "geopackage", "spatialite", "mssql", "oracle", "hana"]
@@ -3278,7 +3278,6 @@ def import_layer(
 ) -> ToolResult[ImportResult]:
     """Write a project layer into a new table (see ``db.import_layer``)."""
     from qgis.core import (
-        QgsCoordinateReferenceSystem,
         QgsFeatureRequest,
         QgsVectorLayer,
         QgsVectorLayerExporter,
@@ -3317,9 +3316,7 @@ def import_layer(
     if filter_expr:
         source = layer.materialize(QgsFeatureRequest().setFilterExpression(filter_expr))
     source_rows = int(source.featureCount())
-    dest_crs = QgsCoordinateReferenceSystem(crs) if crs else layer.crs()
-    if crs and not dest_crs.isValid():
-        raise ToolError(f"Unknown CRS '{crs}'.", code="invalid_arguments")
+    dest_crs = refs.crs(crs) if crs else layer.crs()
     default_geom, default_pk = default_columns(conn)
     geom_col = (geometry_column or default_geom) if layer.isSpatial() else ""
     pk = primary_key or default_pk
