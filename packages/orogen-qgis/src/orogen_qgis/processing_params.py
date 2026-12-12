@@ -20,6 +20,7 @@ from typing import Any
 
 from orogen_protocol import ToolError
 from orogen_qgis.paths import existing_file, guard_write, is_remote, writable_target
+from orogen_qgis.refs import read_box
 
 TEMPORARY_OUTPUT = "TEMPORARY_OUTPUT"
 
@@ -493,8 +494,8 @@ def check_fields(info: ParameterInfo, value: Any, parent_layer: Any) -> None:
 def extent_value(value: Any) -> Any:
     """Accept an extent object and turn it into the string form QGIS parses."""
     if isinstance(value, dict):
-        crs = f" [{value['crs']}]" if value.get("crs") else ""
-        return f"{value['xmin']},{value['xmax']},{value['ymin']},{value['ymax']}{crs}"
+        xmin, ymin, xmax, ymax, crs = read_box(value)
+        return f"{xmin!r},{xmax!r},{ymin!r},{ymax!r}" + (f" [{crs}]" if crs else "")
     if isinstance(value, str):
         layer = _find_layer(value)
         if layer is not None:

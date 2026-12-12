@@ -17,6 +17,7 @@ from orogen_protocol import Image, Severity, ToolError, ToolResult, Toolset, too
 from orogen_qgis.compat import enum
 from orogen_qgis.describe import Extent, crs_info, extent_of
 from orogen_qgis.paths import writable_target
+from orogen_qgis.refs import read_rectangle
 from orogen_qgis.toolsets.layers import resolve_layer
 from orogen_qgis.toolsets.project import parse_crs
 
@@ -461,18 +462,8 @@ def _extent(extent: Any, dest: Any, layers: list[Any], project: Any) -> Any:
 
     exact = True
     if isinstance(extent, dict):
-        try:
-            rect = QgsRectangle(
-                float(extent["xmin"]),
-                float(extent["ymin"]),
-                float(extent["xmax"]),
-                float(extent["ymax"]),
-            )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ToolError(
-                "extent needs numeric xmin, ymin, xmax and ymax.", code="invalid_arguments"
-            ) from exc
-        src = parse_crs(str(extent["crs"])) if extent.get("crs") else dest
+        rect, given = read_rectangle(extent)
+        src = parse_crs(given) if given else dest
         rect = _transform(rect, src, dest, project)
     elif isinstance(extent, str):
         from orogen_qgis.toolsets.views import named_extent
