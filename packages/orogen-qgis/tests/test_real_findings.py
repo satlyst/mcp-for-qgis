@@ -293,29 +293,43 @@ def test_watershed_basins_do_not_claim_truncation(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a child keeps its parent pid on Windows")
-def test_host_exits_when_its_server_is_gone() -> None:
+def test_host_exits_when_its_server_is_gone(tmp_path: Path) -> None:
     """Audit 2026-12-12: a host in a long call outlived a killed server."""
     import signal
     import subprocess
     import sys
     import time
 
+    ready = tmp_path / "ready"
     child = ("from orogen_qgis.headless import watch_parent; import time; "
-             "watch_parent(0.1); time.sleep(120)")  # fmt: skip
+             f"watch_parent(0.1); open({str(ready)!r}, 'w').close(); time.sleep(120)")  # fmt: skip
     parent = ("import subprocess, sys, time; "
               f"p = subprocess.Popen([sys.executable, '-c', {child!r}]); "
               "print(p.pid, flush=True); time.sleep(120)")  # fmt: skip
     server = subprocess.Popen([sys.executable, "-c", parent], stdout=subprocess.PIPE, text=True)
     assert server.stdout is not None
     host = int(server.stdout.readline())
-    time.sleep(1.0)  # the host is up and watching
-    os.kill(host, 0)  # still alive
-    server.send_signal(signal.SIGKILL)
-    server.wait()
-    for _ in range(100):
+
+    def gone() -> bool:
         try:
             os.kill(host, 0)
         except ProcessLookupError:
+            return True
+        try:  # exited but not yet reaped (containers often have no reaper)
+            state = Path(f"/proc/{host}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except OSError:
+            return True
+        return state == "Z"
+
+    for _ in range(300):  # importing QGIS can take a while
+        if ready.exists():
+            break
+        time.sleep(0.1)
+    assert ready.exists() and not gone()
+    server.send_signal(signal.SIGKILL)
+    server.wait()
+    for _ in range(100):
+        if gone():
             return
         time.sleep(0.1)
     os.kill(host, signal.SIGKILL)
