@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from orogen_protocol import Severity, ToolError, ToolResult
+from orogen_qgis import waiting
 
 Service = Literal[
     "xyz", "wms", "wmts", "wfs", "arcgis_feature", "oapif", "wcs", "arcgis_map", "vector_tiles"
@@ -272,6 +273,11 @@ def _query(params: dict[str, str]) -> str:
 
 
 def _fetch(url: str) -> bytes:
+    # On a plain thread in QGIS Desktop, so a slow service does not freeze the window.
+    return waiting.in_thread("the download", lambda: _fetch_now(url), abandon=True)
+
+
+def _fetch_now(url: str) -> bytes:
     from orogen_qgis.coverage import require_http
 
     require_http(url)

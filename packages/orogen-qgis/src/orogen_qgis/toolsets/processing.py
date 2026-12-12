@@ -473,15 +473,16 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
 
         feedback = _make_feedback(ctx)
         started = time.monotonic()
-        outputs, ran = alg.run(values, context, feedback)
+        outputs, ran = run_algorithm(alg, values, context, feedback)
         elapsed = round(time.monotonic() - started, 3)
         log = clean_log(feedback.orogen_lines)[-LOG_TAIL:]
-        if not ran or feedback.isCanceled():
+        cancelled = feedback.isCanceled() and not getattr(feedback, "orogen_not_prepared", False)
+        if not ran or cancelled:
             raise ToolError(
                 f"{alg.id()} failed"
-                + (" (cancelled)." if feedback.isCanceled() else ".")
+                + (" (cancelled)." if cancelled else ".")
                 + _first_error(feedback),
-                code="cancelled" if feedback.isCanceled() else "algorithm_failed",
+                code="cancelled" if cancelled else "algorithm_failed",
                 hint="Read the log in details. Nothing was added to the project.",
                 details={"log": [redact(line) for line in log]},
             )
@@ -521,6 +522,95 @@ def _public_id(alg: Any) -> str:
     if is_model(alg) and provider_id(alg) not in MODEL_PROVIDERS:
         return run_reference(alg)
     return str(alg.id())
+
+
+def run_algorithm(
+    alg: Any, values: dict[str, Any], context: Any, feedback: Any
+) -> tuple[Any, bool]:
+    """``alg.run``; in QGIS Desktop on a background task, with the window kept responsive.
+
+    As the Processing toolbox does: the algorithm is prepared on the GUI thread, runs in a
+    ``QgsProcessingAlgRunnerTask`` (shown in QGIS's task manager, where the user can cancel
+    it) and is post-processed on the GUI thread. The call waits in an event loop
+    (:mod:`orogen_qgis.waiting`). Algorithms flagged as not thread-safe, and hosts without an
+    event loop, run the blocking way.
+
+    Returns:
+        ``(outputs, ran)`` as ``QgsProcessingAlgorithm.run`` does.
+
+    Raises:
+        ToolError: ``layer_removed``, ``project_closed`` or ``cancelled`` if that happened
+            while it waited.
+    """
+    from orogen_qgis import waiting
+
+    if not waiting.responsive() or _no_threading(alg):
+        outputs, ran = alg.run(values, context, feedback)
+        return outputs, bool(ran)
+    from qgis.core import QgsApplication, QgsProcessingAlgRunnerTask
+
+    task = QgsProcessingAlgRunnerTask(alg, values, context, feedback)
+    if feedback.isCanceled():
+        # prepare() refused the run (it reported why): the task cancelled itself unstarted.
+        feedback.orogen_not_prepared = True
+        return {}, False
+    outcome: dict[str, Any] = {}
+    with waiting.Wait(
+        alg.id(),
+        layers=project_layers(values),
+        cancel=feedback.cancel,
+        block=lambda: task.waitForFinished(0),
+    ) as wait:
+
+        def executed(ok: bool, results: Any) -> None:
+            outcome.update(ok=ok, results=results)
+            wait.done()
+
+        task.executed.connect(executed)
+        QgsApplication.taskManager().addTask(task)
+        wait.run()
+    return dict(outcome.get("results") or {}), bool(outcome.get("ok"))
+
+
+def _no_threading(alg: Any) -> bool:
+    """True if QGIS says the algorithm must run on the GUI thread."""
+    from qgis.core import Qgis, QgsProcessingAlgorithm
+
+    scoped = getattr(Qgis, "ProcessingAlgorithmFlag", None)
+    flag = (
+        scoped.NoThreading
+        if scoped is not None and hasattr(scoped, "NoThreading")
+        else QgsProcessingAlgorithm.FlagNoThreading
+    )
+    return bool(alg.flags() & flag)
+
+
+def project_layers(values: Any) -> list[Any]:
+    """The project layers among parameter values, given as layers, ids, names or sources."""
+    from qgis.core import QgsMapLayer, QgsProcessingFeatureSourceDefinition, QgsProject
+
+    project = QgsProject.instance()
+    found: dict[str, Any] = {}
+
+    def visit(value: Any) -> None:
+        if isinstance(value, QgsMapLayer):
+            if project.mapLayer(value.id()) is not None:
+                found[value.id()] = value
+        elif isinstance(value, QgsProcessingFeatureSourceDefinition):
+            visit(value.source.staticValue())
+        elif isinstance(value, str) and value:
+            layer = project.mapLayer(value) or next(iter(project.mapLayersByName(value)), None)
+            if layer is not None:
+                found[layer.id()] = layer
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                visit(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                visit(item)
+
+    visit(values)
+    return list(found.values())
 
 
 def _command(alg: Any) -> str | None:

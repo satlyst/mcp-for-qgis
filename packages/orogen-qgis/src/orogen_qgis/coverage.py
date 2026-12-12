@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from orogen_protocol import Severity, ToolError, ToolResult
+from orogen_qgis import waiting
 
 #: CRS codes some services advertise that PROJ does not know, and what they mean.
 #: ISRIC documents EPSG:152160 as its pseudo-code for Homolosine (ESRI:54052).
@@ -217,7 +218,15 @@ def require_http(url: str) -> str:
 
 
 def fetch(url: str, *, timeout: float = _TIMEOUT) -> tuple[bytes, str]:
-    """GET an http(s) URL: (body, content type). Server exceptions become ToolErrors."""
+    """GET an http(s) URL: (body, content type). Server exceptions become ToolErrors.
+
+    In QGIS Desktop the request runs on a plain thread while the call waits in an event loop
+    (:func:`orogen_qgis.waiting.in_thread`), so a slow service does not freeze the window.
+    """
+    return waiting.in_thread("the download", lambda: _fetch_now(url, timeout), abandon=True)
+
+
+def _fetch_now(url: str, timeout: float) -> tuple[bytes, str]:
     from orogen_qgis.describe import redact
 
     require_http(url)

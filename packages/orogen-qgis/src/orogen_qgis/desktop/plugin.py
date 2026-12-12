@@ -44,7 +44,7 @@ class OrogenPlugin:
         except ImportError:  # Qt 6 moved QAction to QtGui
             from qgis.PyQt.QtGui import QAction  # type: ignore[no-redef, unused-ignore]
 
-        from orogen_qgis import runtime
+        from orogen_qgis import runtime, waiting
         from orogen_qgis.desktop.activity import UserActivity
         from orogen_qgis.desktop.live import LiveState
         from orogen_qgis.desktop.server import DesktopServer
@@ -70,6 +70,9 @@ class OrogenPlugin:
             activity=self.activity,
         )
         self.state.instance = self.server.instance_name
+        # Long work waits in an event loop instead of freezing the window (ADR-0027).
+        waiting.enable(abandoned=self.server.current_abandoned)
+        waiting.observe(self.server)
         self._make_dock()
         self.action = QAction("Orogen AI", self.iface.mainWindow())
         self.action.setCheckable(True)
@@ -98,7 +101,11 @@ class OrogenPlugin:
 
     def unload(self) -> None:
         """Undo everything initGui did."""
+        from orogen_qgis import waiting
+
+        waiting.disable()  # also cancels a call that is waiting
         if self.server is not None:
+            waiting.unobserve(self.server)
             self.server.stop()
         for signal in self._project_signals:
             with contextlib.suppress(TypeError, RuntimeError):

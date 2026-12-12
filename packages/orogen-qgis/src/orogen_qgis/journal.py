@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from orogen_protocol import ToolError, ToolSpec
-from orogen_qgis import policy
+from orogen_qgis import policy, waiting
 from orogen_qgis.compat import no_geometry_flag
 
 log = logging.getLogger(__name__)
@@ -642,6 +642,18 @@ _IDS_LOST = (
 )
 
 
+@dataclass
+class _Running:
+    """The call being recorded: where it started from."""
+
+    project: Any
+    before: ProjectState
+    buffers: dict[str, int]
+    recorder: Recorder
+    #: Waits in progress during which recording is stopped.
+    waits: int = 0
+
+
 class Journal:
     """Keeps the change entries of this host process."""
 
@@ -650,6 +662,7 @@ class Journal:
         self.entries: list[Entry] = []
         self._seq = 0
         self._recorder: Recorder | None = None
+        self._running: _Running | None = None
         self._reverting: list[str] = []
         #: Toolsets that only change what the user sees (map view, highlights, selection),
         #: not data: they pass through without a project snapshot (QGIS Desktop).
@@ -672,20 +685,21 @@ class Journal:
         if spec.qualified_name in PROJECT_REPLACERS:
             return self._replace_project(spec, arguments, call)
         project = QgsProject.instance()
-        before = capture(project)
-        buffers = _buffers(project)
         recorder = Recorder(project, self.fids)
+        running = _Running(project, capture(project), _buffers(project), recorder)
         self._recorder = recorder
+        self._running = running
         recorder.start()
         try:
             result = call()
         finally:
             recorder.stop()
             self._recorder = None
+            self._running = None
         reverting, self._reverting = self._reverting, []
         try:
-            return self._finish(spec, arguments, result, project, before, buffers, recorder,
-                                reverting)  # fmt: skip
+            return self._finish(spec, arguments, result, project, running.before,
+                                running.buffers, recorder, reverting)  # fmt: skip
         except Exception as exc:  # the call itself happened; never lose its result
             log.exception("change journal failed after %s", spec.qualified_name)
             result.setdefault("warnings", []).append({
@@ -694,6 +708,44 @@ class Journal:
                 f"{exc}), so changes_revert cannot undo them.",
             })  # fmt: skip
             return result
+
+    # While a call waits in an event loop (orogen_qgis.waiting) the user keeps working in
+    # QGIS. What they change meanwhile is theirs: it must not be logged as the agent's change,
+    # reverted with it, or rolled back when the call fails.
+
+    def wait_started(self, _wait: Any) -> None:
+        """A call starts waiting: stop recording, if the call has changed nothing so far."""
+        running = self._running
+        if running is None or running.waits:
+            if running is not None:
+                running.waits += 1
+            return
+        try:
+            untouched = (
+                not running.recorder.data
+                and _buffers(running.project) == running.buffers
+                and not diff(running.before, capture(running.project), running.recorder)
+            )
+        except Exception:  # cannot tell: keep recording, as before
+            log.exception("could not compare the project before a wait")
+            untouched = False
+        if untouched:
+            # (A call that did change something first keeps recording through its wait:
+            # the user's changes during it are then logged with the call's.)
+            running.recorder.stop()
+            running.waits = 1
+
+    def wait_finished(self, _wait: Any) -> None:
+        """The wait is over: the project as the user left it is the call's starting point."""
+        running = self._running
+        if running is None or not running.waits:
+            return
+        running.waits -= 1
+        if running.waits:
+            return
+        running.before = capture(running.project)
+        running.buffers = _buffers(running.project)
+        running.recorder.start()
 
     def _finish(  # noqa: PLR0917 - internal step of run
         self,
@@ -1771,6 +1823,7 @@ def _same_geometry(a: Any, b: Any) -> bool:
 # --------------------------------------------------------------------------- module state
 
 JOURNAL = Journal()
+waiting.observe(JOURNAL)
 
 
 def middleware(

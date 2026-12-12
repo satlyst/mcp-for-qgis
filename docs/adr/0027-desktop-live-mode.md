@@ -38,8 +38,15 @@ ADR-0012 fixed the boundary: the GPL host code may run in QGIS, the proprietary 
    The server attaches to the only live instance, or to the one named. Files of dead processes
    are removed, and unreachable ones are skipped. `orogen desktop list` shows the instances.
 3. **One call at a time.** Incoming frames are queued and handled one by one on the GUI thread.
-   A tool that waits in a nested event loop (an approval dialog, `ask.on_map`) therefore never
-   lets another call run underneath it.
+   A tool that waits in a nested event loop (an approval dialog, `ask.on_map`, a long run)
+   therefore never lets another call run underneath it. `tools.cancel` alone is handled at
+   once: it stops the call that is waiting, or takes a queued call out of the queue.
+
+   Long work does not freeze the window (amended 2026-12-12, see
+   [ADR-0009](0009-threading-and-long-running-jobs.md)): Processing runs, renders, file
+   writes, the 3D view and downloads run off the GUI thread while the call waits in an event
+   loop. If the user removes a layer in use or closes the project meanwhile, the call fails
+   with `layer_removed` or `project_closed`.
 4. **Live toolsets** add to every headless toolset:
    - `workspace`: `context`, `set_active_layer`, `notify`, `message_log`,
      `open_attribute_table`, `open_layout`, `screenshot`.
@@ -80,10 +87,12 @@ ADR-0012 fixed the boundary: the GPL host code may run in QGIS, the proprietary 
 8. **Panel.** The Orogen AI dock has:
    - status (instance, port, connected clients);
    - Start/Stop and Pause;
-   - the live activity of each call;
+   - the live activity of each call, and while a call waits for long work what it is
+     running, with **Cancel**;
    - the changes log with Revert;
    - settings;
-   - "Connect an AI client", which runs `orogen install --client X --desktop`.
+   - "Connect an AI client", which runs `orogen install --client X --desktop` as a
+     `QProcess`: the dialog shows its output and a Cancel button, and QGIS stays usable.
 9. **Processing jobs.** Jobs still run in headless workers when a QGIS Python is available, so
    the UI stays responsive.
    - Outputs are added to the user's project.
@@ -109,5 +118,7 @@ ADR-0012 fixed the boundary: the GPL host code may run in QGIS, the proprietary 
   - real QGIS Desktop under Xvfb with an MCP client over stdio.
 - Unload removes everything the plugin added: server, connection file, signal connections,
   highlights, panel, menu entry and Processing provider. Plugin Reloader works.
-- Not covered yet: screen-to-map for rotated maps, cancelling a running desktop call from the
-  client, and showing the AI client's own name in the panel (it shows the Orogen server's).
+- Not covered yet: screen-to-map for rotated maps, and showing the AI client's own name in
+  the panel (it shows the Orogen server's). A client can cancel a waiting desktop call
+  (`tools.cancel`, sent when the MCP request is cancelled or times out); a call that is
+  computing on the GUI thread (a layout export) cannot be interrupted.

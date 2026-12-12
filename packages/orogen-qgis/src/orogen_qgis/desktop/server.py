@@ -6,7 +6,10 @@ A ``QTcpServer`` on the GUI thread serves the Orogen Host Protocol on a loopback
 connection must start with ``host.hello`` and the per-launch token from the connection file
 (:mod:`orogen_protocol.discovery`). Calls are queued and run one at a time, on the GUI thread,
 where QGIS objects must be used. A tool that opens a nested event loop (an approval dialog, an
-"ask the user" wait) can therefore never let a second call slip in underneath it.
+"ask the user" wait, a long run waiting in :mod:`orogen_qgis.waiting`) can therefore never let
+a second call slip in underneath it: messages that arrive meanwhile stay in the queue. The
+one exception is ``tools.cancel``, which is handled at once: it stops the call that is
+waiting, or takes a call that has not started out of the queue.
 
 Around every tool call (``around_call``) the server:
 
@@ -35,7 +38,7 @@ from orogen_protocol import approval, discovery, framing, jsonrpc
 from orogen_protocol.dispatcher import HostDispatcher
 from orogen_protocol.errors import ErrorCode, ProtocolError
 from orogen_protocol.registry import ToolRegistry
-from orogen_qgis import policy
+from orogen_qgis import policy, waiting
 from orogen_qgis.compat import enum
 
 log = logging.getLogger(__name__)
@@ -57,7 +60,7 @@ class CallRecord:
     client: str
     started: float
     seconds: float = 0.0
-    status: str = "running"  # running | ok | error | refused
+    status: str = "running"  # running | ok | error | refused | cancelled
     message: str = ""
     warnings: list[str] = field(default_factory=list)
     change: str = ""
@@ -141,6 +144,8 @@ class DesktopServer(QObject):  # type: ignore[misc]  # PyQt base class
     """
 
     calls_changed = pyqtSignal(object)  # CallRecord
+    #: A call started or stopped waiting in an event loop (the panel shows it, with Cancel).
+    waiting_changed = pyqtSignal()
     clients_changed = pyqtSignal()
     state_changed = pyqtSignal()
 
@@ -177,6 +182,8 @@ class DesktopServer(QObject):  # type: ignore[misc]  # PyQt base class
         self._seq = 0
         self._numbers = 0
         self._current: Connection | None = None
+        #: True while tool code runs (not during approval): then the activity tracker is off.
+        self._in_tool = False
         self.error = ""
 
     # ------------------------------------------------------------------ lifecycle
@@ -199,7 +206,7 @@ class DesktopServer(QObject):  # type: ignore[misc]  # PyQt base class
     def host_info(self) -> dict[str, Any]:
         """``host.hello`` facts: the runtime's, plus live-mode capabilities."""
         return {**self._info, "mode": "desktop", "instance": self.instance_name,
-                "confirm": True, "live": True}  # fmt: skip
+                "confirm": True, "live": True, "cancel": True}  # fmt: skip
 
     def start(self) -> bool:
         """Listen and publish the connection file. Returns False (and sets ``error``) on failure."""
@@ -299,10 +306,67 @@ class DesktopServer(QObject):  # type: ignore[misc]  # PyQt base class
             if not frame.strip():
                 continue
             try:
-                self._queue.append((conn, framing.decode(frame)))
+                message = framing.decode(frame)
             except ProtocolError as exc:
                 conn.send(jsonrpc.error_response(None, exc.code, exc.message))
+                continue
+            if isinstance(message, dict) and message.get("method") == "tools.cancel":
+                self._cancel_requested(conn, message)  # not queued: it is about a queued call
+            else:
+                self._queue.append((conn, message))
         self._schedule()
+
+    def _cancel_requested(self, conn: Connection, message: dict[str, Any]) -> None:
+        """``tools.cancel`` from a client: stop its running call, or drop its queued one."""
+        params = message.get("params")
+        call_id = str(params.get("call_id")) if isinstance(params, dict) else ""
+        cancelled = False
+        if conn.authenticated and call_id:
+            if conn is self._current and conn.dispatcher.cancel(call_id):
+                waiting.cancel_active("the AI client cancelled the call")
+                cancelled = True
+            else:
+                cancelled = self._unqueue(conn, call_id)
+        if message.get("id") is not None:
+            conn.send(jsonrpc.response(message["id"], {"cancelled": cancelled}))
+
+    def _unqueue(self, conn: Connection, call_id: str) -> bool:
+        for item in list(self._queue):
+            owner, queued = item
+            params = queued.get("params") if isinstance(queued, dict) else None
+            if (owner is conn and isinstance(params, dict) and queued.get("method") == "tools.call"
+                    and str(params.get("call_id", queued.get("id"))) == call_id):  # fmt: skip
+                self._queue.remove(item)
+                if queued.get("id") is not None:
+                    conn.send(jsonrpc.response(queued["id"], _refusal(
+                        "cancelled", "The call was cancelled before it started.",
+                        "Nothing was run.")))  # fmt: skip
+                return True
+        return False
+
+    # ------------------------------------------------------------------ waiting calls
+
+    @property
+    def waiting_for(self) -> str:
+        """What the running call is waiting for in an event loop ("" when it is not)."""
+        wait = waiting.active()
+        return wait.label if wait is not None and self._busy else ""
+
+    def cancel_current(self, reason: str = "the user cancelled it in QGIS") -> bool:
+        """Cancel the call that is waiting (the panel's Cancel button). False if none is."""
+        return self._busy and waiting.cancel_active(reason)
+
+    def wait_started(self, _wait: Any) -> None:
+        """A call waits in an event loop: from here on, changes in QGIS are the user's."""
+        if self.activity is not None and self._in_tool:
+            self.activity.agent_running = False
+        self.waiting_changed.emit()
+
+    def wait_finished(self, _wait: Any) -> None:
+        """The wait is over: the tool goes on working."""
+        if self.activity is not None and self._in_tool and waiting.active() is None:
+            self.activity.agent_running = True
+        self.waiting_changed.emit()
 
     def _schedule(self) -> None:
         if self._queue and not self._busy:
@@ -356,7 +420,9 @@ class DesktopServer(QObject):  # type: ignore[misc]  # PyQt base class
         record.seconds = time.time() - record.started
         error = result.get("error") or {}
         if result.get("is_error"):
-            record.status = "refused" if error.get("code") in REFUSALS else "error"
+            code = error.get("code")
+            record.status = ("refused" if code in REFUSALS
+                             else "cancelled" if code == "cancelled" else "error")  # fmt: skip
             record.message = str(error.get("message", ""))
         else:
             record.status = "ok"
@@ -422,9 +488,11 @@ class DesktopServer(QObject):  # type: ignore[misc]  # PyQt base class
         policy.set_current(conn.policy() if conn is not None else self.base_policy())
         if self.activity is not None:
             self.activity.agent_running = True
+        self._in_tool = True
         try:
             return run()
         finally:
+            self._in_tool = False
             policy.set_current(before)
             if self.activity is not None:
                 self.activity.agent_running = False

@@ -17,10 +17,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from orogen_protocol import ToolError
+from orogen_qgis import waiting
 from orogen_qgis.refs import transform_box
 from orogen_qgis.scene3d import FOV_DEG
 
@@ -47,9 +49,9 @@ def layer_spec(layer: Any, folder: Path) -> dict[str, Any]:
         target = folder / f"layer{len(list(folder.glob('*.gpkg')))}.gpkg"
         options = QgsVectorFileWriter.SaveVectorOptions()
         options.driverName = "GPKG"
-        written = QgsVectorFileWriter.writeAsVectorFormatV3(
-            layer, str(target), layer.transformContext(), options
-        )
+        from orogen_qgis.export import write_vector
+
+        written = write_vector(layer, str(target), options, uses=[layer])
         if written[0] != QgsVectorFileWriter.WriterError.NoError:
             raise ToolError(f"Could not copy memory layer '{layer.name()}' for the 3D view: "
                             f"{written[1]}", code="io_error")  # fmt: skip
@@ -140,17 +142,22 @@ def python() -> str:
     return shutil.which("python3") or sys.executable
 
 
-def run(spec: dict[str, Any], folder: Path, timeout: float) -> float:
+def run(spec: dict[str, Any], folder: Path, timeout: float, layers: Iterable[Any] = ()) -> float:
     """Render ``spec`` in a child process; return the render time in seconds.
+
+    In QGIS Desktop the wait for the child keeps the window responsive
+    (:mod:`orogen_qgis.waiting`); cancelling it kills the child.
 
     Args:
         spec: The scene (see :mod:`orogen_qgis.scene3d`).
         folder: Scratch folder for the spec file.
         timeout: Seconds to wait; more than ``MAX_TIMEOUT`` is cut to it.
+        layers: The project layers in the scene (removing one while it renders fails the call).
 
     Raises:
         ToolError: ``invalid_arguments`` for a timeout that is not positive,
-            ``render_timeout``, or ``render_failed`` with the child's message.
+            ``render_timeout``, or ``render_failed`` with the child's message; in QGIS
+            Desktop also ``cancelled``, ``layer_removed`` or ``project_closed``.
     """
     if not timeout > 0:  # also refuses NaN
         raise ToolError("timeout must be a positive number of seconds.", code="invalid_arguments")
@@ -165,7 +172,13 @@ def run(spec: dict[str, Any], folder: Path, timeout: float) -> float:
         start_new_session=True,
     )  # fmt: skip
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        # communicate() only reads pipes: safe on a plain thread while the GUI thread waits.
+        stdout, stderr = waiting.in_thread(
+            "the 3D render",
+            lambda: proc.communicate(timeout=timeout),
+            layers=layers,
+            cancel=lambda: _signal_group(proc),
+        )
     except subprocess.TimeoutExpired as exc:
         _kill(proc)
         raise ToolError(
@@ -197,7 +210,8 @@ def run(spec: dict[str, Any], folder: Path, timeout: float) -> float:
     return float(report.get("seconds", 0.0))
 
 
-def _kill(proc: subprocess.Popen[str]) -> None:
+def _signal_group(proc: subprocess.Popen[str]) -> None:
+    """Kill the child and everything it started; does not wait."""
     import signal
 
     try:
@@ -207,6 +221,10 @@ def _kill(proc: subprocess.Popen[str]) -> None:
             proc.kill()
     except ProcessLookupError:
         pass
+
+
+def _kill(proc: subprocess.Popen[str]) -> None:
+    _signal_group(proc)
     proc.communicate()
 
 

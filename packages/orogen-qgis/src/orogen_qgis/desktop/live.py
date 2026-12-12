@@ -1183,6 +1183,8 @@ def _render_view(settings: Any, width: int, highlights: list[Any]) -> Any:
     from qgis.core import QgsMapRendererParallelJob
     from qgis.PyQt.QtCore import QSize
 
+    from orogen_qgis.toolsets.maps import wait_for_render
+
     rect = settings.visibleExtent()
     ratio = rect.height() / rect.width() if rect.width() > 0 else 0.75
     height = max(64, min(2048, round(width * ratio)))
@@ -1192,8 +1194,7 @@ def _render_view(settings: Any, width: int, highlights: list[Any]) -> Any:
     settings.setOutputSize(QSize(width, height))
     settings.setExtent(rect)
     job = QgsMapRendererParallelJob(settings)
-    job.start()
-    job.waitForFinished()
+    wait_for_render(job, settings)
     image = job.renderedImage()
     _paint_highlights(image, settings, highlights)
     return image

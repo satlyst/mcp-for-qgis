@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from orogen_protocol import Severity, ToolError, ToolResult
+from orogen_qgis import waiting
 from orogen_qgis.coverage import fetch, require_http
 
 CATALOGS = {
@@ -99,6 +100,11 @@ def provider(url: str) -> str:
 
 
 def _post(url: str, body: dict[str, Any]) -> dict[str, Any]:
+    # On a plain thread in QGIS Desktop, so a slow catalogue does not freeze the window.
+    return waiting.in_thread("the catalogue search", lambda: _post_now(url, body), abandon=True)
+
+
+def _post_now(url: str, body: dict[str, Any]) -> dict[str, Any]:
     data = json.dumps(body).encode()
     require_http(url)  # a "next" link comes from the server
     req = urllib.request.Request(  # noqa: S310 - http(s) catalogue URL
@@ -1023,7 +1029,10 @@ def _open(src: str) -> Any:
 
     gdal.UseExceptions()
     try:
-        return gdal.Open(src)
+        # GDAL releases Python's lock while it reads: in QGIS Desktop a remote file is opened
+        # and warped on a plain thread while the call waits in an event loop. The dataset
+        # is used by one thread at a time.
+        return waiting.in_thread("the scene download", lambda: gdal.Open(src))
     except RuntimeError as e:
         from orogen_qgis.describe import redact
 
@@ -1059,9 +1068,15 @@ def _warp(
             code="invalid_arguments",
             hint="Load the single bands instead, e.g. red, green and blue.",
         )
+    stop: list[bool] = []  # set when the wait is cancelled: GDAL then ends the warp
     try:
-        out = gdal.Warp(dst, ds, resampleAlg=alg, srcNodata=nodata, dstAlpha=True,
-                        **{**grid.warp_options(), **opts})  # fmt: skip
+        out = waiting.in_thread(
+            "the scene download",
+            lambda: gdal.Warp(dst, ds, resampleAlg=alg, srcNodata=nodata, dstAlpha=True,
+                              callback=lambda *_: 0 if stop else 1,
+                              **{**grid.warp_options(), **opts}),
+            cancel=lambda: stop.append(True),
+        )  # fmt: skip
     except RuntimeError as e:
         from orogen_qgis.describe import redact
 
