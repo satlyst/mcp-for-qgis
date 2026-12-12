@@ -74,12 +74,15 @@ class FeatureUpdate(TypedDict, total=False):
         fid: Feature id (as returned by layers_features).
         attributes: New field values by field name (others are kept).
         geometry: New geometry: WKT, EWKT or a GeoJSON geometry object. Omitted or null keeps
-            the current geometry (a geometry cannot be removed with this tool).
+            the current geometry.
+        remove_geometry: True leaves the feature without a geometry (not together with
+            ``geometry``).
     """
 
     fid: int
     attributes: dict[str, Any]
     geometry: str | dict[str, Any] | None
+    remove_geometry: bool
 
 
 @dataclass
@@ -801,6 +804,16 @@ class _GeometryReader:
         self._validate(geom, where)
         return geom
 
+    def removed(self, where: str) -> Any:
+        """The geometry of a feature that is to have none."""
+        from qgis.core import QgsGeometry
+
+        if not self.spatial:
+            raise ToolError(f"{where}: '{self.layer.name()}' has no geometry column.",
+                            code="invalid_arguments",
+                            hint="Leave remove_geometry out.")  # fmt: skip
+        return QgsGeometry()
+
     def finish(self) -> None:
         messages = {
             "null_geometry": "Added without a geometry",
@@ -988,16 +1001,25 @@ def _update_plan(  # noqa: PLR0917 - internal helper of features.update
             where = f"update {n}"
             if not isinstance(item, dict) or not isinstance(item.get("fid"), int):
                 raise ToolError(f"{where} needs an integer fid.", code="invalid_arguments")
-            unknown = set(item) - {"fid", "attributes", "geometry"}
+            unknown = set(item) - {"fid", "attributes", "geometry", "remove_geometry"}
             if unknown:
                 raise ToolError(f"{where} has unknown key(s) {sorted(unknown)}.",
                                 code="invalid_arguments")  # fmt: skip
+            remove = item.get("remove_geometry", False)
+            if not isinstance(remove, bool):
+                raise ToolError(f"{where}: remove_geometry must be true or false.",
+                                code="invalid_arguments")  # fmt: skip
+            if remove and item.get("geometry"):
+                raise ToolError(f"{where} gives a geometry and remove_geometry.",
+                                code="invalid_arguments", hint="Give one of them.")  # fmt: skip
             fid = item["fid"]
             if fid in wanted:
                 raise ToolError(f"Feature {fid} is listed twice.", code="invalid_arguments")
             where = f"feature {fid}"
             new_values = _values(layer, item.get("attributes") or {}, result, where, adding=False)
             geom = geoms.read(item["geometry"], where) if item.get("geometry") else None
+            if remove:
+                geom = geoms.removed(where)
             if not new_values and geom is None:
                 raise ToolError(f"{where}: nothing to change.", code="invalid_arguments")
             wanted[fid] = (new_values, geom)
@@ -1047,7 +1069,7 @@ def _describe_updates(
             row["attributes"] = {fields.at(i).name(): {"old": to_json(o), "new": to_json(n)}
                                  for i, (o, n) in values.items()}  # fmt: skip
         if geom is not None:
-            row["geometry"] = _short_wkt(geom)
+            row["geometry"] = None if geom.isNull() else _short_wkt(geom)
         out.append(row)
     return out
 
@@ -1132,7 +1154,10 @@ def _read_back(layer: Any, expected: dict[int, tuple[Any, dict[int, Any], Any]],
             if not _same(now, value) and not _close(now, value):
                 values_changed.append(f"feature {fid} {fields.at(index).name()}: sent "
                                       f"{to_json(value)!r}, stored {to_json(now)!r}")  # fmt: skip
-        if geom is not None and not geom.isNull() and not feat.geometry().equals(geom):
+        if geom is not None and geom.isNull():
+            if not feat.geometry().isNull():
+                geoms_changed.append(f"feature {fid}: the geometry was not removed")
+        elif geom is not None and not feat.geometry().equals(geom):
             distance = feat.geometry().hausdorffDistance(geom)
             if distance > 0:
                 geoms_changed.append(f"feature {fid}: moved up to {distance:.3g} "
@@ -1144,7 +1169,7 @@ def _read_back(layer: Any, expected: dict[int, tuple[Any, dict[int, Any], Any]],
     if geoms_changed:
         shown = "; ".join(geoms_changed[:EXAMPLES])
         result.warn("geometry_changed", "The data source stored some geometries differently "
-                    f"(precision): {shown}", Severity.WARNING)  # fmt: skip
+                    f"from what was sent: {shown}", Severity.WARNING)  # fmt: skip
 
 
 def _close(a: Any, b: Any) -> bool:

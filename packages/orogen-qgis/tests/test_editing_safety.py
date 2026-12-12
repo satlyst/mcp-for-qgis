@@ -716,3 +716,100 @@ def test_job_output_file_is_noted(
     assert plain["change"]["changes"] == ["own: layer added"]  # the user's file: not ours
     ok(registry, "changes.revert", change_id=added["id"], delete_files=True)
     assert not out.exists() and [lyr.name() for lyr in project.mapLayers().values()] == ["own"]
+
+
+def test_update_can_remove_a_geometry(project: Any, registry: Any, tmp_path: Path) -> None:
+    """Audit: a geometry could be replaced but never removed."""
+    layer = make_sites(registry, tmp_path)
+    ok(registry, "features.add", layer=layer, features=[
+        {"attributes": {"name": n, "h": i}, "geometry": f"POINT ({i} {i})"}
+        for i, n in enumerate("ab")
+    ])  # fmt: skip
+    both = [{"fid": 1, "geometry": "POINT (5 5)", "remove_geometry": True}]
+    assert err(registry, "features.update", layer=layer, updates=both)["code"] == \
+        "invalid_arguments"  # fmt: skip
+    done = ok(registry, "features.update", layer=layer,
+              updates=[{"fid": 1, "remove_geometry": True}])  # fmt: skip
+    assert done["data"]["changes"] == [{"fid": 1, "geometry": None}]
+    assert "geometry_changed" not in codes(done)
+    stored = {f.id(): f.geometry() for f in project.mapLayersByName(layer)[0].getFeatures()}
+    assert stored[1].isNull()
+    assert stored[2].asWkt() == "Point (1 1)"
+    # read from the file again, not from the layer's cache
+    from qgis.core import QgsVectorLayer
+
+    fresh = QgsVectorLayer(project.mapLayersByName(layer)[0].source(), "fresh", "ogr")
+    assert {f.id(): f.hasGeometry() for f in fresh.getFeatures()} == {1: False, 2: True}
+    # the change is in the log and can be undone
+    ok(registry, "changes.revert", change_id=last_change(registry)["id"])
+    again = {f.id(): f.geometry().asWkt() for f in fresh.getFeatures()}
+    assert again == {1: "Point (0 0)", 2: "Point (1 1)"}
+    # a table without geometry has none to remove
+    ok(registry, "layers.create", name="notes", geometry="none",
+       path=str(tmp_path / "notes.gpkg"), fields=[{"name": "t", "type": "string"}])  # fmt: skip
+    ok(registry, "features.add", layer="notes", features=[{"attributes": {"t": "x"}}])
+    bad = err(registry, "features.update", layer="notes",
+              updates=[{"fid": 1, "remove_geometry": True}])  # fmt: skip
+    assert bad["code"] == "invalid_arguments"
+
+
+def test_python_execute_guards_qt_classes(project: Any, registry: Any, tmp_path: Path,
+                                          host_policy: Any,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    """Audit: QFile, QDir and QProcess got past the guard (they work in C++)."""
+    from qgis.PyQt.QtCore import QFile
+
+    from orogen_qgis.toolsets.python import PythonToolset
+
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    outside = tmp_path / "keep.txt"
+    outside.write_text("keep")
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    host_policy.set_current(host_policy.HostPolicy(python=True, write_roots=(str(allowed),)))
+    registry.register(PythonToolset())
+    head = "from qgis.PyQt.QtCore import QFile, QDir, QProcess, QIODevice, QSaveFile\n"
+    head += "from qgis.PyQt.QtGui import QImage\n"
+    refused = {
+        "remove": f"QFile({str(outside)!r}).remove()",
+        "static remove": f"QFile.remove({str(outside)!r})",
+        "rename": f"QFile({str(outside)!r}).rename({str(allowed / 'moved.txt')!r})",
+        "copy out": f"QFile.copy({str(outside)!r}, {str(tmp_path / 'copy.txt')!r})",
+        "open": f"f = QFile({str(outside)!r}); f.open(QIODevice.OpenModeFlag.WriteOnly)",
+        "save file": f"f = QSaveFile({str(tmp_path / 's.txt')!r}); "
+                     "f.open(QIODevice.OpenModeFlag.WriteOnly)",
+        "mkdir": f"QDir({str(tmp_path)!r}).mkdir('made')",
+        "rmtree": f"QDir({str(tmp_path)!r}).removeRecursively()",
+        "image": f"QImage(2, 2, QImage.Format.Format_RGB32).save({str(tmp_path / 'i.png')!r})",
+    }  # fmt: skip
+    for what, code in refused.items():
+        message = err(registry, "python.execute", code=head + code)["message"]
+        assert "not allowed" in message, (what, message)
+    assert outside.read_text() == "keep"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["allowed", "keep.txt", "tmp"]
+    for code in ("QProcess.startDetached('true')", "QProcess().start('true')",
+                 "QProcess.execute('true')"):  # fmt: skip
+        assert "start processes" in err(registry, "python.execute", code=head + code)["message"]
+    # reading, and writing where the policy allows it, still work
+    read = (
+        f"f = QFile({str(outside)!r}); f.open(QIODevice.OpenModeFlag.ReadOnly); bytes(f.readAll())"
+    )
+    assert ok(registry, "python.execute", code=head + read)["data"]["result"] == "b'keep'"
+    write = (f"f = QFile({str(allowed / 'w.txt')!r}); f.open(QIODevice.OpenModeFlag.WriteOnly); "
+             "f.write(b'ok'); f.close()")  # fmt: skip
+    ok(registry, "python.execute", code=head + write)
+    assert (allowed / "w.txt").read_text() == "ok"
+    host_policy.set_current(host_policy.HostPolicy(python=True, network=False))
+    net = ("from qgis.PyQt.QtNetwork import QNetworkAccessManager, QNetworkRequest\n"
+           "from qgis.PyQt.QtCore import QUrl\n"
+           "QNetworkAccessManager().get(QNetworkRequest(QUrl('http://127.0.0.1:9/')))")  # fmt: skip
+    assert "Network" in err(registry, "python.execute", code=net)["message"]
+    blocking = ("from qgis.PyQt.QtNetwork import QNetworkRequest\n"
+                "from qgis.PyQt.QtCore import QUrl\n"
+                "request = QNetworkRequest(QUrl('http://127.0.0.1:9/'))\n"
+                "QgsBlockingNetworkRequest().get(request)")  # fmt: skip
+    assert "Network" in err(registry, "python.execute", code=blocking)["message"]
+    # outside a run the classes are untouched
+    assert QFile.remove(str(outside)) and not outside.exists()
+    assert type(vars(QFile)["remove"]).__name__ != "function"

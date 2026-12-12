@@ -19,6 +19,11 @@ def enum(owner: Any, scope: str, name: str) -> Any:
     return getattr(owner, name)
 
 
+def enum_int(value: Any) -> int:
+    """An enum or flag as a number: PyQt6 enums do not convert with ``int()``."""
+    return int(getattr(value, "value", value))
+
+
 def no_geometry_flag() -> Any:
     """The feature-request flag that skips geometries."""
     from qgis.core import Qgis, QgsFeatureRequest

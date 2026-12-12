@@ -223,10 +223,23 @@ class Processing(Toolset):
                 "ellipsoid": "EPSG:7030",
                 "portable": "MEMORY" not in parameters,
                 "reason": "INPUT is an in-memory layer" if "MEMORY" in parameters else None,
+                "token": "plan-" + uuid.uuid4().hex[:8] if "OUTPUT" in parameters else None,
             }
         )
         result.warn("distance_in_degrees", "Planned in degrees.", Severity.CRITICAL)
         return result
+
+    @tool(destructive=False)
+    def finish(self, token: str, *, job_id: str | None = None) -> dict[str, Any]:
+        """Log a finished plan's files.
+
+        Args:
+            token: Plan token.
+            job_id: Job id.
+        """
+        if not token.startswith("plan-"):
+            raise ToolError("No plan with this token.", code="not_found")
+        return {"files": [], "job_id": job_id}
 
     @tool(destructive=False)
     def run(

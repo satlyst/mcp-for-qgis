@@ -36,6 +36,7 @@ from orogen.hosts import ProgressCallback
 from orogen.policy import Policy
 from orogen.results import error_result, render_text, to_call_result
 from orogen.skills import Skill
+from orogen_protocol.approval import changes_something
 from orogen_protocol.validation import validate
 
 log = logging.getLogger(__name__)
@@ -58,10 +59,10 @@ DEFAULT_DIRECT = (
 
 INSTRUCTIONS = """\
 Orogen drives QGIS for real GIS work: data, analysis, checked results, maps.
-1. Whole job (watershed, map layout, preparing data)? list_skills, then get_skill(name).
+1. Whole job (watershed, map layout)? list_skills, then get_skill(name).
    get_skill("tool-guide") says which tool fits what.
 2. Find tools: search_tools or list_toolsets. describe_tools before a tool's first use.
-   Run with call_tool (or directly if listed).
+   Run with read_tool (read-only) or call_tool, or directly if listed.
 3. Read WARNINGS at the top of every result. "critical" means the result is probably wrong
    (degrees used as metres): fix the cause, do not report it. PARTIAL / CUT = not the whole.
 4. Never assume metres: results state units, CRS and ellipsoid. EPSG:4326 is [longitude,
@@ -69,7 +70,7 @@ Orogen drives QGIS for real GIS work: data, analysis, checked results, maps.
 5. Paths are absolute. Tools refuse to overwrite files or drop unsaved work unless told to.
 6. Analysis: processing_search -> processing_describe -> processing_run (layers by name,
    options by label). If it returns a job: jobs_status(job_id, wait=60) until done. Check
-   the measured outputs.
+   the outputs.
 7. Read data, do not guess: layers_features, layers_field_stats, raster_sample,
    expressions_aggregate. Look at results with map_render before a map-based conclusion.
 8. Changes are logged: changes_list, changes_revert. Safety refusals (tool_blocked,
@@ -156,9 +157,27 @@ META_TOOLS: tuple[types.Tool, ...] = (
         annotations=_annotations(True, False, True, False, "Describe tools"),
     ),
     types.Tool(
+        name="read_tool",
+        description="Run an Orogen tool that only reads (marked read-only by search_tools and "
+        "describe_tools), by name with its arguments object. It refuses any call that would "
+        "change the project, data or files, so it is safe to allow without asking. A read-only "
+        "tool given 'path' writes a file: run that with call_tool.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Tool name, e.g. layers.features"},
+                "arguments": {"type": "object", "default": {}},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        annotations=_annotations(True, False, True, False, "Run a read-only tool"),
+    ),
+    types.Tool(
         name="call_tool",
-        description="Run any Orogen tool by name with its arguments object. Use describe_tools "
-        "first to get the schema. Check the tool's annotations: some change data.",
+        description="Run any Orogen tool by name with its arguments object, including tools that "
+        "change or delete data. Use describe_tools first to get the schema. For tools that only "
+        "read, prefer read_tool.",
         input_schema={
             "type": "object",
             "properties": {
@@ -477,15 +496,30 @@ async def _call_meta(
     progress: ProgressCallback | None = None,
     check: CallCheck | None = None,
 ) -> types.CallToolResult:
-    if name == "call_tool":
+    if name in {"call_tool", "read_tool"}:
         tool_name = args.get("name")
         arguments = args.get("arguments") or {}
         if not isinstance(tool_name, str) or not isinstance(arguments, dict):
             return to_call_result(
                 error_result(
-                    "invalid_arguments", "call_tool needs 'name' (string) and 'arguments' (object)."
+                    "invalid_arguments", f"{name} needs 'name' (string) and 'arguments' (object)."
                 )
             )
+        if name == "read_tool":
+            # A client's "always allow" on call_tool covered every tool. read_tool is the one
+            # that is safe to allow for good: it never runs a call that changes something.
+            if not len(app.catalog):
+                await app.call("project.info", {})  # triggers a (re)start attempt
+            spec = app.catalog.get(tool_name)
+            if spec is not None and changes_something(spec, arguments):
+                return to_call_result(
+                    error_result(
+                        "not_read_only",
+                        f"read_tool runs calls that only read; this call of "
+                        f"{spec.qualified_name} changes the project, data or files.",
+                        "Run it with call_tool.",
+                    )
+                )
         return to_call_result(await app.call(tool_name, arguments, progress=progress, check=check))
 
     if not len(app.catalog):
@@ -565,6 +599,7 @@ def _describe(spec: Any, *, output: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = {
         "name": spec.qualified_name,
         "mcp_name": mcp_name(spec.qualified_name),
+        "run_with": "read_tool" if spec.read_only else "call_tool",
         "description": spec.description,
         "input_schema": spec.input_schema,
         "annotations": {

@@ -263,13 +263,17 @@ async def test_job_reports_the_interactive_hosts_change_not_the_workers(tmp_path
     try:
         res = await application.call("processing.run", run_args(tmp_path, SECONDS=0))
         assert res["is_error"] is False, res
-        assert res["change"]["changes"] == ["host: layers.add"]  # recorded where the layer is
-        assert res["data"]["outputs"][0]["change_id"] == res["change"]["id"]
+        # recorded where the layer is; the files not added as layers are logged after it
+        assert res["change"]["changes"] == ["c1: host: layers.add", "c2: host: processing.finish"]
+        assert res["change"]["id"] == "c1" == res["data"]["outputs"][0]["change_id"]
         no_add = await application.call(
             "processing.run", {**run_args(tmp_path, SECONDS=0), "add_to_project": False,
                                "overwrite": True}
         )  # fmt: skip
-        assert no_add["is_error"] is False and "change" not in no_add  # nothing to revert here
+        # audit 2026-12-12: a run that only wrote files left no trace in the user's log
+        assert no_add["is_error"] is False
+        assert no_add["change"] == {"id": "c3", "revertable": True,
+                                    "changes": ["host: processing.finish"]}  # fmt: skip
     finally:
         await application.close()
 

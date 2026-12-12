@@ -17,6 +17,7 @@ from orogen_qgis.attributes import (
     field_statistics,
     read_features,
 )
+from orogen_qgis.compat import enum_int
 from orogen_qgis.delimited import is_delimited, plan_delimited
 from orogen_qgis.describe import LayerInfo, describe_layer, layer_kind, redact
 from orogen_qgis.export import ExportResult, export_layer
@@ -832,7 +833,7 @@ def _finish_point_cloud(layer: Any, *, index_file: str | None, source: str, path
 
     existed = bool(index_file and Path(index_file).exists())
     wait_point_cloud(layer, wait_s)
-    if int(layer.dataProvider().indexingState()) == 0 and index_file:
+    if enum_int(layer.dataProvider().indexingState()) == 0 and index_file:
         raise ToolError(
             f"QGIS could not index '{path_part}' (it writes {index_file}).",
             code="index_failed",

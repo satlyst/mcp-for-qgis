@@ -120,3 +120,21 @@ differ in whether they can show an approval dialog (§3).
   - Persist the journal with the project.
   - Ask-mode approvals per argument pattern (for example, "allow deletes on layer X").
   - Run Python in a separate, resource-limited process when untrusted code matters.
+
+## Amendment 2026-12-12 (second audit pass)
+
+- **Qt classes in `python.execute`.** Python's audit hook does not see work Qt does in C++.
+  While guarded code runs, the Python entry points of `QFile`, `QSaveFile`, `QDir`,
+  `QProcess`, `QDesktopServices`, image `save`, `QNetworkAccessManager`,
+  `QgsBlockingNetworkRequest` and sockets are wrapped and follow the same rules as the hook
+  (`orogen_qgis.qtguard`). They are restored afterwards, and other threads and QGIS's own C++
+  code are not affected. Still not seen: files written by GDAL and by QGIS classes
+  (`QgsVectorFileWriter`, `QgsFileDownloader`). It stays a guard rail, not a boundary.
+- **Files written by background jobs.** `processing.plan` remembers the output files it
+  planned under a token. When an output is added as a layer, its file is logged with that
+  layer; the job engine then calls `processing.finish(token)`, which logs the remaining files
+  (a run with `add_to_project=false`). Only files of a plan made in this session can be
+  logged, so the tool cannot be used to make `changes.revert(delete_files=true)` delete
+  other files.
+- **Removing a geometry.** `features.update` accepts `remove_geometry: true`; the change is
+  logged and reverts like any geometry change (two missing geometries count as equal).
