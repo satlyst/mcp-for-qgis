@@ -18,6 +18,7 @@ from typing import Any
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.journal import THEME_PIN_PREFIX
+from orogen_qgis.refs import read_rectangle
 from orogen_qgis.toolsets.layers import resolve_layer
 
 #: Styles pinned for a theme; the change journal keeps them with the theme (journal.capture).
@@ -402,22 +403,12 @@ def _extent_and_crs(extent: dict[str, Any] | str) -> tuple[Any, Any]:
     if isinstance(extent, str):
         layer = resolve_layer(extent)
         return QgsRectangle(layer.extent()), layer.crs()
-    try:
-        rect = QgsRectangle(
-            float(extent["xmin"]),
-            float(extent["ymin"]),
-            float(extent["xmax"]),
-            float(extent["ymax"]),
-        )
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ToolError(
-            "extent needs numeric xmin, ymin, xmax and ymax.", code="invalid_arguments"
-        ) from exc
+    rect, given = read_rectangle(extent)
     if rect.isEmpty():
         raise ToolError(
             "The extent is empty (xmax <= xmin or ymax <= ymin).", code="invalid_arguments"
         )
-    crs = parse_crs(str(extent["crs"])) if extent.get("crs") else QgsProject.instance().crs()
+    crs = parse_crs(given) if given else QgsProject.instance().crs()
     if not crs.isValid():
         raise ToolError("Give the extent's crs (the project has none).", code="invalid_arguments")
     return rect, crs

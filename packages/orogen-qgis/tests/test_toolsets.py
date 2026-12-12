@@ -7,6 +7,8 @@ from typing import Any
 
 import pytest
 
+from orogen_protocol import ToolError
+
 pytestmark = pytest.mark.qgis
 
 
@@ -223,3 +225,35 @@ def test_tools_do_not_end_the_users_edit_session_on_a_protected_layer(
     finally:
         layer.rollBack()
         policy.set_current(before)
+
+
+def test_every_tool_reads_an_extent_the_same_way(registry: Any, project: Any) -> None:
+    """Audit 2026-12-12: five readers, five sets of checks (NaN, swapped corners, KeyError)."""
+    from orogen_qgis.processing_params import extent_value
+    from orogen_qgis.refs import read_box
+
+    good = {"xmin": 78, "ymin": 30, "xmax": 79, "ymax": 31, "crs": "EPSG:4326"}
+    assert read_box(good) == (78.0, 30.0, 79.0, 31.0, "EPSG:4326")
+    assert extent_value(good) == "78.0,79.0,30.0,31.0 [EPSG:4326]"  # QGIS order
+    bad = [
+        {**good, "xmin": 80},  # minimum above maximum
+        {k: v for k, v in good.items() if k != "ymax"},
+        {**good, "xmax": float("nan")},
+        {**good, "xmax": "east"},
+        {**good, "west": 1},
+        [78, 30, 79, 31],
+    ]
+    ok(registry.call("project.set_crs", {"crs": "EPSG:4326"}))
+    for extent in bad:
+        with pytest.raises(ToolError) as caught:
+            extent_value(extent) if isinstance(extent, dict) else read_box(extent)
+        assert caught.value.code == "invalid_arguments"
+        if not isinstance(extent, dict):
+            continue
+        for tool, args in (
+            ("map.render", {"extent": extent}),
+            ("bookmarks.add", {"name": "b", "extent": extent}),
+            ("crs.suggest_projected", {"extent": extent}),
+        ):
+            res = registry.call(tool, args)
+            assert res["is_error"] and res["error"]["code"] == "invalid_arguments", (tool, res)

@@ -17,6 +17,7 @@ from typing import Any, Literal
 from orogen_protocol import Image, Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.compat import enum
 from orogen_qgis.paths import guard_write, writable_target
+from orogen_qgis.refs import read_rectangle
 
 Page = Literal["A4", "A3", "A2", "A1", "A0", "Letter", "Legal", "Tabloid"]
 Orientation = Literal["landscape", "portrait"]
@@ -713,13 +714,8 @@ def _extent(extent: dict[str, Any] | str | None, layers: list[Any], crs: Any) ->
         rect = QgsCoordinateTransform(lyr.crs(), crs, project).transformBoundingBox(lyr.extent())
         rect = rect.buffered(max(rect.width(), rect.height()) * FRAME_PAD)  # nothing on the frame
     elif isinstance(extent, dict):
-        try:
-            rect = QgsRectangle(float(extent["xmin"]), float(extent["ymin"]),
-                                float(extent["xmax"]), float(extent["ymax"]))  # fmt: skip
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ToolError("extent needs numeric xmin, ymin, xmax and ymax.",
-                            code="invalid_arguments") from exc  # fmt: skip
-        src = parse_crs(str(extent["crs"])) if extent.get("crs") else crs
+        rect, given = read_rectangle(extent)
+        src = parse_crs(given) if given else crs
         if src != crs:
             rect = QgsCoordinateTransform(src, crs, project).transformBoundingBox(rect)
     else:

@@ -10,6 +10,7 @@ from typing import Any
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.describe import CrsInfo, crs_info
+from orogen_qgis.refs import read_rectangle
 from orogen_qgis.toolsets.project import parse_crs
 
 #: Most points transformed in one call.
@@ -274,7 +275,6 @@ def _lonlat_box(
         QgsCoordinateReferenceSystem,
         QgsCoordinateTransform,
         QgsProject,
-        QgsRectangle,
     )
 
     wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
@@ -286,16 +286,8 @@ def _lonlat_box(
             )
         return point[0], point[1], point[0], point[1]
     if extent is not None:
-        try:
-            rect = QgsRectangle(
-                float(extent["xmin"]), float(extent["ymin"]),
-                float(extent["xmax"]), float(extent["ymax"]),
-            )  # fmt: skip
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ToolError(
-                "extent needs numeric xmin, ymin, xmax and ymax.", code="invalid_arguments"
-            ) from exc
-        src = parse_crs(str(extent.get("crs") or "EPSG:4326"))
+        rect, given = read_rectangle(extent)
+        src = parse_crs(given or "EPSG:4326")
     else:
         from orogen_qgis.toolsets.layers import resolve_layer
 
