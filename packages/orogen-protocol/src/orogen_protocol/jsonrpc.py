@@ -10,6 +10,9 @@ Methods (server → host):
 ``host.shutdown``         Ask the host to exit cleanly → ``{}``
 ``tools.list``            → ``{toolsets: [...]}`` (names, descriptions, schemas)
 ``tools.call``            ``{name, arguments, call_id?}`` → tool result
+``tools.cancel``          ``{call_id}`` → ``{cancelled}``; asks a running call to stop.
+                          Only hosts that read messages during a call act on it in time
+                          (they say ``cancel: true`` in their host info).
 ========================  ===========================================================
 
 Notifications (host → server) are reserved for progress, logs and catalogue changes.

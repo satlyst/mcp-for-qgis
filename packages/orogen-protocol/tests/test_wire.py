@@ -222,3 +222,38 @@ def test_around_call_can_refuse_or_decorate() -> None:
     )
     assert refused is not None and refused["result"]["error"]["code"] == "not_approved"
     assert seen[1][2]["confirm"] == {"reason": "ask"}
+
+
+def test_a_running_call_can_be_cancelled() -> None:
+    """``tools.cancel`` reaches a call that is running: a host that handles messages while
+    a tool waits (QGIS Desktop) gets it in the middle of the call."""
+    holder: dict[str, HostDispatcher] = {}
+    seen: dict[str, object] = {}
+
+    class Slow(Toolset):
+        name = "slow"
+        description = "Slow."
+
+        @tool(read_only=True)
+        def work(self, ctx: CallContext) -> dict[str, bool]:
+            """Wait, as a long tool would.
+
+            Args:
+                ctx: The call.
+            """
+            before = ctx.cancelled
+            cancel = jsonrpc.request(9, "tools.cancel", {"call_id": ctx.call_id})
+            seen["reply"] = holder["d"].handle(cancel)  # arrives while this call runs
+            return {"before": before, "after": ctx.cancelled}
+
+    reg = ToolRegistry()
+    reg.register(Slow())
+    d = holder["d"] = HostDispatcher(reg, {})
+    call = jsonrpc.request(1, "tools.call", {"name": "slow.work", "call_id": "c1"})
+    reply = d.handle(call)
+    assert reply is not None and reply["result"]["data"] == {"before": False, "after": True}
+    assert seen["reply"] == jsonrpc.response(9, {"cancelled": True})
+    # Not running (finished, or never started): nothing to cancel.
+    late = d.handle(jsonrpc.request(2, "tools.cancel", {"call_id": "c1"}))
+    assert late == jsonrpc.response(2, {"cancelled": False})
+    assert d.cancel("unknown") is False
