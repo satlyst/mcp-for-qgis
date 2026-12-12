@@ -876,13 +876,18 @@ def _units(
     if known is None:
         return
     if coverage.lower().endswith("_uncertainty"):
-        # Not the property itself: its factor and units do not apply, and the layer's own
-        # convention is not established here, so nothing is converted or labelled.
+        # Not the property itself: its factor and units do not apply. ISRIC's FAQ (read
+        # 2026-12-12) defines the layer shown on soilgrids.org as (Q0.95 - Q0.05) / Q0.50,
+        # multiplied by 10 to store integers; it does not say that the served files use the
+        # same factor, so nothing is converted or labelled.
         result.warn(
             "units_uncertain",
             f"{coverage} is an uncertainty layer, not {prop} itself: the values are as stored "
-            f"and were not divided by {prop}'s factor ({factor_of(prop)}). Check the SoilGrids "
-            "documentation for what they measure before using them.",
+            f"and were not divided by {prop}'s factor ({factor_of(prop)}). ISRIC defines the "
+            "uncertainty as the 90% prediction interval width over the median, (Q0.95 - Q0.05) "
+            "/ Q0.50, a ratio without units, shown on soilgrids.org multiplied by 10. Whether "
+            "this file is multiplied by 10 too is not documented: compare a few cells with "
+            "the Q0.05, Q0.50 and Q0.95 layers before using the numbers.",
             Severity.WARNING,
         )
         return
