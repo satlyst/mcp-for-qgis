@@ -7,6 +7,10 @@ different selection, edits, another map view. :class:`UserActivity` listens to Q
 while no agent call runs, and coalesces them into short notes, one per subject, keeping the
 latest state ("selected 12 features in 'parcels'", not twelve selection events). The server
 attaches the notes to the agent's next result and clears them.
+
+Edits are only marked when they happen and counted when the notes are read: QGIS reports every
+changed value, and counting the edit buffer each time made a field calculation over thousands
+of features take minutes.
 """
 
 from __future__ import annotations
@@ -36,6 +40,8 @@ class UserActivity:
         self._last_key = ""
         self._connections: list[tuple[Any, Any, Any]] = []
         self._layer_connections: dict[str, list[tuple[Any, Any]]] = {}
+        #: Layers the user edited since the notes were last read: id -> (layer, time).
+        self._edited: dict[str, tuple[Any, float]] = {}
 
     # ------------------------------------------------------------------ notes
 
@@ -43,24 +49,47 @@ class UserActivity:
         """Record (or replace) the note for ``key`` unless the agent is running."""
         if self.agent_running:
             return
+        self._record(key, text, time.time())
+
+    def _record(self, key: str, text: str, when: float) -> None:
         self._notes.pop(key, None)
         self._notes[key] = text
         while len(self._notes) > MAX_NOTES:
             self._notes.popitem(last=False)
         if self.history and key == self._last_key:
             self.history.pop()  # the same subject again (panning): keep only the latest
-        self.history.append((time.time(), text))
+        self.history.append((when, text))
         self._last_key = key
 
     def take(self) -> list[str]:
         """The notes since the last call (oldest first); clears them."""
+        self._count_edits()
         notes = list(self._notes.values())
         self._notes.clear()
         return notes
 
     def pending(self) -> list[str]:
         """The notes since the last call, without clearing them."""
+        self._count_edits()
         return list(self._notes.values())
+
+    def _count_edits(self, only: str | None = None) -> None:
+        """Turn the layers marked as edited into notes (all of them, or the layer ``only``)."""
+        for layer_id in [only] if only is not None else list(self._edited):
+            entry = self._edited.pop(layer_id, None)
+            if entry is None:
+                continue
+            layer, when = entry
+            with contextlib.suppress(RuntimeError):  # the layer was deleted meanwhile
+                buffer = layer.editBuffer()
+                if buffer is None:
+                    continue
+                added = len(buffer.addedFeatures())
+                changed = len(buffer.changedAttributeValues()) + len(buffer.changedGeometries())
+                deleted = len(buffer.deletedFeatureIds())
+                self._record(f"edit:{layer_id}", f"has unsaved edits in '{layer.name()}' "
+                             f"({added} added, {changed} changed, {deleted} deleted)",
+                             when)  # fmt: skip
 
     # ------------------------------------------------------------------ signals
 
@@ -113,19 +142,16 @@ class UserActivity:
             self.note(f"edit:{layer_id}", f"started editing '{name()}'")
 
         def edited(*_: Any) -> None:
-            buffer = layer.editBuffer()
-            if buffer is None:
-                return
-            added = len(buffer.addedFeatures())
-            changed = len(buffer.changedAttributeValues()) + len(buffer.changedGeometries())
-            deleted = len(buffer.deletedFeatureIds())
-            self.note(f"edit:{layer_id}", f"has unsaved edits in '{name()}' ({added} added, "
-                      f"{changed} changed, {deleted} deleted)")  # fmt: skip
+            # Runs for every changed value: only mark the layer (see the module docstring).
+            if not self.agent_running:
+                self._edited[layer_id] = (layer, time.time())
 
         def saved(*_: Any) -> None:
+            self._edited.pop(layer_id, None)  # nothing unsaved is left to count
             self.note(f"edit:{layer_id}", f"saved edits to '{name()}'")
 
         def rolled(*_: Any) -> None:
+            self._edited.pop(layer_id, None)
             self.note(f"edit:{layer_id}", f"discarded edits in '{name()}'")
 
         def styled(*_: Any) -> None:
@@ -145,6 +171,7 @@ class UserActivity:
         self._layer_connections[layer_id] = pairs
 
     def _unwatch(self, layer_id: str) -> None:
+        self._count_edits(layer_id)  # while the layer can still be asked
         for signal, slot in self._layer_connections.pop(layer_id, []):
             with contextlib.suppress(TypeError, RuntimeError):
                 signal.disconnect(slot)
