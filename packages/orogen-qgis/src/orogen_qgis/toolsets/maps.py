@@ -26,6 +26,10 @@ MAX_SIDE = 4096
 MODEL_SIDE = 1568
 #: Distinct colours below which a render is reported as (nearly) blank.
 BLANK_SAMPLE = 64
+#: Dots per inch a render accepts (0 draws nothing, a negative value gives a negative scale).
+DPI_RANGE = (10, 2400)
+#: Space around an extent worked out from layers (fraction of the longer side).
+EXTENT_PAD = 0.03
 
 
 @dataclass
@@ -140,7 +144,8 @@ class MapToolset(Toolset):
             width: Image width in pixels (16 to 4096).
             height: Image height in pixels. Default: follows the extent's shape.
             background: Background colour (#rrggbb, or "transparent").
-            dpi: Dots per inch, used for the reported scale.
+            dpi: Dots per inch (10 to 2400): sets the reported scale and the size of symbols
+                and text, which are in millimetres.
             image_format: png (sharp, larger) or jpeg (smaller, for imagery).
             path: Also save the full-size image here (absolute .png/.jpg path).
             overwrite: Allow replacing an existing file at ``path``.
@@ -162,6 +167,10 @@ class MapToolset(Toolset):
                 "There is nothing to render: no layers were given and none are visible.",
                 code="invalid_arguments",
                 hint="Add a layer with layers.add, or pass layers=[...].",
+            )
+        if not DPI_RANGE[0] <= dpi <= DPI_RANGE[1]:
+            raise ToolError(
+                f"dpi must be {DPI_RANGE[0]} to {DPI_RANGE[1]}.", code="invalid_arguments"
             )
         dest = _map_crs(crs, project, targets)
         rect = _extent(extent, dest, targets, project)
@@ -442,8 +451,15 @@ def _transform(rect: Any, src: Any, dest: Any, project: Any) -> Any:
 
 
 def _extent(extent: Any, dest: Any, layers: list[Any], project: Any) -> Any:
+    """The extent to show, in ``dest``.
+
+    A box or a bookmark is shown exactly as given. An extent taken from layers gets a little
+    space around it, so features on the edge are not cut. A dimension of zero size (a point,
+    a straight horizontal or vertical line) is always given room: it cannot be drawn otherwise.
+    """
     from qgis.core import QgsRectangle
 
+    exact = True
     if isinstance(extent, dict):
         try:
             rect = QgsRectangle(
@@ -462,11 +478,13 @@ def _extent(extent: Any, dest: Any, layers: list[Any], project: Any) -> Any:
         from orogen_qgis.toolsets.views import named_extent
 
         rect = named_extent(extent, dest)  # a layer or a bookmark
+        exact = not _is_layer(extent)
     else:
+        exact = False
         rect = QgsRectangle()
         for layer in layers:
             part = _transform(layer.extent(), layer.crs(), dest, project)
-            if not part.isEmpty() or part.width() > 0 or part.height() > 0:
+            if not part.isNull():  # a single point has an extent too (of no size)
                 if rect.isNull():
                     rect = QgsRectangle(part)
                 else:
@@ -480,12 +498,27 @@ def _extent(extent: Any, dest: Any, layers: list[Any], project: Any) -> Any:
             code="invalid_arguments",
             hint="Pass extent explicitly.",
         )
-    if rect.width() == 0 or rect.height() == 0:  # a single point: show some space around it
-        pad = max(rect.width(), rect.height(), 1.0 if not dest.isGeographic() else 0.001) or 1
-        rect.grow(pad * 50 if not dest.isGeographic() else pad)
-    else:
-        rect.grow(max(rect.width(), rect.height()) * 0.03)
+    width, height = rect.width(), rect.height()
+    pad = max(width, height) * EXTENT_PAD
+    if width == 0 and height == 0:  # a single point: show some space around it
+        rect.grow(0.001 if dest.isGeographic() else 50.0)
+    elif not exact:
+        rect.grow(pad)
+    elif width == 0:  # a vertical line: room across it only, the length stays as asked
+        rect.setXMinimum(rect.xMinimum() - pad)
+        rect.setXMaximum(rect.xMaximum() + pad)
+    elif height == 0:
+        rect.setYMinimum(rect.yMinimum() - pad)
+        rect.setYMaximum(rect.yMaximum() + pad)
     return rect
+
+
+def _is_layer(name: str) -> bool:
+    try:
+        resolve_layer(name)
+    except ToolError:
+        return False
+    return True
 
 
 def _settings(
@@ -518,7 +551,24 @@ def _settings(
             code="invalid_arguments",
         )
     settings.setBackgroundColor(color)
+    set_expression_context(settings, project)
     return settings
+
+
+def set_expression_context(settings: Any, project: Any) -> None:
+    """Give a render the variables the map canvas has: global, project and map settings.
+
+    Without them ``@map_scale``, ``@project_crs`` and the user's project variables are NULL, so
+    a rule filter or data-defined property that uses one draws nothing. Call it after the
+    extent, size and CRS are set (the map variables are read from them).
+    """
+    from qgis.core import QgsExpressionContext, QgsExpressionContextUtils
+
+    context = QgsExpressionContext()
+    context.appendScope(QgsExpressionContextUtils.globalScope())
+    context.appendScope(QgsExpressionContextUtils.projectScope(project))
+    context.appendScope(QgsExpressionContextUtils.mapSettingsScope(settings))
+    settings.setExpressionContext(context)
 
 
 def _draw(settings: Any) -> tuple[Any, list[str]]:
@@ -537,6 +587,16 @@ def _drawn_layers(layers: list[Any], settings: Any, result: ToolResult[Any]) -> 
     visible = settings.visibleExtent()
     drawn = []
     for layer in layers:
+        if not layer.isValid():
+            result.warn(
+                "invalid_layer",
+                f"'{layer.name()}' is invalid (QGIS cannot read its data source), so it is not "
+                "drawn.",
+                Severity.WARNING,
+                layer=layer.name(),
+            )
+            drawn.append(RenderedLayer(layer.id(), layer.name(), layer_kind(layer), False))
+            continue
         rect = settings.layerExtentToOutputExtent(layer, layer.extent())
         inside = rect.intersects(visible) if not rect.isNull() else False
         if not inside:
