@@ -33,6 +33,9 @@ desk: look first, agree on what to change, change it, show it.
   (`native:extractbyexpression` with `$id IN (...)`), then use that output.
 - The user may have to approve destructive actions in QGIS. `not_approved` or
   `paused_by_user`: stop and ask in the chat. Do not retry.
+- The user keeps working in QGIS while a long call runs. `cancelled`: they stopped it; ask
+  before repeating it. `layer_removed` or `project_closed`: the project changed under the
+  call; look again (`workspace_context`) before going on.
 - Do not save the project, close layers or move the view repeatedly unless asked.
 
 ## 4. Show the result

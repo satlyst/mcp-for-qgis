@@ -11,6 +11,7 @@ does: NDJSON over 127.0.0.1 after a token handshake.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import socket
@@ -47,7 +48,10 @@ class Harness:
             "HARNESS_CONTROL": str(self.control_path),
             "HARNESS_SETTINGS": json.dumps(settings or {}),
             "PYTHONNOUSERSITE": "1",
-            "QT_QPA_PLATFORM": "offscreen",
+            # Offscreen by default. HARNESS_QPA=xcb with DISPLAY set (an Xvfb) runs the same
+            # tests in a real X window. No session manager: Qt would wait for it at start.
+            "QT_QPA_PLATFORM": os.environ.get("HARNESS_QPA", "offscreen"),
+            "SESSION_MANAGER": "",
             # Its own temp folder (always writable by policy), so other paths can be refused.
             "TMPDIR": str(root / "tmp"),
             **(env or {}),
@@ -149,6 +153,9 @@ class Client:
         return result
 
     def close(self) -> None:
+        with contextlib.suppress(OSError):
+            # The file object would keep the connection open: end it for the peer now.
+            self.sock.shutdown(socket.SHUT_RDWR)
         self.sock.close()
 
 
@@ -724,3 +731,352 @@ def test_removing_the_layer_ends_a_feature_request(harness: Harness, client: Cli
     assert _code(result) == "layer_removed" and "going" in result["error"]["message"]
     assert time.monotonic() - started < 6
     assert not client.call("workspace.context")["is_error"]  # QGIS goes on
+
+
+# --------------------------------------------------------------------------- a responsive window
+#
+# Audit 2026-12-12: every tool call ran to its end on the GUI thread, so a long call froze the
+# QGIS window. The harness has a 20 ms timer on that thread; the longest gap between two ticks
+# is how long the window was frozen. "waits off" switches the tools back to their blocking
+# waits, which shows the freeze and gives the numbers the responsive path must reproduce.
+
+BIG = 200_000  # points: buffering, drawing or copying them takes around a second
+FROZEN_MS = 200  # a window that answers within this feels alive
+GRID = "500000,510000,3000000,3010000 [EPSG:32644]"
+
+
+def _line(h: Harness, prefix: str, since: int, timeout: float = 30.0) -> str:
+    """The first line the harness prints after ``since`` that starts with ``prefix``."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for line in h.lines[since:]:
+            if line.startswith(prefix):
+                return line
+        time.sleep(0.02)
+    raise AssertionError(f"the harness did not print {prefix!r}: {h.lines[since:]}")
+
+
+def _say(h: Harness, command: str, prefix: str) -> str:
+    since = len(h.lines)
+    h.send(command)
+    return _line(h, prefix, since)
+
+
+def _frozen(h: Harness, run: Any) -> tuple[Any, int]:
+    """Run ``run()``; return its result and the longest freeze of the GUI thread in ms."""
+    h.send("ticks reset")
+    time.sleep(0.3)
+    out = run()
+    return out, int(_say(h, "ticks", "TICKS").split()[1])
+
+
+def _both_ways(h: Harness, run: Any) -> tuple[Any, int, Any, int]:
+    """``run()`` as the plugin runs it, then with blocking waits: results and freezes.
+
+    Returns ``(blocking, blocked_ms, waited, waited_ms)``. Fails if the window froze.
+    """
+    waited, waited_ms = _frozen(h, run)
+    assert waited_ms < FROZEN_MS, f"the window froze for {waited_ms} ms"
+    _say(h, "waits off", "WAITS")
+    try:
+        blocking, blocked_ms = _frozen(h, run)
+    finally:
+        _say(h, "waits on", "WAITS")
+    return blocking, blocked_ms, waited, waited_ms
+
+
+def _random_points(c: Client, name: str, count: int = BIG) -> None:
+    made = c.ok("processing.run", {
+        "algorithm": "native:randompointsinextent",
+        "parameters": {"EXTENT": GRID, "POINTS_NUMBER": count, "TARGET_CRS": "EPSG:32644",
+                       "OUTPUT": "memory:"},
+        "output_names": {"OUTPUT": name},
+    })  # fmt: skip
+    assert made["data"]["outputs"][0]["feature_count"] == count
+
+
+def _buffer(layer: str, name: str = "buf") -> dict[str, Any]:
+    return {"algorithm": "native:buffer", "output_names": {"OUTPUT": name},
+            "parameters": {"INPUT": layer, "DISTANCE": 15, "OUTPUT": "memory:"}}  # fmt: skip
+
+
+def _summary(result: dict[str, Any]) -> dict[str, Any]:
+    out = dict(result["data"]["outputs"][0])
+    for key in ("layer_id", "layer_name", "value"):
+        out.pop(key, None)
+    return out
+
+
+def _layer_names(c: Client) -> list[str]:
+    return [lyr["name"] for lyr in c.ok("workspace.context")["data"]["layers"]]
+
+
+def _in_background(run: Any) -> tuple[threading.Thread, dict[str, Any]]:
+    box: dict[str, Any] = {}
+
+    def target() -> None:
+        box["result"] = run()
+        box["at"] = time.monotonic()
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    return thread, box
+
+
+@pytest.fixture(scope="module")
+def busy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Harness]:
+    """A QGIS of its own for the long calls, with a big in-memory layer 'big'."""
+    h = Harness(tmp_path_factory.mktemp("busy"), settings={"confirm_destructive": False})
+    try:
+        c = h.client()
+        _random_points(c, "big")
+        c.close()
+        yield h
+    finally:
+        h.stop()
+
+
+@pytest.fixture
+def worker(busy: Harness) -> Iterator[Client]:
+    busy.control()
+    c = busy.client()
+    yield c
+    c.close()
+
+
+def test_a_long_processing_run_does_not_freeze_the_window(busy: Harness, worker: Client) -> None:
+    """An in-memory input cannot go to a background worker, so the run stays in QGIS: on a
+    task, as the Processing toolbox runs it, while the call waits in an event loop."""
+    blocking, blocked_ms, waited, _ = _both_ways(
+        busy, lambda: worker.ok("processing.run", _buffer("big"))
+    )
+    assert blocked_ms > 2 * FROZEN_MS, "the run is too fast to show the freeze; raise BIG"
+    assert _summary(waited) == _summary(blocking)
+    assert _summary(waited)["feature_count"] == BIG
+    assert waited["change"]["changes"] == ["buf: layer added"]
+
+
+def test_drawing_a_map_does_not_freeze_the_window(busy: Harness, worker: Client) -> None:
+    args = {"layers": ["big"], "width": 2000, "height": 2000}
+    blocking, blocked_ms, waited, _ = _both_ways(busy, lambda: worker.ok("map.render", args))
+    assert blocked_ms > 2 * FROZEN_MS, "the render is too fast to show the freeze; raise BIG"
+    assert waited["images"][0]["data"] == blocking["images"][0]["data"]  # the same picture
+    assert waited["data"] == blocking["data"]
+
+
+def test_exporting_a_layer_does_not_freeze_the_window(busy: Harness, worker: Client) -> None:
+    out = busy.root / "tmp"
+    paths = iter([str(out / "waited.gpkg"), str(out / "blocking.gpkg")])
+    blocking, blocked_ms, waited, _ = _both_ways(
+        busy, lambda: worker.ok("layers.export", {"layer": "big", "path": next(paths)})
+    )
+    assert blocked_ms > 2 * FROZEN_MS, "the export is too fast to show the freeze; raise BIG"
+    assert waited["data"]["features"] == blocking["data"]["features"] == BIG
+    assert waited["data"]["crs"] == blocking["data"]["crs"] == "EPSG:32644"
+
+
+def test_a_3d_view_does_not_freeze_the_window(busy: Harness, worker: Client) -> None:
+    """Audit: map.render_3d froze the window while it copied in-memory layers for the child
+    process and then while the child rendered."""
+    import numpy as np
+    from osgeo import gdal, osr
+
+    path = busy.root / "tmp" / "hill.tif"
+    ds = gdal.GetDriverByName("GTiff").Create(str(path), 200, 200, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform([500000, 50, 0, 3010000, 0, -50])
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(32644)
+    ds.SetProjection(srs.ExportToWkt())
+    rows, cols = np.mgrid[0:200, 0:200]
+    ds.GetRasterBand(1).WriteArray((1000 + 4 * cols + 200 * np.sin(rows / 30)).astype("float32"))
+    ds = None
+    worker.ok("layers.add", {"source": str(path), "name": "hill"})
+    args = {"dem": "hill", "layers": ["big", "hill"], "width": 320, "height": 240,
+            "timeout": 240}  # fmt: skip
+    blocking, blocked_ms, waited, _ = _both_ways(busy, lambda: worker.ok("map.render_3d", args))
+    assert blocked_ms > 1500
+    for key in ("center_elevation", "distance", "width", "height", "extent"):
+        if key in blocking["data"]:
+            assert waited["data"][key] == blocking["data"][key], key
+    a, b = _image(blocking), _image(waited)
+    assert (a.width(), a.height()) == (b.width(), b.height()) == (320, 240)
+    assert len({b.pixel(x, y) for x in range(0, 320, 8) for y in range(0, 240, 8)}) > 5
+
+
+def test_a_slow_web_service_does_not_freeze_the_window(busy: Harness, worker: Client) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    capabilities = (
+        b"<WMS_Capabilities><Capability><Layer><Layer><Name>relief</Name>"
+        b"<Title>Relief</Title></Layer></Layer></Capability></WMS_Capabilities>"
+    )
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            time.sleep(1.2)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/xml")
+            self.send_header("Content-Length", str(len(capabilities)))
+            self.end_headers()
+            self.wfile.write(capabilities)
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        args = {"service": "wms", "url": f"http://127.0.0.1:{httpd.server_address[1]}/ows"}
+        blocking, blocked_ms, waited, _ = _both_ways(
+            busy, lambda: worker.call("layers.add_web", args)
+        )
+    finally:
+        httpd.shutdown()
+    assert blocked_ms > 1000
+    assert _code(waited) == _code(blocking) == "invalid_arguments"  # "pick one with layer"
+    assert waited["error"] == blocking["error"] and "relief" in waited["error"]["hint"]
+
+
+def test_a_request_during_a_wait_runs_after_it(busy: Harness, worker: Client) -> None:
+    """The waiting call's event loop reads the socket; the other request must stay queued."""
+    other = busy.client()
+    thread, box = _in_background(lambda: worker.ok("processing.run", _buffer("big", "queued")))
+    time.sleep(0.3)
+    names = _layer_names(other)  # sent while the buffer runs
+    answered = time.monotonic()
+    thread.join(60)
+    other.close()
+    assert answered >= box["at"], "the second call ran underneath the waiting one"
+    assert "queued" in names  # it saw the finished run, not a half-done one
+
+
+def test_the_panel_shows_the_wait_and_cancel_stops_it(busy: Harness, worker: Client) -> None:
+    thread, box = _in_background(lambda: worker.call("processing.run", _buffer("big", "never")))
+    time.sleep(0.3)
+    since = len(busy.lines)
+    busy.act("busy", "cancel_call", wait=0)
+    assert _line(busy, "BUSY", since) == "BUSY 'native:buffer'"
+    assert _line(busy, "CANCEL", since).startswith("CANCEL 1 The AI is running: <b>native:buffer")
+    thread.join(60)
+    assert _code(box["result"]) == "cancelled"
+    assert "the user cancelled it in QGIS" in box["result"]["error"]["message"]
+    assert "never" not in _layer_names(worker)
+    since = len(busy.lines)
+    busy.act("busy", wait=0)
+    assert _line(busy, "BUSY", since) == "BUSY ''"  # the panel's row is gone again
+
+
+def test_the_client_can_cancel_its_running_call(busy: Harness, worker: Client) -> None:
+    assert worker.host["cancel"] is True
+    msg = {"jsonrpc": "2.0", "id": 500, "method": "tools.call",
+           "params": {"name": "processing.run", "arguments": _buffer("big", "never"),
+                      "call_id": "slow-1"}}  # fmt: skip
+    started = time.monotonic()
+    worker.file.write((json.dumps(msg) + "\n").encode())
+    worker.file.flush()
+    time.sleep(0.3)
+    cancel = {"jsonrpc": "2.0", "method": "tools.cancel", "params": {"call_id": "slow-1"}}
+    worker.file.write((json.dumps(cancel) + "\n").encode())
+    worker.file.flush()
+    reply: dict[str, Any] = {}
+    while reply.get("id") != 500:  # progress notifications come first
+        reply = json.loads(worker.file.readline())
+    assert _code(reply["result"]) == "cancelled"
+    assert "the AI client cancelled" in reply["result"]["error"]["message"]
+    assert time.monotonic() - started < 0.3 + 1.0  # stopped, not run to the end
+    assert "never" not in _layer_names(worker)
+
+
+def test_a_queued_call_can_be_cancelled_before_it_starts(busy: Harness, worker: Client) -> None:
+    other = busy.client()
+    thread, _box = _in_background(lambda: worker.ok("processing.run", _buffer("big", "first")))
+    time.sleep(0.2)
+    rename = {"jsonrpc": "2.0", "id": 7, "method": "tools.call",
+              "params": {"name": "layers.rename", "call_id": "q-1",
+                         "arguments": {"layer": "big", "name": "renamed"}}}  # fmt: skip
+    cancel = {"jsonrpc": "2.0", "id": 8, "method": "tools.cancel", "params": {"call_id": "q-1"}}
+    other.file.write((json.dumps(rename) + "\n" + json.dumps(cancel) + "\n").encode())
+    other.file.flush()
+    replies = {r["id"]: r for r in (json.loads(other.file.readline()) for _ in range(2))}
+    cancelled_at = time.monotonic()
+    thread.join(60)
+    assert cancelled_at < _box["at"]  # answered while the first call still ran
+    assert replies[8]["result"] == {"cancelled": True}
+    assert _code(replies[7]["result"]) == "cancelled"
+    assert "big" in _layer_names(other)  # the rename never ran
+    other.close()
+
+
+def test_what_the_user_does_during_a_wait_stays_theirs(busy: Harness, worker: Client) -> None:
+    """The user adds a layer while the call waits: the call's change must not include it (a
+    revert would delete the user's layer), and the agent is told about it."""
+    thread, box = _in_background(lambda: worker.ok("processing.run", _buffer("big", "mine")))
+    time.sleep(0.2)
+    busy.control(actions=[{"id": "during-wait", "do": "add_layer", "name": "users own"}])
+    thread.join(60)
+    assert box["result"]["change"]["changes"] == ["mine: layer added"]
+    after = worker.ok("workspace.context")
+    names = [lyr["name"] for lyr in after["data"]["layers"]]
+    assert "users own" in names and "mine" in names
+    notes = after.get("user_activity") or []
+    assert any("users own" in note for note in notes), notes  # the agent is told
+    assert not any("mine" in note for note in notes), notes  # but not about its own layer
+    worker.ok("changes.revert", {"change_id": box["result"]["change"]["id"]})
+    names = _layer_names(worker)
+    assert "users own" in names and "mine" not in names
+
+
+def test_removing_the_input_layer_during_a_run_is_a_clear_error(
+    busy: Harness, worker: Client
+) -> None:
+    _random_points(worker, "doomed")
+    thread, box = _in_background(lambda: worker.call("processing.run", _buffer("doomed", "x")))
+    time.sleep(0.3)
+    busy.control(actions=[{"id": "rm-doomed", "do": "remove_layer", "name": "doomed"}])
+    thread.join(60)
+    assert _code(box["result"]) == "layer_removed", box["result"]
+    assert "'doomed'" in box["result"]["error"]["message"]
+    names = _layer_names(worker)  # QGIS goes on, and the user's removal was not undone
+    assert "doomed" not in names and "x" not in names and "big" in names
+    assert "Traceback" not in (busy.root / "stderr.txt").read_text()
+
+
+def test_connecting_a_client_does_not_freeze_the_window(busy: Harness, tmp_path: Path) -> None:
+    """Audit: the Connect dialog ran ``orogen install`` with subprocess.run on the GUI thread."""
+    fake = tmp_path / "orogen"
+    fake.write_text("#!/bin/sh\necho \"args: $*\"\nsleep 1.5\necho 'Added orogen-desktop'\n")
+    fake.chmod(0o755)
+    busy.send("ticks reset")
+    time.sleep(0.3)
+    started = time.monotonic()
+    since = len(busy.lines)
+    busy.send(f"connect {fake}")
+    assert _line(busy, "CONNECT started", since) == "CONNECT started 1"  # run() came back
+    done = json.loads(_line(busy, "CONNECT done", since)[len("CONNECT done ") :])
+    assert time.monotonic() - started > 1.4
+    frozen = int(_say(busy, "ticks", "TICKS").split()[1])
+    assert frozen < FROZEN_MS, f"the window froze for {frozen} ms"
+    assert done["output"].startswith("Connected.") and done["progress"] is False
+    assert "args: install --client claude-code --desktop --scope user" in done["output"]
+    assert "Added orogen-desktop" in done["output"]
+    # Cancel stops the command.
+    since = len(busy.lines)
+    busy.send(f"connect {fake}")
+    _line(busy, "CONNECT started", since)
+    time.sleep(0.3)
+    started = time.monotonic()
+    busy.send("connect cancel")
+    done = json.loads(_line(busy, "CONNECT done", since)[len("CONNECT done ") :])
+    assert done["output"].startswith("Cancelled.") and time.monotonic() - started < 1.0
+    assert "Added orogen-desktop" not in done["output"]
+
+
+def test_closing_the_project_during_a_run_is_a_clear_error(busy: Harness, worker: Client) -> None:
+    """Last of the 'busy' tests: the user's File > New empties the project."""
+    thread, box = _in_background(lambda: worker.call("processing.run", _buffer("big", "x")))
+    time.sleep(0.3)
+    busy.control(actions=[{"id": "file-new", "do": "new_project"}])
+    thread.join(60)
+    assert _code(box["result"]) == "project_closed", box["result"]
+    assert _layer_names(worker) == []
+    assert "Traceback" not in (busy.root / "stderr.txt").read_text()

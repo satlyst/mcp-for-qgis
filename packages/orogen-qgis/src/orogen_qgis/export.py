@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from orogen_protocol import Severity, ToolError, ToolResult
+from orogen_qgis import waiting
 from orogen_qgis.describe import layer_kind
 from orogen_qgis.paths import writable_target
 
@@ -109,6 +110,53 @@ def export_layer(
                           overwrite=overwrite)  # fmt: skip
 
 
+def write_vector(layer: Any, path: str, options: Any, *, uses: Any = ()) -> tuple[Any, str]:
+    """Write a vector layer to a file: ``(error, message)`` as ``QgsVectorFileWriter`` gives.
+
+    In QGIS Desktop the features are written by a ``QgsVectorFileWriterTask`` on a background
+    thread (as "Save Features As" does) while the call waits in an event loop
+    (:mod:`orogen_qgis.waiting`); elsewhere by ``writeAsVectorFormatV3``. Both prepare the
+    same snapshot of the layer on the calling thread, so they write the same file.
+
+    Args:
+        layer: The layer to write (a project layer or a private copy).
+        path: The file to write.
+        options: ``QgsVectorFileWriter.SaveVectorOptions``.
+        uses: Project layers the export is about; removing one while it is written fails
+            the call.
+
+    Raises:
+        ToolError: In QGIS Desktop, ``cancelled``, ``layer_removed`` or ``project_closed``.
+    """
+    from qgis.core import QgsApplication, QgsProject, QgsVectorFileWriter, QgsVectorFileWriterTask
+
+    context = QgsProject.instance().transformContext()
+    if not waiting.responsive():
+        error, message, *_ = QgsVectorFileWriter.writeAsVectorFormatV3(
+            layer, path, context, options
+        )
+        return error, str(message or "")
+    layer.setTransformContext(context)  # the task takes it from the layer
+    task = QgsVectorFileWriterTask(layer, path, options)
+    outcome: dict[str, Any] = {"error": QgsVectorFileWriter.NoError, "message": ""}
+    with waiting.Wait(
+        f"the export to {Path(path).name}",
+        layers=uses,
+        cancel=task.cancel,
+        block=lambda: task.waitForFinished(0),
+    ) as wait:
+
+        def failed(error: Any, message: str) -> None:
+            outcome.update(error=error, message=message)
+
+        task.errorOccurred.connect(failed)
+        task.taskCompleted.connect(wait.done)
+        task.taskTerminated.connect(wait.done)
+        QgsApplication.taskManager().addTask(task)
+        wait.run()
+    return outcome["error"], str(outcome["message"] or "")
+
+
 def _export_vector(
     layer: Any,
     path: str,
@@ -182,9 +230,7 @@ def _export_vector(
                 f"{', '.join(long_names[:10])} will be cut short. Use .gpkg to keep them.",
                 Severity.WARNING,
             )
-    error, message, *_ = QgsVectorFileWriter.writeAsVectorFormatV3(
-        source, path, QgsProject.instance().transformContext(), options
-    )
+    error, message = write_vector(source, path, options, uses=[layer])
     if error != QgsVectorFileWriter.NoError:
         raise ToolError(f"Writing {path} failed: {message or error}", code="io_error")
     uri = f"{path}|layername={stem}" if suffix == ".gpkg" else path

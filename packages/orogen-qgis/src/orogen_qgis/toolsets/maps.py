@@ -371,7 +371,8 @@ def _render_3d(args: dict[str, Any]) -> ToolResult[Render3DInfo]:
             "background": args["background"],
             "out": str(out),
         }
-        seconds = view3d.run(spec, folder, float(args["timeout"]))
+        used = [lyr for lyr in (dem, *draped) if lyr is not None]
+        seconds = view3d.run(spec, folder, float(args["timeout"]), used)
         image = QImage(str(out))
         if image.isNull():
             raise ToolError("The 3D render wrote no image.", code="render_failed")
@@ -562,10 +563,36 @@ def _draw(settings: Any) -> tuple[Any, list[str]]:
     from qgis.core import QgsMapRendererSequentialJob
 
     job = QgsMapRendererSequentialJob(settings)
-    job.start()
-    job.waitForFinished()
+    wait_for_render(job, settings)
     errors = [f"{e.layerID}: {e.message}" for e in job.errors()]
     return job.renderedImage(), errors
+
+
+def wait_for_render(job: Any, settings: Any) -> None:
+    """Start a map render job and wait for it; in QGIS Desktop without freezing the window.
+
+    The job draws on its own threads either way. Only the wait differs: an event loop
+    (:mod:`orogen_qgis.waiting`) instead of ``waitForFinished``, which blocked the GUI thread.
+
+    Raises:
+        ToolError: In QGIS Desktop, ``cancelled``, ``layer_removed`` or ``project_closed`` if
+            that happened while the map was drawn.
+    """
+    from orogen_qgis import waiting
+
+    if not waiting.responsive():
+        job.start()
+        job.waitForFinished()
+        return
+    with waiting.Wait(
+        "the map render",
+        layers=settings.layers(),
+        cancel=job.cancelWithoutBlocking,
+        block=job.waitForFinished,
+    ) as wait:
+        job.finished.connect(wait.done)
+        job.start()
+        wait.run()
 
 
 def _drawn_layers(layers: list[Any], settings: Any, result: ToolResult[Any]) -> list[RenderedLayer]:
@@ -628,7 +655,21 @@ def _scaled(image: Any, side: int) -> Any:
     )
 
 
+#: Images from this many pixels on are encoded off the GUI thread in QGIS Desktop (a PNG of
+#: 2.5 million pixels takes about 0.4 s; small ones are faster than the hand-over).
+ENCODE_IN_THREAD_PX = 500_000
+
+
 def _encode(image: Any, image_format: str) -> bytes:
+    from orogen_qgis import waiting
+
+    if image.width() * image.height() < ENCODE_IN_THREAD_PX:
+        return _encode_now(image, image_format)
+    # A QImage may be used from any one thread at a time; nothing else touches it meanwhile.
+    return waiting.in_thread("the image encoding", lambda: _encode_now(image, image_format))
+
+
+def _encode_now(image: Any, image_format: str) -> bytes:
     from qgis.PyQt.QtCore import QBuffer, QByteArray, QIODevice
 
     data = QByteArray()

@@ -1175,7 +1175,9 @@ def _spatial_join(
     ok, message = alg.checkParameterValues(params, context)
     if not ok:
         raise ToolError(f"The spatial join was rejected: {message}", code="invalid_arguments")
-    outputs, ok = alg.run(params, context, feedback)
+    from orogen_qgis.toolsets.processing import run_algorithm
+
+    outputs, ok = run_algorithm(alg, params, context, feedback)
     if not ok or not outputs:
         raise ToolError("The spatial join failed.", code="processing_failed")
     out = context.takeResultLayer(outputs["OUTPUT"])

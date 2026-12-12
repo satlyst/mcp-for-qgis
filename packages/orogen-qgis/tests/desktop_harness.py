@@ -15,9 +15,17 @@ and prints ``READY <port>`` once the server listens. Environment:
   ``{"approve": "allow|deny|remember|wait",
   "clicks": {"point": "cancel|ignore|delay:1.5|close_bar|remove_layer"},
   "actions": [{"id": "a1", "do": "select|add_layer|remove_layer|move_map|pause|resume|
-  dialog_count"}]}``. ``add_layer`` takes ``name`` and ``point`` ([x, y] of one feature);
+  dialog_count|cancel_call|cancel_tasks|new_project|busy"}]}``.
+  ``add_layer`` takes ``name`` and ``point`` ([x, y] of one feature);
   ``close_bar`` closes the request in the message bar, ``remove_layer`` (as a click script)
   removes the layer the request picks from.
+
+``ticks reset`` and ``ticks`` on stdin measure how long the GUI thread was frozen: the second
+prints ``TICKS <longest gap in ms> <ticks>`` of a 20 ms timer since the reset. ``waits off`` /
+``waits on`` switch the tools to their blocking waits and back, to compare results and
+freezes. ``connect <command>`` opens the "Connect an AI client" dialog with that command and
+clicks Connect (``CONNECT started <running>``, later ``CONNECT done <json>``); ``connect
+cancel`` clicks its Cancel.
 
 "Ask" requests are answered by simulated mouse clicks on the canvas. ``unload`` on stdin unloads
 the plugin; ``quit`` (or stdin closing) exits.
@@ -30,6 +38,7 @@ import os
 import shutil
 import sys
 import threading
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -181,6 +190,19 @@ def main() -> int:
                 plugin.server.set_paused(False)
             elif do == "dialog_count":
                 print(f"DIALOGS {state.get('dialogs', 0)}", flush=True)
+            elif do == "cancel_call":  # the user clicks Cancel in the Orogen panel
+                button = plugin.dock.cancel_button
+                shown = plugin.dock.busy.isVisibleTo(plugin.dock) and button.isEnabled()
+                label = plugin.dock.busy_label.text()
+                if shown:
+                    button.click()
+                print(f"CANCEL {int(shown)} {label}", flush=True)
+            elif do == "cancel_tasks":  # the user cancels the task in QGIS's task manager
+                QgsApplication.taskManager().cancelAll()
+            elif do == "new_project":
+                project.clear()
+            elif do == "busy":
+                print(f"BUSY {plugin.server.waiting_for!r}", flush=True)
         for line in state["stdin"]:  # type: ignore[attr-defined]
             if line == "unload" and plugin.dock is not None:
                 plugin.unload()
@@ -193,9 +215,56 @@ def main() -> int:
 
                 docks = iface.mainWindow().findChildren(QDockWidget, "OrogenDock")
                 print(f"DOCKS {len(docks)}", flush=True)
+            elif line == "ticks reset":
+                beat.update(last=time.monotonic(), worst=0.0, count=0)
+            elif line == "ticks":
+                tick()  # a freeze that has just ended is measured now, not at the next tick
+                print(f"TICKS {beat['worst'] * 1000:.0f} {beat['count']}", flush=True)
+            elif line in ("waits off", "waits on"):  # the blocking path, for comparison
+                from orogen_qgis import waiting
+
+                if line == "waits off":
+                    waiting.disable()
+                else:
+                    waiting.enable(abandoned=plugin.server.current_abandoned)
+                print(f"WAITS {line[6:]}", flush=True)
+            elif line == "connect cancel":
+                state["connect"].stop_button.click()  # type: ignore[attr-defined]
             elif line == "quit":
                 app.quit()
+            elif line.startswith("connect "):  # the user runs "Connect an AI client"
+                from orogen_qgis.desktop.dock import ConnectDialog
+
+                dialog = ConnectDialog(plugin.server, window)
+                dialog.command.setText(line[8:])
+                dialog.show()
+                dialog.run()  # what the Connect button does
+                state["connect"] = dialog
+                # 1: run() came back while the command still runs (it did not block).
+                print(f"CONNECT started {int(getattr(dialog, 'running', False))}", flush=True)
         state["stdin"] = []
+        dialog = state.get("connect")
+        if dialog is not None and not getattr(dialog, "running", False):
+            state["connect"] = None
+            text = dialog.output.toPlainText()  # type: ignore[attr-defined]
+            bar = getattr(dialog, "progress", None)
+            shown = bar is not None and bar.isVisibleTo(dialog)
+            print("CONNECT done " + json.dumps({"output": text, "progress": shown}), flush=True)
+            dialog.close()  # type: ignore[attr-defined]
+
+    # The GUI thread's heartbeat: the longest gap between two 20 ms ticks shows how long the
+    # window was frozen ("ticks reset" / "ticks" on stdin).
+    beat: dict[str, float] = {"last": time.monotonic(), "worst": 0.0, "count": 0}
+
+    def tick() -> None:
+        now = time.monotonic()
+        beat["worst"] = max(beat["worst"], now - beat["last"])
+        beat["last"] = now
+        beat["count"] += 1
+
+    heart = QTimer()
+    heart.timeout.connect(tick)
+    heart.start(20)
 
     ticker = QTimer()
     ticker.timeout.connect(answer_dialogs)

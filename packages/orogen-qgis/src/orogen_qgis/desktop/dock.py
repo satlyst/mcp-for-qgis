@@ -19,7 +19,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import QProcess, Qt, QTimer
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -30,6 +30,7 @@ from qgis.PyQt.QtWidgets import (
     QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QTabWidget,
@@ -45,7 +46,9 @@ from orogen_qgis.desktop.settings import Settings
 
 CLIENTS = (("Claude Code", "claude-code"), ("Cursor", "cursor"), ("VS Code", "vscode"),
            ("Codex", "codex"), ("Gemini CLI", "gemini"))  # fmt: skip
-_STATUS_MARK = {"running": "…", "ok": "✓", "error": "✗", "refused": "⊘"}
+#: Seconds ``orogen install`` may take from the Connect dialog.
+INSTALL_TIMEOUT_S = 60
+_STATUS_MARK = {"running": "…", "ok": "✓", "error": "✗", "refused": "⊘", "cancelled": "⊘"}
 
 
 class OrogenDock(QDockWidget):  # type: ignore[misc]  # PyQt base class
@@ -92,6 +95,27 @@ class OrogenDock(QDockWidget):  # type: ignore[misc]  # PyQt base class
             row.addWidget(button)
         layout.addLayout(row)
 
+        # Shown while an AI call waits for long work (a Processing run, a render, a
+        # download): QGIS stays usable meanwhile, and the user can stop the work here.
+        self.busy = QWidget()
+        busy_row = QHBoxLayout(self.busy)
+        busy_row.setContentsMargins(0, 0, 0, 0)
+        self.busy_label = QLabel()
+        self.busy_label.setWordWrap(True)
+        self.busy_bar = QProgressBar()
+        self.busy_bar.setRange(0, 0)  # busy indicator
+        self.busy_bar.setMaximumWidth(90)
+        self.busy_bar.setTextVisible(False)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setObjectName("cancel_call")
+        self.cancel_button.setToolTip("Stop what the AI is running now.")
+        self.cancel_button.clicked.connect(self._cancel_call)
+        busy_row.addWidget(self.busy_label, 1)
+        busy_row.addWidget(self.busy_bar)
+        busy_row.addWidget(self.cancel_button)
+        self.busy.setVisible(False)
+        layout.addWidget(self.busy)
+
         self.tabs = QTabWidget()
         self.activity = QTreeWidget()
         self.activity.setHeaderLabels(["Time", "Tool", "Result", "Seconds", "Change"])
@@ -106,6 +130,7 @@ class OrogenDock(QDockWidget):  # type: ignore[misc]  # PyQt base class
         server.calls_changed.connect(self._call_changed)
         server.clients_changed.connect(self.refresh_status)
         server.state_changed.connect(self.refresh_status)
+        server.waiting_changed.connect(self.refresh_busy)
         self.refresh_status()
 
     # ------------------------------------------------------------------ status
@@ -116,6 +141,19 @@ class OrogenDock(QDockWidget):  # type: ignore[misc]  # PyQt base class
         self.status.setText(status_html(server))
         self.start_button.setText("Stop" if server.listening else "Start")
         self.pause_button.setEnabled(server.listening)
+
+    def refresh_busy(self) -> None:
+        """Show what the AI call in progress is waiting for, if anything."""
+        what = self.server.waiting_for
+        self.busy.setVisible(bool(what))
+        if what:
+            self.busy_label.setText(f"The AI is running: <b>{html.escape(what)}</b>…")
+            self.cancel_button.setEnabled(True)
+
+    def _cancel_call(self) -> None:
+        if self.server.cancel_current():
+            self.cancel_button.setEnabled(False)
+            self.busy_label.setText("Stopping…")
 
     def _toggle_server(self) -> None:
         if self.server.listening:
@@ -357,18 +395,36 @@ class ConnectDialog(QDialog):  # type: ignore[misc]  # PyQt base class
         self.output.setReadOnly(True)
         self.output.setMaximumHeight(160)
         layout.addWidget(self.output)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)  # busy indicator while the command runs
+        self.progress.setTextVisible(False)
+        self.progress.setVisible(False)
+        layout.addWidget(self.progress)
         row = QHBoxLayout()
         show = QPushButton("Show command")
         show.clicked.connect(lambda: self.output.setPlainText(" ".join(self.arguments())))
-        run = QPushButton("Connect")
-        run.clicked.connect(self.run)
+        self.run_button = QPushButton("Connect")
+        self.run_button.setObjectName("connect")
+        self.run_button.clicked.connect(self.run)
+        self.stop_button = QPushButton("Cancel")
+        self.stop_button.setObjectName("stop")
+        self.stop_button.setVisible(False)
+        self.stop_button.clicked.connect(self.stop)
         close = QPushButton("Close")
         close.clicked.connect(self.accept)
         row.addWidget(show)
         row.addStretch(1)
-        row.addWidget(run)
+        row.addWidget(self.run_button)
+        row.addWidget(self.stop_button)
         row.addWidget(close)
         layout.addLayout(row)
+        #: The running ``orogen install`` (a QProcess), or None.
+        self.process: Any = None
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._timed_out)
+        self._stopped = ""
+        self.finished.connect(lambda _code: self.stop())  # closing the dialog ends the command
 
     def arguments(self) -> list[str]:
         """The ``orogen install`` command for the choices made."""
@@ -381,10 +437,19 @@ class ConnectDialog(QDialog):  # type: ignore[misc]  # PyQt base class
             args += ["--instance", self.server.instance_name]
         return args
 
-    def run(self) -> None:
-        """Run the install command and show what it printed."""
-        import subprocess
+    @property
+    def running(self) -> bool:
+        """True while the install command runs."""
+        return self.process is not None
 
+    def run(self) -> None:
+        """Start the install command; the dialog (and QGIS) stay usable while it runs.
+
+        The command runs as a ``QProcess``: its output appears as it is printed, **Cancel**
+        stops it, and it is stopped after ``INSTALL_TIMEOUT_S`` seconds.
+        """
+        if self.running:
+            return
         args = self.arguments()
         if not shutil.which(args[0]):
             self.output.setPlainText(
@@ -393,14 +458,55 @@ class ConnectDialog(QDialog):  # type: ignore[misc]  # PyQt base class
                 + " ".join(args)
             )
             return
-        try:
-            done = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)  # noqa: S603 - orogen install, argv built from fixed choices
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            self.output.setPlainText(f"Could not run orogen: {exc}")
+        process = QProcess(self)
+        process.setProcessChannelMode(enum(QProcess, "ProcessChannelMode", "MergedChannels"))
+        process.readyReadStandardOutput.connect(self._read)
+        process.finished.connect(self._finished)
+        process.errorOccurred.connect(self._failed)
+        self.process = process
+        self._stopped = ""
+        self.output.setPlainText("Connecting…\n")
+        self.progress.setVisible(True)
+        self.run_button.setEnabled(False)
+        self.stop_button.setVisible(True)
+        self._timer.start(INSTALL_TIMEOUT_S * 1000)
+        process.start(args[0], args[1:])  # orogen install, argv built from fixed choices
+
+    def stop(self) -> None:
+        """Stop the running command (Cancel, or the dialog closing)."""
+        if self.process is not None:
+            self._stopped = self._stopped or "Cancelled."
+            self.process.kill()
+
+    def _timed_out(self) -> None:
+        self._stopped = f"Stopped: orogen did not finish in {INSTALL_TIMEOUT_S} s."
+        self.stop()
+
+    def _read(self) -> None:
+        if self.process is not None:
+            text = bytes(self.process.readAllStandardOutput()).decode("utf-8", "replace")
+            self.output.appendPlainText(text.rstrip("\n"))
+
+    def _failed(self, error: Any) -> None:
+        # Only a command that could not start: a crash or a kill also ends in _finished.
+        if self.process is not None and error == enum(QProcess, "ProcessError", "FailedToStart"):
+            self._done(f"Could not run orogen: {self.process.errorString()}")
+
+    def _finished(self, code: int, _status: Any = None) -> None:
+        self._read()
+        self._done(self._stopped or ("Connected." if code == 0 else "Failed."))
+
+    def _done(self, verdict: str) -> None:
+        process, self.process = self.process, None
+        if process is None:
             return
-        text = (done.stdout + "\n" + done.stderr).strip()
-        verdict = "Connected." if done.returncode == 0 else "Failed."
-        self.output.setPlainText(f"{verdict}\n\n{text}")
+        process.deleteLater()
+        self._timer.stop()
+        self.progress.setVisible(False)
+        self.run_button.setEnabled(True)
+        self.stop_button.setVisible(False)
+        printed = self.output.toPlainText().removeprefix("Connecting…").strip()
+        self.output.setPlainText(f"{verdict}\n\n{printed}".strip())
 
 
 __all__ = ["ConnectDialog", "OrogenDock", "change_cells", "status_html"]

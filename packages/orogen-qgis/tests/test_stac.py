@@ -584,6 +584,44 @@ def test_load_mosaic_values_and_cloud_mask(
     assert "implausible_values" not in c and data["layer"]
 
 
+def test_load_in_qgis_desktop_reads_off_the_gui_thread_with_the_same_pixels(
+    fake: tuple[str, Fake], registry: Any, project: Any, tmp_path: Path
+) -> None:
+    """In QGIS Desktop the catalogue requests and GDAL's remote reads run on a plain thread
+    while the call waits in an event loop (orogen_qgis.waiting). Same file either way."""
+    import numpy as np
+
+    from orogen_qgis import waiting
+
+    url, _ = fake
+    args = {"catalog": url, "items": ["T1_A", "T2_A"], "bands": ["red", "scl"],
+            "cloud_mask": True, **AOI}  # fmt: skip
+    blocking = ok(registry.call("stac.load", {**args, "path": str(tmp_path / "blocking.tif")}))
+    labels: list[str] = []
+
+    class Watch:
+        def wait_started(self, wait: Any) -> None:
+            labels.append(wait.label)
+
+        def wait_finished(self, wait: Any) -> None:
+            pass
+
+    watch = Watch()
+    waiting.observe(watch)
+    waiting.enable()
+    try:
+        waited = ok(registry.call("stac.load", {**args, "path": str(tmp_path / "waited.tif")}))
+    finally:
+        waiting.disable()
+        waiting.unobserve(watch)
+    assert "the scene download" in labels  # (the items were already fetched by the first load)
+    a, _ = _read(str(tmp_path / "blocking.tif"))
+    b, _ = _read(str(tmp_path / "waited.tif"))
+    assert np.array_equal(a, b, equal_nan=True)
+    assert waited["bands"] == blocking["bands"]
+    assert waited["cloud_percent"] == blocking["cloud_percent"]
+
+
 def test_load_order_dates_coarse_grid(
     fake: tuple[str, Fake], registry: Any, project: Any, tmp_path: Path
 ) -> None:

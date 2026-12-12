@@ -941,7 +941,7 @@ def _data_cover(map_item: Any, spec: PageSpec, frame: Box) -> Any:
     from qgis.PyQt.QtCore import QSize
     from qgis.PyQt.QtGui import QColor
 
-    from orogen_qgis.toolsets.maps import set_expression_context
+    from orogen_qgis.toolsets.maps import set_expression_context, wait_for_render
 
     px = 2.0
     settings = QgsMapSettings()
@@ -957,8 +957,7 @@ def _data_cover(map_item: Any, spec: PageSpec, frame: Box) -> Any:
 
         settings.setLayerStyleOverrides(theme_layers(spec.theme)[1])
     job = QgsMapRendererSequentialJob(settings)
-    job.start()
-    job.waitForFinished()
+    wait_for_render(job, settings)
     image = job.renderedImage()
 
     def share(box: Box) -> float:
