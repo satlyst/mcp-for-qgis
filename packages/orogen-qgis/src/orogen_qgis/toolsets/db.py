@@ -252,13 +252,20 @@ layers into tables."
         itself accepts exactly one statement (PostgreSQL), or a read-only file handle
         (GeoPackage, SpatiaLite). Only the page asked for is fetched. SQL that could be read
         in two ways is refused (e.g. a backslash before a quote in a plain PostgreSQL
-        string). Geometries come back as summaries (type, SRID, bbox, short WKT) unless
-        ``geometry`` says otherwise. Warns when ST_Area / ST_Length / ST_Distance run on
-        degrees. To change data use db.execute; to map a query use db.add_layer with sql.
+        string). On PostgreSQL, functions that a read-only transaction does not stop are
+        refused (code ``side_effect``): dblink, server files (pg_read_file, lo_import,
+        lo_export), set_config, advisory locks, pg_terminate_backend and the like, also when
+        a view or a user-defined function in the query calls them. On SQL Server, Oracle and
+        HANA only the SQL text is checked (the result says what that covers); use a
+        read-only login there. Geometries come back as summaries (type, SRID, bbox, short
+        WKT) unless ``geometry`` says otherwise. Warns when ST_Area / ST_Length /
+        ST_Distance run on degrees. To change data use db.execute; to map a query use
+        db.add_layer with sql.
 
         Args:
             connection: Connection name, or the path of a .gpkg/.sqlite file.
-            sql: One SELECT / WITH / VALUES / EXPLAIN / SHOW statement.
+            sql: One SELECT / WITH statement (PostgreSQL, GeoPackage and SpatiaLite also
+                take VALUES / EXPLAIN / SHOW / PRAGMA).
             limit: Rows per page (1 to 1000).
             offset: Rows to skip (next page).
             geometry: summary, wkt or none.
@@ -296,9 +303,14 @@ layers into tables."
         The write policy applies: a GeoPackage/SpatiaLite file must lie in the allowed
         folders and must not be the source of a protected layer (the same for files named by
         VACUUM INTO and ATTACH), and the write is noted in the changes log; it cannot be
-        reverted. On a server, statements naming the table of a protected layer are refused.
-        That check reads the SQL text only: it does not see writes through functions,
-        triggers or views, so give protected server tables a read-only role as well.
+        reverted (the same for the files of VirtualOGR tables the database holds). On a
+        server, a script that changes the table of a protected layer is refused (code
+        ``protected_layer``). PostgreSQL reports what each statement really changed, so a
+        write that arrives through a view, rule, trigger, function, foreign-key cascade or
+        partition is caught and the whole script rolled back; dblink and COPY to a file or
+        program are refused there and in dry runs, because they act outside the
+        transaction. SQL Server, Oracle and HANA compare table names in the SQL text only
+        (warning ``protection_lexical``): give protected tables a read-only login as well.
         On PostgreSQL write CREATE TABLE ... AS SELECT, not SELECT ... INTO.
 
         Args:

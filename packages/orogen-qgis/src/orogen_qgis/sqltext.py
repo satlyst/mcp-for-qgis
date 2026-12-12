@@ -22,7 +22,13 @@ there) and unbalanced parentheses.
 The lexer is not the guard. On PostgreSQL the server itself runs the user's text as exactly
 one statement inside a read-only transaction (see :mod:`orogen_qgis.db`); file databases are
 read through a read-only handle. Only SQL Server, Oracle and HANA rest on this lexer alone,
-and the database tools say so in their results.
+and the database tools say so in their results. For those three the rules are stricter and
+follow each vendor's grammar (:data:`LEXICAL_RULES`): a read starts with SELECT or WITH, and
+words that can only begin another statement, run a procedure or dynamic SQL, lock rows or
+advance a sequence make it a write.
+
+It also names what a read-only transaction does not stop on PostgreSQL
+(:data:`PG_SIDE_EFFECTS`): functions that act outside the transaction or on the session.
 """
 
 from __future__ import annotations
@@ -30,7 +36,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-Dialect = Literal["postgres", "sqlite", "mssql", "generic"]
+Dialect = Literal["postgres", "sqlite", "mssql", "oracle", "hana", "generic"]
+#: Dialects whose read-only check is this lexer alone (no server-side guard).
+LEXICAL_DIALECTS = ("mssql", "oracle", "hana", "generic")
 
 #: First words of statements that only read.
 READ_VERBS = {"select", "with", "values", "table", "show", "explain", "pragma", "describe"}
@@ -152,6 +160,149 @@ NON_TRANSACTIONAL = (
     ("drop", "tablespace"),
 )
 
+#: A read on a database with no server-side guard starts with one of these (``EXPLAIN PLAN``
+#: writes a plan table on Oracle and HANA; ``VALUES`` alone is not a statement there).
+LEXICAL_READ_VERBS = {"select", "with"}
+#: Words that join two SELECTs into one statement; any other top-level SELECT after the
+#: first begins a second statement (Transact-SQL needs no semicolon between statements).
+SET_OPERATORS = {"union", "all", "except", "intersect", "minus", "distinct"}
+_ANOTHER = "begins another statement (Transact-SQL needs no semicolon between statements)"
+_SERVER = "changes the server, its permissions or its data"
+#: Transact-SQL reserved keywords that cannot be part of one SELECT, and why. Being
+#: reserved, none can be an unquoted column or table name, so a plain query never has them.
+#: (Microsoft Learn: "Reserved Keywords (Transact-SQL)", "EXECUTE", "OPENROWSET".)
+MSSQL_NOT_READ = {
+    "exec": "runs a procedure or dynamic SQL",
+    "execute": "runs a procedure or dynamic SQL",
+    "openrowset": "sends a statement to another data source or reads a file",
+    "openquery": "sends a statement, which may write, to a linked server",
+    "opendatasource": "opens another data source",
+    **dict.fromkeys(
+        ("declare", "set", "if", "while", "begin", "goto", "return", "print", "raiserror",
+         "waitfor", "break", "continue", "use"),
+        _ANOTHER,
+    ),
+    **dict.fromkeys(
+        ("grant", "revoke", "deny", "backup", "restore", "dbcc", "kill", "shutdown",
+         "reconfigure", "checkpoint", "bulk", "writetext", "updatetext", "readtext", "setuser",
+         "revert", "load", "dump"),
+        _SERVER,
+    ),
+}  # fmt: skip
+#: Words that begin a statement in a Transact-SQL batch: where a WHERE clause stops counting.
+#: SET is left out: it is also the middle of every UPDATE.
+MSSQL_STARTERS = (set(MSSQL_NOT_READ) - {"set"}) | {
+    "select", "insert", "update", "delete", "merge", "truncate", "drop", "create", "alter",
+}  # fmt: skip
+#: Oracle-supplied packages that run SQL text, reach the network or the server's files, or
+#: start jobs: a SELECT calling them is not a read. (Oracle "PL/SQL Packages and Types
+#: Reference".)
+ORACLE_PACKAGES = {
+    "dbms_sql", "dbms_xmlgen", "dbms_xmlquery", "dbms_xmlstore", "dbms_xmlsave",
+    "dbms_scheduler", "dbms_job", "dbms_pipe", "dbms_alert", "dbms_lock", "dbms_java",
+    "dbms_ldap", "dbms_aq", "dbms_aqadm", "dbms_session", "dbms_stats", "dbms_mview",
+    "dbms_flashback", "dbms_network_acl_admin", "dbms_redefinition", "dbms_utility",
+    "utl_file", "utl_http", "utl_tcp", "utl_smtp", "utl_mail", "utl_inaddr",
+    "httpuritype",
+}  # fmt: skip
+#: What the lexical check covers, per dialect, for results and the ADR.
+LEXICAL_RULES = {
+    "mssql": "one statement that starts with SELECT or WITH; no INTO, no second statement in "
+    "the batch, no EXEC, OPENROWSET/OPENQUERY/OPENDATASOURCE, NEXT VALUE FOR or "
+    "data-changing keyword",
+    "oracle": "one statement that starts with SELECT or WITH; no FOR UPDATE, no NEXTVAL, no "
+    "PL/SQL declared in WITH, no call to a package that runs SQL text or reaches files or "
+    "the network (DBMS_SQL, DBMS_XMLGEN, UTL_FILE, UTL_HTTP...), no data-changing keyword",
+    "hana": "one statement that starts with SELECT or WITH; no INTO, no FOR UPDATE or FOR "
+    "SHARE LOCK, no NEXTVAL, no data-changing keyword",
+}
+LEXICAL_RULES["generic"] = LEXICAL_RULES["oracle"]
+#: What no text check can see, per dialect.
+LEXICAL_GAPS = {
+    "mssql": "what a view, a synonym, a CLR or user-defined function or a trigger does",
+    "oracle": "what a view, a synonym or a user-defined function does (a function with "
+    "PRAGMA AUTONOMOUS_TRANSACTION can write and commit from inside a SELECT)",
+    "hana": "what a view, a synonym or a user-defined function does",
+}
+LEXICAL_GAPS["generic"] = LEXICAL_GAPS["oracle"]
+
+_OTHER_CONNECTION = (
+    "runs SQL over another connection, outside this transaction: what it writes is neither "
+    "read-only nor rolled back"
+)
+_SERVER_FILES = "reads or writes files on the database server"
+_LARGE_OBJECT = "writes a large object, which PostgreSQL 14 allows in a read-only transaction"
+_SESSION = "changes the session, which QGIS keeps open and reuses for later calls and layers"
+_CONTROL = "acts on the server or on other sessions, not on data, and is not rolled back"
+_DYNAMIC = "runs SQL text built at run time, which cannot be checked before it runs"
+#: PostgreSQL functions whose effect a read-only transaction does not stop (each verified on
+#: PostgreSQL 14: it ran inside ``SET TRANSACTION READ ONLY``), and why they are refused in
+#: reads. ``nextval`` and ``setval`` are not here: the server refuses them itself ("cannot
+#: execute nextval() in a read-only transaction").
+PG_SIDE_EFFECTS = {
+    **dict.fromkeys(("lo_import", "lo_export", "pg_read_file", "pg_read_binary_file",
+                     "pg_ls_dir", "pg_ls_logdir", "pg_ls_waldir", "pg_ls_tmpdir",
+                     "pg_ls_archive_statusdir", "pg_stat_file", "pg_file_write",
+                     "pg_file_sync", "pg_file_rename", "pg_file_unlink", "pg_logdir_ls"),
+                    _SERVER_FILES),
+    **dict.fromkeys(("lo_create", "lo_creat", "lo_from_bytea", "lo_put", "lowrite",
+                     "lo_unlink", "lo_truncate", "lo_truncate64"), _LARGE_OBJECT),
+    **dict.fromkeys(("set_config", "pg_advisory_lock", "pg_advisory_lock_shared",
+                     "pg_try_advisory_lock", "pg_try_advisory_lock_shared",
+                     "pg_advisory_unlock", "pg_advisory_unlock_shared",
+                     "pg_advisory_unlock_all", "pg_advisory_xact_lock",
+                     "pg_advisory_xact_lock_shared", "pg_try_advisory_xact_lock",
+                     "pg_try_advisory_xact_lock_shared"), _SESSION),
+    **dict.fromkeys(("pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf",
+                     "pg_rotate_logfile", "pg_promote", "pg_switch_wal",
+                     "pg_create_restore_point", "pg_start_backup", "pg_stop_backup",
+                     "pg_backup_start", "pg_backup_stop", "pg_wal_replay_pause",
+                     "pg_wal_replay_resume", "pg_logical_emit_message", "pg_notify",
+                     "pg_stat_reset", "pg_stat_reset_shared",
+                     "pg_stat_reset_single_table_counters",
+                     "pg_stat_reset_single_function_counters", "pg_stat_reset_slru",
+                     "pg_stat_reset_replication_slot", "pg_stat_statements_reset",
+                     "pg_create_physical_replication_slot",
+                     "pg_create_logical_replication_slot", "pg_drop_replication_slot",
+                     "pg_copy_physical_replication_slot", "pg_copy_logical_replication_slot",
+                     "pg_replication_slot_advance", "pg_logical_slot_get_changes",
+                     "pg_logical_slot_get_binary_changes", "pg_replication_origin_create",
+                     "pg_replication_origin_drop", "pg_replication_origin_advance",
+                     "pg_replication_origin_session_setup",
+                     "pg_import_system_collations", "pg_log_backend_memory_contexts"),
+                    _CONTROL),
+    **dict.fromkeys(("query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema",
+                     "cursor_to_xml", "cursor_to_xmlschema"), _DYNAMIC),
+}  # fmt: skip
+#: What to do instead, by reason.
+PG_ALTERNATIVES = {
+    _OTHER_CONNECTION: "Open the other database with db.connect and query it with db.query.",
+    _SERVER_FILES: "Server files are outside the database tools; read tables instead.",
+    _LARGE_OBJECT: "Large objects can only be changed with db.execute.",
+    _SESSION: "Read settings with current_setting('name') or SHOW name. Settings and locks "
+    "cannot be changed from a read.",
+    _CONTROL: "This is server administration, not a read; a database administrator runs it "
+    "outside Orogen.",
+    _DYNAMIC: "Write the inner query as the statement itself (or as a subquery).",
+}
+
+
+def pg_side_effect(name: str) -> str | None:
+    """Why the PostgreSQL function ``name`` is not a read, or None if it is not listed."""
+    low = name.lower()
+    if low == "dblink" or low.startswith("dblink_"):
+        return _OTHER_CONNECTION
+    return PG_SIDE_EFFECTS.get(low)
+
+
+#: Functions that write files on the server: a rollback does not take the file back.
+PG_FILE_WRITERS = {"lo_export", "pg_file_write", "pg_file_sync", "pg_file_rename", "pg_file_unlink"}
+
+
+def escapes_transaction(name: str) -> bool:
+    """True for functions whose writes a rollback cannot undo (another connection, files)."""
+    return pg_side_effect(name) == _OTHER_CONNECTION or name.lower() in PG_FILE_WRITERS
+
 
 @dataclass
 class Token:
@@ -204,6 +355,8 @@ def tokenize(sql: str, dialect: Dialect = "generic") -> list[Token]:  # noqa: PL
     if "\x00" in sql:
         # libpq and SQLite take C strings: the server would see only the text before the NUL.
         raise SqlLexError("The SQL contains a NUL character.")
+    if dialect in ("oracle", "hana"):
+        dialect = "generic"  # the same quoting and comment rules; the grammar differs later
     out: list[Token] = []
     i, n, depth = 0, len(sql), 0
     while i < n:
@@ -450,6 +603,9 @@ class Statement:
         text: The statement, without a trailing semicolon.
         verb: Its first word, lower case (``select``, ``with``, ``update``, ...).
         reads_only: True if nothing in it writes (lexically).
+        why_not_read: For a statement that looks like a read but is not one: the word that
+            makes it a write and why (``EXEC runs a procedure or dynamic SQL``).
+        batch: More than one statement without a semicolon between them (Transact-SQL).
         action: What it does once ``WITH ...`` and ``EXPLAIN ANALYZE`` are looked through:
             ``delete`` for ``WITH a AS (...) DELETE FROM t``.
         data_loss: Why it can destroy data (``DROP TABLE``, ``DELETE without WHERE``, ...).
@@ -472,6 +628,8 @@ class Statement:
     text: str
     verb: str
     reads_only: bool
+    why_not_read: str | None = None
+    batch: bool = False
     action: str = ""
     data_loss: str | None = None
     transaction_control: bool = False
@@ -502,7 +660,7 @@ def classify(sql: str, dialect: Dialect = "generic") -> Statement:
     verb = words[0].low
     lows = {t.low for t in words}
     # EXPLAIN without ANALYZE runs nothing; with it, the statement after it really runs.
-    body, analyze = _explained(toks) if verb == "explain" else (toks, False)
+    body, analyze = explained(toks) if verb == "explain" else (toks, False)
     runs = verb != "explain" or analyze
     action, main = _action(body)
     top = [t.low for t in body if t.kind == "word" and t.depth == 0]
@@ -511,13 +669,19 @@ def classify(sql: str, dialect: Dialect = "generic") -> Statement:
     stmt.non_transactional = any(top[: len(seq)] == list(seq) for seq in NON_TRANSACTIONAL) or (
         "concurrently" in top and verb in ("create", "drop", "reindex", "refresh")
     )
-    if verb in READ_VERBS:
+    lexical = dialect in LEXICAL_DIALECTS
+    if verb in (LEXICAL_READ_VERBS if lexical else READ_VERBS):
         stmt.reads_only = _reads_only(verb, action, lows, toks, runs=runs)
+        if lexical:
+            stmt.batch = _second_select(toks)
+            stmt.why_not_read = _lexical_write(toks, dialect)
+            stmt.reads_only = stmt.reads_only and not stmt.batch and not stmt.why_not_read
     stmt.dml = verb != "explain" and action in DML_VERBS
     stmt.has_returning = "returning" in top
     if runs:
-        stmt.data_loss = _data_loss(action, top, body, main)
-        stmt.write_targets, stmt.drops_schemas = _write_targets(body, main)
+        batch = dialect == "mssql"
+        stmt.data_loss = _data_loss(action, top, body, main, batch=batch)
+        stmt.write_targets, stmt.drops_schemas = _write_targets(body, main, batch=batch)
         if dialect == "sqlite":
             stmt.files = _file_targets(body)
     stmt.tables = _tables(toks)
@@ -536,7 +700,100 @@ def classify(sql: str, dialect: Dialect = "generic") -> Statement:
     return stmt
 
 
-def _explained(toks: list[Token]) -> tuple[list[Token], bool]:
+def _second_select(toks: list[Token]) -> bool:
+    """True if a top-level SELECT follows the first without a set operator before it.
+
+    ``SELECT 1 SELECT 2`` is two statements to SQL Server, which needs no semicolon between
+    them; ``SELECT 1 UNION ALL SELECT 2`` is one.
+    """
+    seen = False
+    for i, t in enumerate(toks):
+        if t.kind != "word" or t.depth or t.low != "select":
+            continue
+        prev = toks[i - 1] if i else None
+        joined = prev is not None and prev.kind == "word" and prev.low in SET_OPERATORS
+        if seen and not joined:
+            return True
+        seen = True
+    return False
+
+
+def _lexical_write(toks: list[Token], dialect: Dialect) -> str | None:
+    """Why a SELECT is not a read on a database without a server-side guard, or None."""
+
+    def word(j: int) -> str:
+        return toks[j].low if 0 <= j < len(toks) and toks[j].kind == "word" else ""
+
+    for i, t in enumerate(toks):
+        if t.kind != "word":
+            continue
+        low, nxt = t.low, word(i + 1)
+        if low == "for" and nxt in ("update", "share"):
+            return f"FOR {nxt.upper()} locks the rows it selects"
+        if dialect == "mssql":
+            if low == "use" and t.depth:
+                continue  # OPTION (USE HINT (...)) is part of a SELECT
+            if low in MSSQL_NOT_READ:
+                return f"{t.text.upper()} {MSSQL_NOT_READ[low]}"
+            if (low, nxt, word(i + 2)) == ("next", "value", "for"):
+                return "NEXT VALUE FOR advances a sequence"
+            continue
+        if low in ("nextval", "currval") and i and toks[i - 1].text == ".":
+            if low == "nextval":
+                return "NEXTVAL advances a sequence"
+            continue
+        if dialect != "hana":
+            if low == "with" and nxt in ("function", "procedure"):
+                return (
+                    f"WITH {nxt.upper()} declares PL/SQL inside the statement, which can "
+                    "write through dynamic SQL or an autonomous transaction"
+                )
+            after = toks[i + 1].text if i + 1 < len(toks) else ""
+            if low in ORACLE_PACKAGES and after in (".", "("):
+                return (
+                    f"{t.text.upper()} runs SQL text, reaches files or the network, or "
+                    "changes the session"
+                )
+    return None
+
+
+def calls(toks: list[Token]) -> list[str]:
+    """Names of the functions a statement calls: a name followed by ``(``, lower-cased.
+
+    For ``public.dblink_exec(...)`` the name is ``dblink_exec``. Keywords followed by a
+    parenthesis (``IN (``, ``VALUES (``) come out as well; callers look names up in a list.
+    """
+    out = []
+    for i, t in enumerate(toks[:-1]):
+        nxt = toks[i + 1]
+        if t.kind in ("word", "ident") and nxt.kind == "punct" and nxt.text == "(":
+            out.append(t.low)
+    return list(dict.fromkeys(out))
+
+
+def embedded_statements(toks: list[Token], dialect: Dialect) -> list[list[Token]]:
+    """Tokens of string literals that are themselves statements (SELECT ..., WITH ...).
+
+    Functions such as pgRouting's ``pgr_dijkstra('SELECT id, source, target, cost FROM
+    ways', ...)`` take a query as text. A literal that reads as a statement is looked into;
+    one that does not (``'nextval(%'`` in a LIKE) is left alone.
+    """
+    out = []
+    for t in toks:
+        if t.kind != "string" or len(t.text) < 8:
+            continue
+        try:
+            inner = tokenize(t.text.replace("''", "'"), dialect)
+        except SqlLexError:
+            continue
+        first = next((x.low for x in inner if x.kind == "word"), "")
+        if inner and inner[0].kind == "word" and first in ("select", "with", "values", "table"):
+            out.append(inner)
+            out += embedded_statements(inner, dialect)
+    return out
+
+
+def explained(toks: list[Token]) -> tuple[list[Token], bool]:
     """The statement after ``EXPLAIN [ANALYZE] [VERBOSE] | EXPLAIN (options)``, and ANALYZE."""
     k = next(i for i, t in enumerate(toks) if t.kind == "word") + 1
     analyze = False
@@ -640,9 +897,22 @@ def _read_pragma(toks: list[Token]) -> bool:
     return not rest or (name in PRAGMAS_WITH_ARGUMENT and rest[0].text == "(")
 
 
-def _data_loss(action: str, top: list[str], body: list[Token], main: int) -> str | None:
+def _data_loss(
+    action: str, top: list[str], body: list[Token], main: int, *, batch: bool = False
+) -> str | None:
+    """Why the statement can destroy data.
+
+    With ``batch`` (Transact-SQL, where statements need no semicolon between them) a
+    TRUNCATE or DROP TABLE anywhere in the text counts, not only as the first word.
+    """
     if action == "truncate":
         return "TRUNCATE removes every row"
+    if batch:
+        for k, word in enumerate(top[:-1]):
+            if word == "truncate" and top[k + 1] == "table":
+                return "TRUNCATE removes every row"
+            if word == "drop" and top[k + 1] in ("table", "schema", "database"):
+                return f"DROP {top[k + 1].upper()} deletes data"
     if (
         action == "drop"
         and len(top) > 1
@@ -651,7 +921,7 @@ def _data_loss(action: str, top: list[str], body: list[Token], main: int) -> str
         what = top[1].upper()
         cascade = " (CASCADE also drops dependent objects)" if "cascade" in top else ""
         return f"DROP {what} deletes data{cascade}"
-    unfiltered = _unfiltered(body, main)
+    unfiltered = _unfiltered(body, main, batch=batch)
     if unfiltered:
         return f"{unfiltered.upper()} without WHERE changes every row"
     if action == "alter" and "drop" in top:
@@ -673,20 +943,35 @@ def _data_loss(action: str, top: list[str], body: list[Token], main: int) -> str
     return None
 
 
-def _unfiltered(body: list[Token], main: int) -> str | None:
-    """``delete`` or ``update`` if one runs without WHERE: as the statement or inside a CTE."""
+def _unfiltered(body: list[Token], main: int, *, batch: bool = False) -> str | None:
+    """``delete`` or ``update`` if one runs without WHERE: as the statement or inside a CTE.
+
+    With ``batch`` (Transact-SQL) every DELETE and UPDATE that is not a clause of another
+    statement counts, and its WHERE must come before the next statement begins.
+    """
     for k, t in enumerate(body):
         if t.kind != "word" or t.low not in ("delete", "update"):
             continue
         # A statement starts the text, follows WITH's definitions, or opens a parenthesis.
-        if k != main and not (k and body[k - 1].kind == "punct" and body[k - 1].text == "("):
+        opens = bool(k and body[k - 1].kind == "punct" and body[k - 1].text == "(")
+        prev = body[k - 1] if k else None
+        clause = prev is not None and (
+            (prev.kind == "word" and prev.low in _UPDATE_CLAUSES | {"then", "instead"})
+            or prev.text == ","
+            or (k + 1 < len(body) and body[k + 1].text == "(")
+        )
+        if k != main and not opens and not (batch and not clause):
             continue
         where = False
         for later in body[k + 1 :]:
             if later.depth < t.depth:
                 break
-            if later.depth == t.depth and later.kind == "word" and later.low == "where":
+            if later.depth != t.depth or later.kind != "word":
+                continue
+            if later.low == "where":
                 where = True
+                break
+            if batch and later.low in MSSQL_STARTERS:
                 break
         if not where:
             return t.low
@@ -698,8 +983,13 @@ _UPDATE_CLAUSES = {"for", "do", "on", "key", "or", "before", "after", "of"}
 _OBJECT_WORDS = {"table", "view", "materialized", "foreign", "index", "sequence", "only"}
 
 
-def _write_targets(body: list[Token], main: int) -> tuple[list[tuple[str | None, str]], list[str]]:
-    """Tables the statement changes, drops or alters, and schemas it drops."""
+def _write_targets(
+    body: list[Token], main: int, *, batch: bool = False
+) -> tuple[list[tuple[str | None, str]], list[str]]:
+    """Tables the statement changes, drops or alters, and schemas it drops.
+
+    With ``batch`` (Transact-SQL) TRUNCATE, DROP and ALTER count wherever they stand.
+    """
     found: list[tuple[str | None, str]] = []
     schemas: list[str] = []
 
@@ -733,7 +1023,7 @@ def _write_targets(body: list[Token], main: int) -> tuple[list[tuple[str | None,
             names(k + 1)
         elif t.low == "delete" and low(k + 1) == "from":
             names(k + 2)
-        elif k == main and t.low == "drop" and low(k + 1) == "schema":
+        elif (k == main or batch) and t.low == "drop" and low(k + 1) == "schema":
             j = k + 2
             while low(j) in ("if", "exists"):
                 j += 1
@@ -742,7 +1032,7 @@ def _write_targets(body: list[Token], main: int) -> tuple[list[tuple[str | None,
                 if j + 1 >= len(body) or body[j + 1].text != ",":
                     break
                 j += 2
-        elif k == main and t.low in ("truncate", "drop", "alter", "refresh", "copy"):
+        elif (k == main or batch) and t.low in ("truncate", "drop", "alter", "refresh", "copy"):
             names(k + 1)
     keep = [n for n in dict.fromkeys(found) if n[1].lower() not in ("select", "values", "set")]
     return keep, schemas
