@@ -84,8 +84,9 @@ def test_split_respects_quotes_comments_and_dollar_bodies() -> None:
     [
         ("select * from t where name = 'into delete'", True, None),
         ("select 1 into t2", False, None),
-        ("with x as (delete from a returning *) select * from x", False, None),
-        ("explain analyze delete from a", False, None),
+        ("with x as (delete from a returning *) select * from x", False, "DELETE"),
+        ("with x as (delete from a where b returning *) select * from x", False, None),
+        ("explain analyze delete from a", False, "DELETE"),
         ("explain select 1", True, None),
         ("pragma journal_mode=wal", False, None),
         ("delete from a", False, "DELETE"),
