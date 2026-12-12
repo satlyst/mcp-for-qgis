@@ -1,7 +1,7 @@
 ---
 name: tool-guide
 description: What each group of Orogen tools is for and how to use it well - analysis, reading data, data in and out, maps for people, hydrology, databases, editing. Read it when you are unsure which tool fits.
-toolsets: [processing, layers, map, style, layout, db, features, changes]
+toolsets: [processing, models, layers, map, style, layout, db, features, changes]
 version: 1
 ---
 # Which tool for what
@@ -15,6 +15,10 @@ Tool names are written as you call them (`layers_add`).
 - The same step over many layers, tiles or parameter values: batch_run (one algorithm, a list
   of runs, shared parameters in common). Each run is measured; failed runs are listed. Runs
   go side by side on the background workers (parallel=1 for one after the other).
+- A workflow worth keeping: models_create saves the steps as a Processing model (.model3)
+  the user opens in the QGIS Model Designer; the spec is checked before anything is written.
+  models_list / models_describe read existing models; run one with processing_run
+  (algorithm = its id or its .model3 path). get_skill("save-workflow-as-model") has the steps.
 - Long runs continue in a background QGIS worker: if processing_run returns a job handle,
    call jobs_status(job_id, wait=60) until it finishes (or jobs_cancel). Outputs appear only
    when a job succeeds.

@@ -9,8 +9,8 @@ Desktop.
 
 > **Status: pre-alpha, feature-broad.** `orogen serve` speaks MCP over stdio or HTTP and drives
 > QGIS either as a separate headless process or inside the user's open QGIS Desktop (plugin).
-> About 85 tools in 23 toolsets: project and layers, Processing with background jobs and batch
-> runs, expressions and fields, editing with a revertable changes log, styling, maps, layouts
+> About 90 tools in 24 toolsets: project and layers, Processing with background jobs and batch
+> runs, Processing models for the Model Designer, expressions and fields, editing with a revertable changes log, styling, maps, layouts
 > and atlases, databases, web services, STAC, hydrology, meshes and point clouds, plus a safety
 > policy (permission modes, protected layers, allowed folders). Every result states units and
 > puts warnings first. See the [roadmap](docs/design.md#7-milestones).

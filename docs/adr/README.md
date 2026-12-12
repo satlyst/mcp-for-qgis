@@ -32,5 +32,6 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0025](0025-transports-resources-prompts-install.md) | Streamable HTTP, resources, prompts, skills and client setup | Accepted |
 | [0026](0026-editing-journal-safety.md) | Feature editing, the changes journal, permission modes and policy | Accepted |
 | [0027](0027-desktop-live-mode.md) | QGIS Desktop live mode | Accepted |
+| [0028](0028-processing-models.md) | Processing models: a checked spec in, a Model Designer file out | Accepted |
 
 Template: copy [`template.md`](template.md).

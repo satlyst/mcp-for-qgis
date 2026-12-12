@@ -213,6 +213,102 @@ async def test_batch_results_do_not_depend_on_how_many_run_at_once(
         assert areas["p", 50]["total"]["sum"] == pytest.approx(planar / 0.9996**2, rel=1e-5)
 
 
+async def test_model_runs_on_a_background_worker(qgis_python: str, tmp_path: Path) -> None:
+    """A model made from a spec runs as a job; a worker never uses a stale model."""
+    points = tmp_path / "wells.geojson"
+    features = [
+        {
+            "type": "Feature",
+            "properties": {"id": i},
+            "geometry": {"type": "Point", "coordinates": [500000 + 1000 * i, 3400000]},
+        }
+        for i in range(4)
+    ]
+    crs = {"type": "name", "properties": {"name": "EPSG:32644"}}
+    points.write_text(json.dumps({"type": "FeatureCollection", "crs": crs, "features": features}))
+    profile = tmp_path / "profile"  # the toolbox models folder lives here, not in the user's
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "orogen", "serve", "--qgis-python", qgis_python, "--log-level", "WARNING"],
+        env={**os.environ, "PYTHONNOUSERSITE": "1", "OROGEN_QGIS_PROFILE": str(profile)},
+    )
+
+    def spec(reach: int) -> dict[str, Any]:
+        return {
+            "name": "Well zones",
+            "path": str(tmp_path / f"zones_{reach}.model3"),
+            "register": True,
+            "overwrite": True,
+            "inputs": [
+                {"name": "wells", "type": "source"},
+                {"name": "reach", "type": "distance", "parent": "wells", "default": reach},
+            ],
+            "steps": [
+                {
+                    "id": "buffer",
+                    "algorithm": "native:buffer",
+                    "parameters": {"INPUT": {"input": "wells"}, "DISTANCE": {"input": "reach"}},
+                },
+                {
+                    "id": "merge",
+                    "algorithm": "native:dissolve",
+                    "parameters": {"INPUT": {"step": "buffer", "output": "OUTPUT"}},
+                    "outputs": {"OUTPUT": "Zones"},
+                },
+                {
+                    "id": "count",
+                    "algorithm": "qgis:basicstatisticsforfields",
+                    "parameters": {
+                        "INPUT_LAYER": {"step": "buffer", "output": "OUTPUT"},
+                        "FIELD_NAME": {"value": "id"},
+                    },
+                },
+            ],
+        }
+
+    async with Client(params) as client:
+        found = await client.call_tool("search_tools", {"query": "save workflow as a model"})
+        assert "models.create" in [t["name"] for t in found.structured_content["data"]["tools"]]
+
+        async def call(name: str, arguments: dict[str, Any]) -> Any:
+            result = await client.call_tool("call_tool", {"name": name, "arguments": arguments})
+            assert result.is_error is False, text_of(result)
+            return result.structured_content["data"]
+
+        made = await call("models.create", spec(100))
+        registered = Path(made["path"])
+        assert made["id"] == "model:Well zones" and profile in registered.parents
+        out_name = made["outputs"][0]["name"]
+
+        async def run(algorithm: str, parameters: dict[str, Any]) -> Any:
+            return await call("processing.run", {"algorithm": algorithm, "parameters": parameters})
+
+        # By file, on a worker: measured output and the step's numbers come back.
+        out = tmp_path / "zones.gpkg"
+        first = await run(
+            str(tmp_path / "zones_100.model3"), {"wells": str(points), out_name: str(out)}
+        )
+        assert first["job_id"].startswith("j") and out.exists()
+        zones = first["outputs"][0]
+        assert zones["value"] == str(out) and zones["feature_count"] == 1
+        assert zones["layer_name"] == "Zones" and zones["crs"]["units"] == "meters"
+        assert zones["extent"]["xmin"] == 499900 and zones["extent"]["xmax"] == 503100
+        assert first["steps"]["count"]["COUNT"] == 4 and first["steps"]["count"]["SUM"] == 6
+
+        # By toolbox id, default reach; then the model changes while the worker stays alive.
+        by_id = await run("model:Well zones", {"wells": str(points)})
+        assert by_id["job_id"].startswith("j") and by_id["algorithm"] == "model:Well zones"
+        assert by_id["outputs"][0]["extent"]["xmin"] == 499900
+        assert by_id["outputs"][0]["layer_name"] == "Zones_2"  # "Zones" is the first run
+        await call("models.create", spec(300))
+        changed = await run("model:Well zones", {"wells": str(points)})
+        assert changed["job_id"].startswith("j")
+        assert changed["outputs"][0]["extent"]["xmin"] == 499700  # the new default, not 100
+
+        listed = await call("models.list", {})
+        assert [m["id"] for m in listed] == ["model:Well zones"]
+
+
 async def test_http_session_with_real_qgis(qgis_python: str, tmp_path: Path) -> None:
     """`orogen serve --transport http`: token, real tools with output schemas, resources."""
     import subprocess

@@ -24,6 +24,16 @@ from typing import Any
 from orogen_protocol import CallContext, Severity, ToolError, ToolResult, Toolset, tool
 from orogen_protocol.validation import validate
 from orogen_qgis.describe import redact
+from orogen_qgis.models import (
+    MODEL_PROVIDERS,
+    is_model,
+    is_model_reference,
+    load_model,
+    model_unit_warnings,
+    provider_id,
+    run_reference,
+    step_values,
+)
 from orogen_qgis.outputs import (
     FILE_OUTPUT_TYPES,
     LAYER_OUTPUT_TYPES,
@@ -122,12 +132,16 @@ class RunResult:
         outputs: One summary per output: layers added, statistics, counts, plain values.
         elapsed_seconds: Wall-clock run time.
         log: Last lines of the algorithm log.
+        steps: For a model: the plain values (numbers, text) its steps returned, keyed by
+            step id then output name, e.g. the statistics of a step whose result is not a
+            layer.
     """
 
     algorithm: str
     outputs: list[OutputSummary]
     elapsed_seconds: float
     log: list[str] = field(default_factory=list)
+    steps: dict[str, dict[str, Any]] | None = None
 
 
 @dataclass
@@ -218,10 +232,15 @@ def _is_deprecated(alg: Any) -> bool:
 def find_algorithm(ref: str) -> Any:
     """Return a fresh algorithm instance for an id (``native:buffer``) or unique bare name.
 
+    A Processing model is given by its id (``model:<name>``) or by the absolute path of its
+    ``.model3`` file; it is read from the file, never from a stale copy in the registry.
+
     Raises:
         ToolError: ``not_found`` with suggestions, or ``ambiguous_algorithm``.
     """
     reg = ensure_processing()
+    if is_model_reference(ref):
+        return load_model(ref)
     alg = reg.createAlgorithmById(ref)
     if alg is not None:
         return alg
@@ -307,7 +326,7 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
         alg = find_algorithm(algorithm)
         params, json_schema = algorithm_schema(alg)
         info = AlgorithmInfo(
-            id=alg.id(),
+            id=_public_id(alg),
             name=alg.displayName(),
             provider=alg.provider().id() if alg.provider() else "",
             group=alg.group(),
@@ -357,6 +376,10 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
             raise ToolError("output_dir must be an absolute path.", code="invalid_arguments")
         portable: dict[str, Any] = {}
         reasons: list[str] = []
+        if provider_id(alg) == "project":
+            reasons.append(
+                f"{alg.id()} is stored in the project, which exists only in this QGIS process"
+            )
         outputs = {i.name for i in infos if i.is_output}
         for name, value in values.items():
             if name not in outputs:
@@ -378,7 +401,7 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
         crs = project.crs()
         ellipsoid = project.ellipsoid()
         result.data = RunPlan(
-            algorithm=alg.id(),
+            algorithm=_reference(alg),
             parameters=portable,
             outputs=planned,
             staging_dirs=staging,
@@ -481,9 +504,23 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
         check_hydrology(alg.id(), summaries, result)
         apply_orogen_report(alg.id(), summaries, result)
         result.data = RunResult(
-            alg.id(), list(summaries.values()), elapsed, [redact(line) for line in log]
+            _public_id(alg), list(summaries.values()), elapsed, [redact(line) for line in log]
         )
+        if is_model(alg):
+            result.data.steps = _jsonable(step_values(alg, outputs or {})) or None
         return result
+
+
+def _reference(alg: Any) -> str:
+    """What another QGIS process must be given to run this algorithm: a model by its file."""
+    return run_reference(alg) if is_model(alg) else str(alg.id())
+
+
+def _public_id(alg: Any) -> str:
+    """The id to report: a model file that is not in the toolbox is known by its path."""
+    if is_model(alg) and provider_id(alg) not in MODEL_PROVIDERS:
+        return run_reference(alg)
+    return str(alg.id())
 
 
 def _command(alg: Any) -> str | None:
@@ -634,6 +671,8 @@ def _prepare(
             details={"problems": problems},
         )
     values, layers = _convert(alg, infos, parameters, overwrite=overwrite)
+    if is_model(alg):
+        _fill_model_defaults(alg, infos, values)
     context = QgsProcessingContext()
     context.setProject(QgsProject.instance())
     inputs = {**_file_inputs(infos, values, context), **layers}
@@ -647,6 +686,22 @@ def _prepare(
             hint="processing.describe lists each parameter's type and options.",
         )
     return values, context, infos
+
+
+def _fill_model_defaults(alg: Any, infos: list[ParameterInfo], values: dict[str, Any]) -> None:
+    """Give a model the declared default of every input that was left out.
+
+    QGIS hands a model only the values it is given: a step fed by an omitted model input
+    falls back to the *step algorithm's* default (a buffer of 10 instead of the model's 100),
+    silently. The QGIS dialog avoids this by always sending every value; so does this.
+    """
+    for info in infos:
+        if info.is_output or info.name in values:
+            continue
+        default = alg.parameterDefinition(info.name).defaultValue()
+        if default is None or (hasattr(default, "isNull") and default.isNull()):
+            continue
+        values[info.name] = default
 
 
 def _file_inputs(
@@ -942,6 +997,9 @@ def _pre_run_warnings(
             layer=dem.name(),
         )
 
+    if is_model(alg):
+        model_unit_warnings(alg, values, layers, result)
+
     crss = {lyr.crs().authid() for lyr in layers.values() if lyr.crs().isValid()}
     if len(crss) > 1:
         result.warn(
@@ -1109,6 +1167,8 @@ def _default_layer_name(alg: Any, out: Any, value: Any, layer_outputs: list[Any]
         stem = Path(text.split("|", 1)[0]).stem
         if stem and stem.upper() != name_upper(out):
             return stem
+    if is_model(alg) and out.description():
+        return str(out.description())  # a model's results carry the names its author chose
     if len(layer_outputs) > 1:
         return f"{alg.displayName()}: {out.description()}"
     return str(alg.displayName())
