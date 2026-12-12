@@ -9,6 +9,7 @@ from typing import Annotated, Any, Literal, Optional, TypedDict
 
 import pytest
 
+from orogen_protocol import Ref as _Ref
 from orogen_protocol.schema import (
     Param,
     SchemaError,
@@ -226,3 +227,38 @@ def test_non_object_return_has_no_output_schema() -> None:
         return []
 
     assert function_schema(f).output_schema is None
+
+
+_LayerRef = Annotated[str, _Ref("layer")]
+_CrsRef = Annotated[str, _Ref("crs")]
+
+
+class _RefTools:
+    def clip(
+        self,
+        layer: _LayerRef,
+        masks: list[_LayerRef] | None = None,
+        crs: _CrsRef | None = None,
+        name: str = "x",
+    ) -> None:
+        """Clip.
+
+        Args:
+            layer: The layer.
+            masks: Mask layers.
+            crs: Target CRS.
+            name: A name.
+        """
+
+
+def test_ref_marks_a_parameter_without_changing_its_schema() -> None:
+    from orogen_protocol import ref_kinds
+    from orogen_protocol.schema import function_schema
+
+    assert ref_kinds(_RefTools.clip, skip_first=True) == {"layer": "layer", "masks": "layer",
+                                                      "crs": "crs"}  # fmt: skip
+    props = function_schema(_RefTools.clip, skip_first=True).input_schema["properties"]
+    assert props["layer"] == {"type": "string", "description": "The layer."}
+    assert "x-orogen-ref" not in str(props)
+    with pytest.raises(ValueError, match="unknown reference kind"):
+        _Ref("thing")
