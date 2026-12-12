@@ -200,10 +200,27 @@ def crs_code(srs: str) -> str:
 # ----------------------------------------------------------------------------------------
 
 
+def require_http(url: str) -> str:
+    """Refuse URLs that are not http(s).
+
+    urllib also opens ``file:`` and ``ftp:``, and some URLs come from a server's reply (a STAC
+    ``next`` link, an exportImage ``href``): those must not reach local files.
+    """
+    scheme = urllib.parse.urlsplit(str(url)).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ToolError(
+            f"Refused to open a '{scheme or 'relative'}' URL; only http and https are allowed.",
+            code="invalid_arguments",
+            details={"url": str(url)[:200]},
+        )
+    return str(url)
+
+
 def fetch(url: str, *, timeout: float = _TIMEOUT) -> tuple[bytes, str]:
-    """GET a URL: (body, content type). Server exceptions become ToolErrors."""
+    """GET an http(s) URL: (body, content type). Server exceptions become ToolErrors."""
     from orogen_qgis.describe import redact
 
+    require_http(url)
     req = urllib.request.Request(url, headers=_UA)  # noqa: S310 - http(s) URLs only
     last: Exception | None = None
     for attempt in range(3):
@@ -858,6 +875,17 @@ def _units(
     known = SOILGRIDS_UNITS.get(prop)
     if known is None:
         return
+    if coverage.lower().endswith("_uncertainty"):
+        # Not the property itself: its factor and units do not apply, and the layer's own
+        # convention is not established here, so nothing is converted or labelled.
+        result.warn(
+            "units_uncertain",
+            f"{coverage} is an uncertainty layer, not {prop} itself: the values are as stored "
+            f"and were not divided by {prop}'s factor ({factor_of(prop)}). Check the SoilGrids "
+            "documentation for what they measure before using them.",
+            Severity.WARNING,
+        )
+        return
     raw_units, factor, units = known
     for b in bands:
         b.raw_units = raw_units
@@ -881,6 +909,11 @@ def _units(
         Severity.INFO,
         factor=factor,
     )
+
+
+def factor_of(prop: str) -> int:
+    """The SoilGrids conversion factor of a property (divide stored values by it)."""
+    return int(SOILGRIDS_UNITS[prop][1])
 
 
 def _divide(path: str, factor: float) -> None:
