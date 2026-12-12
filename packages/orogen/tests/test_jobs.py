@@ -294,3 +294,51 @@ async def test_desktop_keeps_job_outputs_after_the_server_stops(tmp_path: Path) 
     finally:
         if root is not None:
             shutil.rmtree(root, ignore_errors=True)
+
+
+async def test_batch_runs_each_set_and_hides_nothing(jobs_app: OrogenApp, tmp_path: Path) -> None:
+    def run(name: str, **params: Any) -> dict[str, Any]:
+        return {"parameters": {"OUTPUT": str(tmp_path / name), **params},
+                "output_names": {"OUTPUT": name}}  # fmt: skip
+
+    batch = await jobs_app.call("batch.run", {
+        "algorithm": "fake:alg",
+        "common": {"SECONDS": 0.1},
+        "runs": [run("a.txt"), run("b.txt", FAIL=True), run("c.txt")],
+    })  # fmt: skip
+    assert not batch["is_error"] and batch["complete"] is False
+    data = batch["data"]
+    assert [r["state"] for r in data["runs"]] == ["done", "failed", "done"]
+    assert (data["done"], data["failed"], data["skipped"]) == (2, 1, 0)
+    assert data["runs"][1]["error"]["code"] == "algorithm_failed"
+    assert (tmp_path / "a.txt").exists() and (tmp_path / "c.txt").exists()
+    assert not (tmp_path / "b.txt").exists()
+    assert batch["warnings"][0]["code"] == "runs_failed"
+    planned = [w for w in batch["warnings"] if w["code"] == "distance_in_degrees"]
+    assert [w["run"] for w in planned] == [0, 1, 2]  # every run's warnings, marked
+    assert planned[0]["message"].startswith("run 0: ")
+
+    stop = await jobs_app.call("batch.run", {
+        "algorithm": "fake:alg", "stop_on_error": True,
+        "runs": [run("d.txt", FAIL=True), run("e.txt")],
+    })  # fmt: skip
+    assert [r["state"] for r in stop["data"]["runs"]] == ["failed", "skipped"]
+    assert not (tmp_path / "e.txt").exists()
+
+    empty = await jobs_app.call("batch.run", {"algorithm": "fake:alg", "runs": []})
+    assert empty["error"]["code"] == "invalid_arguments"
+
+
+async def test_batch_is_no_way_around_a_blocked_run(tmp_path: Path) -> None:
+    from orogen.policy import Policy
+
+    application = OrogenApp(fake_host(), policy=Policy(blocked_tools=("processing.run",)))
+    await application.start()
+    try:
+        refused = await application.call("batch.run", {
+            "algorithm": "fake:alg", "runs": [{"parameters": {"OUTPUT": str(tmp_path / "x")}}],
+        })  # fmt: skip
+        assert refused["error"]["code"] == "tool_blocked"
+        assert not (tmp_path / "x").exists()
+    finally:
+        await application.close()

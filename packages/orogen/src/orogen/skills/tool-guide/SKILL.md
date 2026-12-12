@@ -12,6 +12,8 @@ Tool names are written as you call them (`layers_add`).
 - For analysis use QGIS Processing: processing_search -> processing_describe (shows enum
    options, units, defaults) -> processing_run. Pass layers by name and enum options by label.
    Every output comes back measured (feature counts, raster statistics); check it.
+- The same step over many layers, tiles or parameter values: batch_run (one algorithm, a list
+  of runs, shared parameters in common). Each run is measured; failed runs are listed.
 - Long runs continue in a background QGIS worker: if processing_run returns a job handle,
    call jobs_status(job_id, wait=60) until it finishes (or jobs_cancel). Outputs appear only
    when a job succeeds.
