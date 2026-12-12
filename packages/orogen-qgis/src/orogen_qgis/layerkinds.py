@@ -327,13 +327,28 @@ def find_group(layer: Any, dataset: str | int) -> int:
                     hint=f"Datasets: {', '.join(names)}.")  # fmt: skip
 
 
+def parse_time(text: str) -> Any:
+    """An ISO 8601 date-time as a ``QDateTime``; without a zone it is UTC, not local time.
+
+    Mesh reference times are UTC. Audit 2026-12-12: the "Z" was stripped, so the time was read
+    in the machine's zone and "…T12:00:00Z" picked the 06:00 step in India.
+    """
+    from qgis.PyQt.QtCore import QDateTime, Qt
+
+    text = text.strip()
+    if "T" not in text.upper() and " " not in text:
+        text += "T00:00:00"
+    if not re.search(r"(Z|[+-]\d{2}:?\d{2})$", text, re.IGNORECASE):
+        text += "Z"
+    return QDateTime.fromString(text, Qt.DateFormat.ISODate)
+
+
 def step_at(layer: Any, group: int, when: float | str | None) -> tuple[int, float, str | None]:
     """The time step shown at ``when`` (hours, or an ISO date-time): the last step at or before.
 
     Returns (dataset index, its time in hours, a note when ``when`` falls between steps).
     """
     from qgis.core import QgsMeshDatasetIndex
-    from qgis.PyQt.QtCore import QDateTime, Qt
 
     dp = layer.dataProvider()
     n = dp.datasetCount(group)
@@ -345,7 +360,7 @@ def step_at(layer: Any, group: int, when: float | str | None) -> tuple[int, floa
         if not ref.isValid():
             raise ToolError("This dataset has no reference time; give time in hours.",
                             code="invalid_arguments")  # fmt: skip
-        t = QDateTime.fromString(when.replace("Z", ""), Qt.DateFormat.ISODate)
+        t = parse_time(when)
         if not t.isValid():
             raise ToolError(f"Cannot read time '{when}' (ISO 8601).", code="invalid_arguments")
         hours = ref.msecsTo(t) / 3_600_000.0

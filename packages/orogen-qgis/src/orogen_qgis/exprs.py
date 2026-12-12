@@ -23,7 +23,14 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from orogen_protocol import Severity, ToolError, ToolResult
-from orogen_qgis.attributes import MAX_WKT, canonical_fields, to_json
+from orogen_qgis.attributes import (
+    MAX_WKT,
+    canonical_fields,
+    measure_ellipsoid,
+    measure_scope,
+    refuse_writing_functions,
+    to_json,
+)
 from orogen_qgis.compat import enum
 
 AreaUnits = Literal["m2", "km2", "ha", "acres", "ft2", "mi2"]
@@ -116,6 +123,7 @@ def prepare(
             hint="Fields go in double quotes, text in single quotes: \"name\" = 'river'. "
             "Measures: $area, $length, $perimeter (ellipsoidal).",
         )
+    refuse_writing_functions(expr, what)
     project = QgsProject.instance()
     if layer is not None:
         context = QgsExpressionContext(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
@@ -237,10 +245,8 @@ def _measures(
     if layer is None or not layer.crs().isValid():
         return
     project = QgsProject.instance()
-    ellipsoid = project.ellipsoid()
-    from_layer = not ellipsoid or ellipsoid.upper() == "NONE"
-    if from_layer:
-        ellipsoid = layer.crs().ellipsoidAcronym() or "EPSG:7030"
+    ellipsoid, from_layer = measure_ellipsoid(layer)
+    prepared.context.appendScope(measure_scope(ellipsoid, au, du))  # for aggregates' inner parts
     calc = QgsDistanceArea()
     calc.setSourceCrs(layer.crs(), project.transformContext())
     calc.setEllipsoid(ellipsoid)

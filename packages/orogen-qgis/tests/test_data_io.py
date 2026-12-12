@@ -252,3 +252,73 @@ def test_wfs_completeness_live(registry: Any, project: Any) -> None:
         )
     )
     assert codes(capped)["wfs_incomplete"] == "critical" and capped["complete"] is False
+
+
+# ---------------------------------------------------------------- audit 2026-12-12
+
+
+def _raster_without_crs(path: Path, size: int = 10) -> None:
+    import numpy as np
+    from osgeo import gdal
+
+    ds = gdal.GetDriverByName("GTiff").Create(str(path), size, size, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform((500000.0, 30.0, 0.0, 3400000.0, 0.0, -30.0))
+    ds.GetRasterBand(1).WriteArray(np.arange(size * size, dtype="float32").reshape(size, size))
+    ds = None
+
+
+def test_raster_export_uses_the_layers_crs(registry: Any, project: Any, tmp_path: Path) -> None:
+    """A CRS set on a file without one was dropped, or UTM metres were relabelled as degrees."""
+    from osgeo import gdal, osr
+
+    src = tmp_path / "nocrs.tif"
+    _raster_without_crs(src)
+    ok(registry.call("layers.add", {"source": str(src), "name": "dem", "crs": "EPSG:32644"}))
+    plain = ok(registry.call("layers.export", {"layer": "dem", "path": str(tmp_path / "a.tif")}))
+    assert plain["data"]["crs"] == "EPSG:32644"
+    geo = ok(registry.call("layers.export", {
+        "layer": "dem", "path": str(tmp_path / "b.tif"), "crs": "EPSG:4326",
+    }))  # fmt: skip
+    assert geo["data"]["crs"] == "EPSG:4326"
+    ds = gdal.Open(str(tmp_path / "b.tif"))
+    x, _dx, _, y, _, _dy = ds.GetGeoTransform()
+    assert 80.9 < x < 81.1 and 30.6 < y < 30.8, (x, y)  # 500000 E, 3400000 N in zone 44N
+    assert osr.SpatialReference(ds.GetProjection()).IsGeographic()
+
+
+def test_create_never_replaces_a_file_a_layer_reads(
+    registry: Any, project: Any, tmp_path: Path
+) -> None:
+    path = str(tmp_path / "sites.gpkg")
+    spec = {"name": "sites", "geometry": "point", "path": path,
+            "fields": [{"name": "k", "type": "integer"}]}  # fmt: skip
+    ok(registry.call("layers.create", spec))
+    again = registry.call("layers.create", {**spec, "name": "other", "overwrite": True})
+    assert again["is_error"] and again["error"]["code"] == "output_in_use", again
+    assert project.mapLayersByName("sites")[0].fields().names() == ["fid", "k"]
+
+
+def test_csv_codes_keep_their_leading_zeros(registry: Any, project: Any, tmp_path: Path) -> None:
+    """Type detection read "01234" as 1234, which breaks joins on codes."""
+    path = tmp_path / "codes.csv"
+    path.write_text("lon,lat,code,count\n78.1,30.2,01234,007\n78.2,30.3,56789,12\n")
+    res = registry.call("layers.add", {"source": str(path)})
+    assert not res["is_error"] and "kept_as_text" in {w["code"] for w in res["warnings"]}
+    rows = ok(registry.call("layers.features", {"layer": "codes"}))["data"]["features"]
+    assert [r["attributes"]["code"] for r in rows] == ["01234", "56789"]
+    assert [r["attributes"]["count"] for r in rows] == ["007", "12"]
+
+
+def test_suggest_projected_refuses_a_box_that_is_not_lon_lat(registry: Any, project: Any) -> None:
+    def suggest(**args: Any) -> dict[str, Any]:
+        result: dict[str, Any] = registry.call("crs.suggest_projected", args)
+        return result
+
+    metres = suggest(extent={"xmin": 500000, "ymin": 3400000, "xmax": 510000, "ymax": 3410000})
+    assert metres["is_error"] and metres["error"]["code"] == "invalid_arguments"
+    assert "crs" in metres["error"]["hint"]
+    ok(suggest(extent={"xmin": 500000, "ymin": 3400000, "xmax": 510000, "ymax": 3410000,
+                       "crs": "EPSG:32644"}))  # fmt: skip
+    ok(registry.call("layers.create", {"name": "empty", "geometry": "point"}))
+    empty = suggest(layer="empty")
+    assert empty["is_error"] and empty["error"]["code"] == "invalid_arguments", empty

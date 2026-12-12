@@ -172,6 +172,8 @@ def prepared_request(
 
     request = QgsFeatureRequest()
     context = QgsExpressionContext(QgsExpressionContextUtils.globalProjectLayerScopes(layer))
+    ellipsoid, _from_layer = measure_ellipsoid(layer)
+    context.appendScope(measure_scope(ellipsoid))
     request.setExpressionContext(context)
     if filter_expr:
         expr = QgsExpression(filter_expr)
@@ -182,6 +184,7 @@ def prepared_request(
                 hint='Example: "population" > 1000 AND "type" = \'river\' (fields in double '
                 "quotes, text in single quotes).",
             )
+        refuse_writing_functions(expr, "filter")
         names = {f.name() for f in layer.fields()}
         unknown = [
             c
@@ -201,6 +204,86 @@ def prepared_request(
             )
         request.setFilterExpression(filter_expr)
     return request
+
+
+_TRUE_TEXT = frozenset({"true", "t", "yes", "y", "1"})
+_FALSE_TEXT = frozenset({"false", "f", "no", "n", "0"})
+
+
+def text_conversion_problem(value: str, converted: Any) -> str | None:
+    """Why storing the text ``value`` as ``converted`` would change it, or None if it is exact.
+
+    QGIS converts text leniently: "2.7" becomes 3 in an integer field, "1,5" becomes 15.0 and
+    any non-empty text becomes true (audit 2026-12-12). A changed value is refused, not stored.
+    """
+    if isinstance(converted, str) or converted is None:
+        return None
+    text = value.strip()
+    if isinstance(converted, bool):
+        expected = (
+            True if text.lower() in _TRUE_TEXT else False if text.lower() in _FALSE_TEXT else None
+        )
+        return None if expected is converted else f"the text {value!r} is not true or false"
+    if isinstance(converted, (int, float)):
+        try:
+            number = float(text)
+        except ValueError:
+            return f"the text {value!r} is not a plain number (it would be stored as {converted!r})"
+        if not math.isfinite(number) or number != float(converted):
+            return f"the text {value!r} would be stored as {converted!r}"
+    return None
+
+
+#: Expression functions that change something outside QGIS; expressions here only read.
+WRITING_FUNCTIONS = frozenset({"sqlite_fetch_and_increment"})
+
+
+def refuse_writing_functions(expr: Any, what: str = "expression") -> None:
+    """Refuse an expression that would write (audit 2026-12-12: a read-only tool wrote a file)."""
+    used = {f.lower() for f in expr.referencedFunctions()} & WRITING_FUNCTIONS
+    if used:
+        raise ToolError(
+            f"The {what} calls {', '.join(sorted(used))}(), which writes to a database file.",
+            code="not_allowed",
+            hint="Orogen evaluates expressions read-only. Use db_execute for database writes.",
+        )
+
+
+def measure_ellipsoid(layer: Any) -> tuple[str, bool]:
+    """The ellipsoid $area/$length/$perimeter use, and whether it came from the layer.
+
+    A project without an ellipsoid (the default for a new headless project) makes QGIS measure
+    on the plane, which in a geographic CRS means square degrees scaled at the equator. Orogen
+    always measures on an ellipsoid: the project's, else the layer CRS's, else WGS 84.
+    """
+    from qgis.core import QgsProject
+
+    ellipsoid = QgsProject.instance().ellipsoid()
+    if ellipsoid and ellipsoid.upper() != "NONE":
+        return ellipsoid, False
+    crs = layer.crs() if layer is not None else None
+    return (
+        crs.ellipsoidAcronym() if crs is not None and crs.isValid() else ""
+    ) or "EPSG:7030", True
+
+
+def measure_scope(ellipsoid: str, area_unit: Any = None, distance_unit: Any = None) -> Any:
+    """A context scope that makes every measure in an evaluation use ``ellipsoid`` and units.
+
+    Setting a calculator on one expression is not enough: aggregates (``sum($area)``) and
+    request filters evaluate inner expressions that take the ellipsoid and units from the
+    context's project variables. Audit 2026-12-12: ``sum($area)`` was planar while the result
+    said ellipsoidal.
+    """
+    from qgis.core import QgsExpressionContextScope, QgsUnitTypes
+
+    scope = QgsExpressionContextScope("orogen_measures")
+    scope.setVariable("project_ellipsoid", ellipsoid)
+    if area_unit is not None:
+        scope.setVariable("project_area_units", QgsUnitTypes.toString(area_unit))
+    if distance_unit is not None:
+        scope.setVariable("project_distance_units", QgsUnitTypes.toString(distance_unit))
+    return scope
 
 
 def read_features(

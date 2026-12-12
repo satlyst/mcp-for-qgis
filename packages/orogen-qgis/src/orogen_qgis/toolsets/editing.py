@@ -34,7 +34,13 @@ from typing import Any, TypedDict
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis import policy
-from orogen_qgis.attributes import canonical_fields, prepared_request, to_json, vector_layer
+from orogen_qgis.attributes import (
+    canonical_fields,
+    prepared_request,
+    text_conversion_problem,
+    to_json,
+    vector_layer,
+)
 from orogen_qgis.compat import enum, no_geometry_flag
 from orogen_qgis.toolsets.layers import resolve_layer
 
@@ -420,6 +426,7 @@ class EditsToolset(Toolset):
             stop: End the edit session after saving.
         """
         lyr = vector_layer(resolve_layer(layer))
+        _refuse_protected(lyr, "saved")
         if not lyr.isEditable():
             raise ToolError(f"'{lyr.name()}' is not being edited.", code="not_editing",
                             hint="Nothing to save.")  # fmt: skip
@@ -444,6 +451,7 @@ class EditsToolset(Toolset):
             stop: End the edit session.
         """
         lyr = vector_layer(resolve_layer(layer))
+        _refuse_protected(lyr, "discarded")
         if not lyr.isEditable():
             raise ToolError(f"'{lyr.name()}' is not being edited.", code="not_editing")
         counts = _counts(lyr)
@@ -541,6 +549,22 @@ def _collect_added(layer: Any, out: list[int]) -> Iterator[None]:
         yield
     finally:
         layer.committedFeaturesAdded.disconnect(added)
+
+
+def _refuse_protected(lyr: Any, verb: str) -> None:
+    """Ending an edit session on a protected layer touches the user's own unsaved edits.
+
+    In QGIS Desktop the user may be editing a protected layer themselves (it is not locked
+    there). Audit 2026-12-12: a commit was saved, then rolled back as protected, and the
+    user's edits were in neither the session nor the file.
+    """
+    if policy.current().is_protected(lyr):
+        raise ToolError(
+            f"'{lyr.name()}' is a protected layer; its edits cannot be {verb} by a tool.",
+            code="protected_layer",
+            hint="Protected layers are set in the Orogen policy. Ask the user to save or "
+            "discard the edits in QGIS.",
+        )
 
 
 def _editable_layer(ref: str) -> Any:
@@ -683,6 +707,14 @@ def convert(fld: Any, value: Any, where: str) -> Any:
         converted = fld.convertCompatible(value)
     except ValueError as exc:
         raise ToolError(f"{where}: {exc}", code="invalid_value") from exc
+    if isinstance(value, str):
+        problem = text_conversion_problem(value, converted)
+        if problem:
+            raise ToolError(
+                f"{where}: {problem} (field type {fld.typeName()}).",
+                code="invalid_value",
+                hint="Send a number or true/false, not text, or change the field type.",
+            )
     if isinstance(value, bool) != isinstance(converted, bool) and isinstance(value, bool):
         raise ToolError(f"{where}: true/false cannot be stored in a {fld.typeName()} field.",
                         code="invalid_value")  # fmt: skip

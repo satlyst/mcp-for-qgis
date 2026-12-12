@@ -153,3 +153,73 @@ def test_redact() -> None:
     uri = "/vsicurl/https://x.blob/a.tif?st=1&sig=abc%2F123&se=2&api_key=K"
     assert redact(uri) == "/vsicurl/https://x.blob/a.tif?st=1&sig=REDACTED&se=2&api_key=REDACTED"
     assert redact("dbname='x' password=hunter2 host=h") == "dbname='x' password=REDACTED host=h"
+
+
+# ---------------------------------------------------------------- audit 2026-12-12
+
+
+def test_unknown_ellipsoid_is_refused(registry: Any, project: Any) -> None:
+    """QGIS stores an unknown ellipsoid name and then measures on the plane."""
+    bad = registry.call("project.set_crs", {"crs": "EPSG:4326", "ellipsoid": "garbage"})
+    assert bad["is_error"] and bad["error"]["code"] == "invalid_arguments"
+    good = registry.call("project.set_crs", {"crs": "EPSG:4326", "ellipsoid": "epsg:7030"})
+    assert not good["is_error"] and project.ellipsoid() == "EPSG:7030"
+    assert not registry.call("project.set_crs", {"crs": "EPSG:4326", "ellipsoid": "NONE"})[
+        "is_error"
+    ]
+
+
+def test_unsaved_layer_edits_are_not_dropped_silently(
+    registry: Any, project: Any, tmp_path: Path
+) -> None:
+    """Edits in an edit session do not make the project dirty; closing or removing lost them."""
+    made = registry.call("layers.create", {
+        "name": "sites", "geometry": "point", "path": str(tmp_path / "sites.gpkg"),
+        "fields": [{"name": "k", "type": "integer"}],
+    })  # fmt: skip
+    assert not made["is_error"], made
+    assert not registry.call("project.save", {"path": str(tmp_path / "p.qgz")})["is_error"]
+    assert not registry.call("edits.start", {"layer": "sites"})["is_error"]
+    added = registry.call("features.add", {
+        "layer": "sites", "features": [{"geometry": "POINT (1 1)", "attributes": {"k": 1}}],
+    })  # fmt: skip
+    assert not added["is_error"], added
+    project.setDirty(False)
+    for tool, args in (
+        ("project.new", {}),
+        ("project.open", {"path": str(tmp_path / "p.qgz")}),
+        ("layers.remove", {"layer": "sites"}),
+    ):
+        refused = registry.call(tool, args)
+        assert refused["is_error"] and refused["error"]["code"] == "unsaved_changes", refused
+    assert project.mapLayersByName("sites")[0].isModified()
+    assert not registry.call("layers.remove", {"layer": "sites", "discard_edits": True})["is_error"]
+
+
+def test_tools_do_not_end_the_users_edit_session_on_a_protected_layer(
+    registry: Any, project: Any, tmp_path: Path
+) -> None:
+    """QGIS Desktop does not lock protected layers: the user may be editing one."""
+    from orogen_qgis import policy
+
+    made = registry.call("layers.create", {
+        "name": "parcels", "geometry": "point", "path": str(tmp_path / "parcels.gpkg"),
+    })  # fmt: skip
+    assert not made["is_error"], made
+    layer = project.mapLayersByName("parcels")[0]
+    before = policy.current()
+    policy.set_current(policy.HostPolicy(protected_layers=("parcels",)))
+    try:
+        assert layer.startEditing()  # the user, in the QGIS window
+        from qgis.core import QgsFeature, QgsGeometry, QgsPointXY
+
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(1, 1)))
+        assert layer.addFeature(feature)
+        for tool in ("edits.commit", "edits.rollback"):
+            refused = registry.call(tool, {"layer": "parcels"})
+            assert refused["is_error"] and refused["error"]["code"] == "protected_layer", refused
+            assert layer.isEditable() and layer.isModified() and layer.featureCount() == 1
+    finally:
+        layer.rollBack()
+        policy.set_current(before)

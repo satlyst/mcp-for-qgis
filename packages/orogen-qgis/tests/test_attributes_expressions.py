@@ -134,6 +134,44 @@ def test_area_is_ellipsoidal_without_project_ellipsoid(registry: Any, cells: Any
     assert codes(length)["length_of_polygon"] == "warning" and ok(length)["nulls"] == 4
 
 
+def test_area_inside_aggregates_and_filters_is_ellipsoidal(registry: Any, cells: Any) -> None:
+    """Audit 2026-12-12: sum($area) was planar (12392... for a 6123 km2 cell) but said ellipsoidal.
+
+    Aggregates and request filters evaluate inner expressions that take the ellipsoid and the
+    units from the context, not from the calculator set on the outer expression.
+    """
+    total = sum(cell_area(lon, lat, lon + 1, lat + 1) for lon, lat, *_ in CELLS) / 1e6
+    summed = ok(registry.call(
+        "expressions.evaluate", {"expression": "sum($area)", "layer": "cells", "area_units": "km2"}
+    ))  # fmt: skip
+    assert summed["values"][0]["value"] == pytest.approx(total, rel=1e-4)
+    assert summed["measures"] == ["$area: ellipsoidal on WGS 84 (EPSG:7030), in km²"]
+    grouped = ok(registry.call("expressions.evaluate", {
+        "expression": 'sum($area, group_by:="district")', "layer": "cells", "area_units": "ha",
+    }))  # fmt: skip
+    by_district: dict[int, float] = {}
+    for lon, lat, district, *_ in CELLS:
+        by_district[district] = by_district.get(district, 0.0) + (
+            cell_area(lon, lat, lon + 1, lat + 1) / 1e4
+        )
+    for (_lon, _lat, district, *_), got in zip(CELLS, grouped["values"], strict=True):
+        assert got["value"] == pytest.approx(by_district[district], rel=1e-4)
+
+    # The first cell is 10642 km2 on the ellipsoid; QGIS's planar figure would be 12392 km2.
+    smallest = min(cell_area(lon, lat, lon + 1, lat + 1) for lon, lat, *_ in CELLS)
+    over = ok(registry.call("layers.features", {
+        "layer": "cells", "filter": f"$area > {smallest * 1.0001}", "geometry": "none",
+    }))  # fmt: skip
+    expected = sum(
+        cell_area(lon, lat, lon + 1, lat + 1) > smallest * 1.0001 for lon, lat, *_ in CELLS
+    )
+    assert len(over["features"]) == expected < len(CELLS)
+    none = ok(registry.call("layers.features", {
+        "layer": "cells", "filter": "$area > 12350e6", "geometry": "none",
+    }))  # fmt: skip
+    assert none["features"] == []  # planar: 12392 km2 each, all would match
+
+
 def test_transform_back_to_degrees_is_caught(registry: Any, project: Any) -> None:
     """Real-data test (Mandakini, EPSG:32644): this gave 0.154 'square degrees' unflagged."""
     from qgis.core import QgsFeature, QgsGeometry, QgsVectorLayer
@@ -577,3 +615,48 @@ def test_spatial_join(registry: Any, cells: Any, project: Any) -> None:
     assert ok(wells_out)["joined"] == 3
     dup = registry.call("fields.spatial_join", {"layer": "cells", "join_layer": "wells"})
     assert dup["error"]["code"] == "already_exists"
+
+
+# ----------------------------------------------------------------------------------------
+# audit 2026-12-12
+# ----------------------------------------------------------------------------------------
+
+
+def test_expressions_cannot_write(registry: Any, cells: Any, tmp_path: Path) -> None:
+    """A read-only tool incremented a counter in a SQLite file."""
+    db = tmp_path / "seq.sqlite"
+    text = f"sqlite_fetch_and_increment('{db}', 'seq', 'value', 'name', 'n')"
+    for tool, args in (
+        ("expressions.evaluate", {"expression": text}),
+        ("layers.features", {"layer": "cells", "filter": f"{text} > 0"}),
+    ):
+        refused = registry.call(tool, args)
+        assert refused["is_error"] and refused["error"]["code"] == "not_allowed", refused
+    assert not db.exists()
+
+
+def test_text_is_not_silently_altered_when_stored(registry: Any, project: Any) -> None:
+    """ "2.7" became 3, "1,5" became 15.0 and "maybe" became true."""
+    ok(registry.call("layers.create", {
+        "name": "t", "geometry": "none",
+        "fields": [{"name": "i", "type": "integer"}, {"name": "d", "type": "double"},
+                   {"name": "b", "type": "boolean"}, {"name": "s", "type": "string"}],
+    }))  # fmt: skip
+
+    def add(**attributes: Any) -> dict[str, Any]:
+        result: dict[str, Any] = registry.call(
+            "features.add", {"layer": "t", "features": [{"attributes": attributes}]}
+        )
+        return result
+
+    for bad in ({"i": "2.7"}, {"d": "1,5"}, {"b": "maybe"}, {"i": "12abc"}):
+        refused = add(**bad)
+        assert refused["is_error"] and refused["error"]["code"] == "invalid_value", (bad, refused)
+    ok(add(i="7", d=" 1.5 ", b="true", s="2.7"))
+    row = ok(registry.call("layers.features", {"layer": "t"}))["features"][0]["attributes"]
+    assert row == {"i": 7, "d": 1.5, "b": True, "s": "2.7"}
+
+    calc = registry.call("fields.calculate", {
+        "layer": "t", "field": "d", "expression": "'1,5'", "overwrite": True,
+    })  # fmt: skip
+    assert calc["is_error"] and "would be stored" in str(calc["error"])
