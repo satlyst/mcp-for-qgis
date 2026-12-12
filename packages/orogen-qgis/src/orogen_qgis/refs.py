@@ -40,10 +40,78 @@ FileOut = Annotated[str, Ref("file_out")]
 REF_ERRORS = {
     "layer": ("not_found", "ambiguous_layer"),
     "crs": ("invalid_crs",),
-    "field": ("unknown_field",),
-    "file_in": ("not_found", "invalid_arguments"),
-    "file_out": ("invalid_arguments", "path_not_allowed"),
+    "field": ("not_found",),
+    "file_in": ("invalid_arguments",),
+    "file_out": ("invalid_arguments",),
 }
+
+
+def check(kind: str, value: Any) -> None:
+    """Check one reference argument before its tool runs (the registry's reference checker).
+
+    Layers and CRSs can be checked without knowing the tool; a field needs its layer and a
+    file its allowed suffixes, so the tools check those themselves.
+
+    Raises:
+        ToolError: As :func:`layer` and :func:`crs`.
+    """
+    if kind == "layer":
+        layer(value)
+    elif kind == "crs":
+        crs(value)
+    elif kind in ("file_in", "file_out"):
+        absolute_path(value)
+
+
+def absolute_path(path: Any) -> None:
+    """Refuse a file reference that is not an absolute path.
+
+    A relative path would be read against the QGIS process's folder, which the caller does
+    not know.
+
+    Raises:
+        ToolError: ``invalid_arguments``.
+    """
+    from pathlib import Path
+
+    if not isinstance(path, str) or not Path(path).expanduser().is_absolute():
+        raise ToolError(
+            f"Paths must be absolute, got '{path}'.",
+            code="invalid_arguments",
+            hint="Pass a full path such as /data/result.gpkg.",
+        )
+
+
+def transform_box(rect: Any, src: Any, dest: Any, *, what: str = "extent") -> Any:
+    """``rect`` in ``dest``; a null rectangle for one that has no place (an empty layer).
+
+    Raises:
+        ToolError: ``transform_failed`` when the box cannot be expressed in ``dest`` (it lies
+            outside the area the CRS covers). QGIS raises QgsCsException there, which used to
+            reach the caller as an internal error.
+    """
+    from qgis.core import QgsCoordinateTransform, QgsCsException, QgsProject, QgsRectangle
+
+    corners = (rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum())
+    if rect.isNull() or not all(map(math.isfinite, corners)):
+        return QgsRectangle()
+    if not src.isValid() or not dest.isValid() or src == dest:
+        return rect
+    try:
+        out = QgsCoordinateTransform(src, dest, QgsProject.instance()).transformBoundingBox(rect)
+    except QgsCsException as exc:
+        raise ToolError(
+            f"The {what} cannot be expressed in {dest.authid() or 'the target CRS'}: it lies "
+            f"outside the area that CRS covers.",
+            code="transform_failed",
+            hint="Pass an extent inside the CRS's area, or use a CRS that covers the data "
+            "(crs_suggest_projected).",
+            details={"from": src.authid(), "to": dest.authid(), "qgis": str(exc)[:300]},
+        ) from exc
+    if not all(map(math.isfinite, (out.xMinimum(), out.yMinimum(), out.xMaximum(),
+                                    out.yMaximum()))):  # fmt: skip
+        return QgsRectangle()
+    return out
 
 
 def find_layer(ref: Any) -> Any:

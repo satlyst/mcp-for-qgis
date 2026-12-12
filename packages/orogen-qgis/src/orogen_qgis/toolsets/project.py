@@ -12,6 +12,7 @@ from orogen_protocol import Param, Severity, ToolError, ToolResult, Toolset, too
 from orogen_qgis import refs
 from orogen_qgis.describe import CrsInfo, crs_info, crs_warnings
 from orogen_qgis.paths import existing_file, writable_target
+from orogen_qgis.refs import CrsRef, FileIn, FileOut
 
 PROJECT_SUFFIXES = (".qgz", ".qgs")
 
@@ -54,7 +55,7 @@ def _info(project: Any) -> ProjectInfo:
     )
 
 
-def parse_crs(crs: str) -> Any:
+def parse_crs(crs: CrsRef) -> Any:
     """Turn ``EPSG:32644``, a WKT string or a PROJ string into a valid CRS.
 
     Raises:
@@ -127,7 +128,7 @@ class ProjectToolset(Toolset):
         return _info(project)
 
     @tool(destructive=True)
-    def open(self, path: str, discard_changes: bool = False) -> ToolResult[ProjectInfo]:
+    def open(self, path: FileIn, discard_changes: bool = False) -> ToolResult[ProjectInfo]:
         """Open a project file (.qgz or .qgs), replacing the current project.
 
         Args:
@@ -156,7 +157,7 @@ class ProjectToolset(Toolset):
         return result
 
     @tool(destructive=False)
-    def save(self, path: str | None = None, overwrite: bool = False) -> ToolResult[ProjectInfo]:
+    def save(self, path: FileOut | None = None, overwrite: bool = False) -> ToolResult[ProjectInfo]:
         """Save the project, to its current file or to a new path.
 
         Args:
@@ -203,7 +204,7 @@ class ProjectToolset(Toolset):
         return result
 
     @tool(destructive=False, idempotent=True)
-    def set_crs(self, crs: str, ellipsoid: str | None = None) -> ToolResult[ProjectInfo]:
+    def set_crs(self, crs: CrsRef, ellipsoid: str | None = None) -> ToolResult[ProjectInfo]:
         """Set the project CRS (affects rendering and new layers; does not reproject data).
 
         The project ellipsoid (used for $area, $length and ellipsoidal distances) follows the

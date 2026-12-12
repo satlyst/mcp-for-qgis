@@ -18,6 +18,7 @@ from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.attributes import canonical_fields, vector_layer
 from orogen_qgis.compat import enum
 from orogen_qgis.paths import guard_write, is_remote
+from orogen_qgis.refs import FileIn, FileOut, LayerRef
 from orogen_qgis.toolsets.layers import resolve_layer
 
 #: Most categories a categorized style will create.
@@ -108,7 +109,7 @@ class StyleToolset(Toolset):
     @tool(idempotent=True)
     def vector(
         self,
-        layer: str,
+        layer: LayerRef,
         mode: VectorMode = "single",
         *,
         field: str | None = None,
@@ -153,6 +154,15 @@ class StyleToolset(Toolset):
         if mode == "single":
             from qgis.core import QgsSingleSymbolRenderer
 
+            if field:  # asking for a field and getting one colour is a wrong map, not a style
+                raise ToolError(
+                    f"field ('{field}') is not used by mode 'single', which draws every "
+                    "feature alike.",
+                    code="invalid_arguments",
+                    hint="Pass mode='categorized' (one colour per value) or 'graduated' "
+                    "(classes of numbers), or leave field out.",
+                )
+
             renderer: Any = QgsSingleSymbolRenderer(base)
             out.renderer = "singleSymbol"
             out.classes = [StyleClass(lyr.name(), _hex(base.color()))]
@@ -183,7 +193,7 @@ class StyleToolset(Toolset):
     @tool(idempotent=True)
     def raster(
         self,
-        layer: str,
+        layer: LayerRef,
         mode: RasterMode = "pseudocolor",
         *,
         band: int = 1,
@@ -293,7 +303,7 @@ class StyleToolset(Toolset):
     @tool(idempotent=True)
     def labels(
         self,
-        layer: str,
+        layer: LayerRef,
         field: str | None = None,
         *,
         expression: str | None = None,
@@ -364,7 +374,9 @@ class StyleToolset(Toolset):
         return result
 
     @tool(destructive=False)
-    def save_qml(self, layer: str, path: str, *, overwrite: bool = False) -> ToolResult[QmlResult]:
+    def save_qml(
+        self, layer: LayerRef, path: FileOut, *, overwrite: bool = False
+    ) -> ToolResult[QmlResult]:
         """Save a layer's style to a QML file.
 
         Args:
@@ -386,7 +398,7 @@ class StyleToolset(Toolset):
         return ToolResult(data=QmlResult(lyr.name(), target))
 
     @tool(idempotent=True)
-    def load_qml(self, layer: str, path: str) -> ToolResult[QmlResult]:
+    def load_qml(self, layer: LayerRef, path: FileIn) -> ToolResult[QmlResult]:
         """Apply a style from a QML file.
 
         Args:
@@ -586,6 +598,22 @@ def _graduated(
                 code="invalid_arguments",
                 hint="Use mode='categorized' for text values.",
             )
+    else:  # an expression: every field it reads must exist
+        from qgis.core import QgsExpression, QgsFeatureRequest
+
+        expr = QgsExpression(name)
+        if expr.hasParserError():
+            raise ToolError(
+                f"'{name}' is neither a field of '{layer.name()}' nor a valid expression: "
+                f"{expr.parserErrorString().strip()}",
+                code="invalid_arguments",
+                hint=f"Fields: {', '.join(f.name() for f in fields)[:400]}",
+            )
+        known = {f.name() for f in fields}
+        unknown = [c for c in expr.referencedColumns()
+                   if c not in known and c != QgsFeatureRequest.ALL_ATTRIBUTES]  # fmt: skip
+        if unknown:
+            canonical_fields(layer, unknown, None)  # not_found, with the closest names
     if method == "log":
         # Checked here, not from the breaks: QGIS versions differ in what they return for a
         # logarithm of zero or a negative number (NaN breaks, or classes that hide the values).

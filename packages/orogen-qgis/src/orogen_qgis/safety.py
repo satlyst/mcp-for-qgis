@@ -8,7 +8,7 @@ import logging
 from typing import Any
 
 from orogen_protocol import ToolRegistry
-from orogen_qgis import journal, policy
+from orogen_qgis import journal, policy, refs
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +23,7 @@ def install(registry: ToolRegistry, *, lock_layers: bool = True) -> None:
 
     registry.add_middleware(journal.middleware)
     registry.add_middleware(_note_protected)
+    registry.set_ref_checker(refs.check)
     if not lock_layers:
         return
     project = QgsProject.instance()

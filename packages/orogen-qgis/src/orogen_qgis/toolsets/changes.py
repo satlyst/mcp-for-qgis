@@ -65,7 +65,7 @@ class ChangesToolset(Toolset):
         Args:
             limit: Most entries returned.
             include_reverted: Include entries already reverted.
-            layer: Only changes to this layer (name).
+            layer: Only changes to this layer, by name (it may have been removed since).
         """
         entries = list(reversed(JOURNAL.entries))
         if not include_reverted:

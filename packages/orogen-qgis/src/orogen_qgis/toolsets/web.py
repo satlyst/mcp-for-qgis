@@ -11,9 +11,10 @@ from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis import coverage
 from orogen_qgis.coverage import CoverageDownload
 from orogen_qgis.paths import guard_write
+from orogen_qgis.refs import CrsRef, FileOut
 
 
-def resolve_aoi(aoi: str | None, bbox: list[float] | None, aoi_crs: str | None) -> tuple[
+def resolve_aoi(aoi: str | None, bbox: list[float] | None, aoi_crs: CrsRef | None) -> tuple[
     tuple[float, float, float, float], Any
 ]:  # fmt: skip
     """An AOI rectangle and its CRS, from a layer's extent or a bbox."""
@@ -58,14 +59,14 @@ class WebToolset(Toolset):
         self,
         service: Literal["wcs", "arcgis_image"],
         url: str,
-        path: str,
+        path: FileOut,
         *,
         coverage_id: str | None = None,
         aoi: str | None = None,
         bbox: list[float] | None = None,
-        aoi_crs: str | None = None,
+        aoi_crs: CrsRef | None = None,
         version: Literal["auto", "2.0.1", "1.0.0"] = "auto",
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         nodata: float | None = None,
         values: Literal["physical", "raw"] = "physical",
         bands: list[int] | None = None,

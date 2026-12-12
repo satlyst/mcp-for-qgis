@@ -17,7 +17,7 @@ from typing import Any, Literal
 from orogen_protocol import Image, Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.compat import enum
 from orogen_qgis.paths import guard_write, writable_target
-from orogen_qgis.refs import read_rectangle
+from orogen_qgis.refs import CrsRef, FileOut, LayerRef, read_rectangle, transform_box
 
 Page = Literal["A4", "A3", "A2", "A1", "A0", "Letter", "Legal", "Tabloid"]
 Orientation = Literal["landscape", "portrait"]
@@ -236,13 +236,13 @@ class LayoutToolset(Toolset):
         subtitle: str | None = None,
         page: Page = "A4",
         orientation: Orientation = "landscape",
-        layers: list[str] | None = None,
+        layers: list[LayerRef] | None = None,
         theme: str | None = None,
         extent: dict[str, Any] | str | None = None,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         fit_frame: bool = True,
         legend: bool = True,
-        legend_layers: list[str] | None = None,
+        legend_layers: list[LayerRef] | None = None,
         legend_units: dict[str, str] | None = None,
         scalebar: bool = True,
         north_arrow: bool = True,
@@ -316,21 +316,21 @@ class LayoutToolset(Toolset):
     def create_atlas(
         self,
         name: str,
-        coverage: str,
+        coverage: LayerRef,
         *,
         title: str | None = None,
         page_name: str | None = None,
         filter: str | None = None,
         sort_by: str | None = None,
         descending: bool = False,
-        layers: list[str] | None = None,
+        layers: list[LayerRef] | None = None,
         theme: str | None = None,
         margin: float = 0.1,
         scale: float | None = None,
         page: Page = "A4",
         orientation: Orientation = "landscape",
         legend: bool = True,
-        legend_layers: list[str] | None = None,
+        legend_layers: list[LayerRef] | None = None,
         legend_units: dict[str, str] | None = None,
         north_arrow: bool = True,
         credits: str | None = None,
@@ -502,7 +502,7 @@ class LayoutToolset(Toolset):
     def export(
         self,
         layout: str,
-        path: str,
+        path: FileOut,
         *,
         dpi: int = 300,
         overwrite: bool = False,
@@ -574,7 +574,7 @@ class LayoutToolset(Toolset):
     def export_atlas(
         self,
         layout: str,
-        path: str,
+        path: FileOut,
         *,
         image_format: Literal["png", "jpg", "pdf"] = "png",
         dpi: int = 150,
@@ -682,7 +682,7 @@ def _map_layers(refs: list[str] | None) -> list[Any]:
     return [n.layer() for n in root.findLayers() if n.isVisible() and n.layer() is not None]
 
 
-def _crs(crs: str | None) -> Any:
+def _crs(crs: CrsRef | None) -> Any:
     from qgis.core import QgsProject
 
     from orogen_qgis.toolsets.project import parse_crs
@@ -696,12 +696,12 @@ def _crs(crs: str | None) -> Any:
 
 
 def _extent(extent: dict[str, Any] | str | None, layers: list[Any], crs: Any) -> Any:
-    from qgis.core import QgsCoordinateTransform, QgsProject, QgsRectangle
+    from qgis.core import QgsProject, QgsRectangle
 
     from orogen_qgis.toolsets.layers import resolve_layer
     from orogen_qgis.toolsets.project import parse_crs
 
-    project = QgsProject.instance()
+    QgsProject.instance()
     if isinstance(extent, str):
         try:
             lyr = resolve_layer(extent)
@@ -711,19 +711,20 @@ def _extent(extent: dict[str, Any] | str | None, layers: list[Any], crs: Any) ->
             from orogen_qgis.toolsets.views import named_extent
 
             return named_extent(extent, crs)  # a bookmark: exactly the saved extent
-        rect = QgsCoordinateTransform(lyr.crs(), crs, project).transformBoundingBox(lyr.extent())
+        rect = transform_box(lyr.extent(), lyr.crs(), crs, what=f"extent of '{lyr.name()}'")
         rect = rect.buffered(max(rect.width(), rect.height()) * FRAME_PAD)  # nothing on the frame
     elif isinstance(extent, dict):
         rect, given = read_rectangle(extent)
         src = parse_crs(given) if given else crs
-        if src != crs:
-            rect = QgsCoordinateTransform(src, crs, project).transformBoundingBox(rect)
+        rect = transform_box(rect, src, crs)
     else:
         rect = None
         for lyr in layers:
             if lyr.providerType() == "wms":  # tiles cover the world: frame the data instead
                 continue
-            box = QgsCoordinateTransform(lyr.crs(), crs, project).transformBoundingBox(lyr.extent())
+            box = transform_box(lyr.extent(), lyr.crs(), crs, what=f"extent of '{lyr.name()}'")
+            if box.isNull():  # an empty layer has no place on the map
+                continue
             if rect is None:
                 rect = QgsRectangle(box)
             else:
@@ -737,7 +738,7 @@ def _extent(extent: dict[str, Any] | str | None, layers: list[Any], crs: Any) ->
     return rect
 
 
-def _theme_or_layers(theme: str | None, layers: list[str] | None) -> list[Any]:
+def _theme_or_layers(theme: str | None, layers: list[LayerRef] | None) -> list[Any]:
     if theme and layers:
         raise ToolError("Give layers or theme, not both.", code="invalid_arguments")
     if theme:

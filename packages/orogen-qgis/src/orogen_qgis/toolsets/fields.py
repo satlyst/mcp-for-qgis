@@ -31,6 +31,7 @@ from orogen_qgis.attributes import (
 )
 from orogen_qgis.compat import enum, no_geometry_flag
 from orogen_qgis.exprs import AreaUnits, DistanceUnits, is_number, kind_of, plain, prepare
+from orogen_qgis.refs import FieldRef, LayerRef
 from orogen_qgis.toolsets.layers import resolve_layer
 
 FieldType = Literal["integer", "integer64", "double", "string", "date", "datetime", "boolean"]
@@ -191,7 +192,7 @@ class FieldsToolset(Toolset):
     @tool(destructive=True)
     def calculate(
         self,
-        layer: str,
+        layer: LayerRef,
         field: str,
         expression: str,
         *,
@@ -262,7 +263,7 @@ class FieldsToolset(Toolset):
     @tool(destructive=False)
     def add(
         self,
-        layer: str,
+        layer: LayerRef,
         name: str,
         type: FieldType,
         *,
@@ -290,7 +291,7 @@ class FieldsToolset(Toolset):
         return result
 
     @tool(destructive=True)
-    def rename(self, layer: str, field: str, new_name: str) -> ToolResult[FieldChange]:
+    def rename(self, layer: LayerRef, field: FieldRef, new_name: str) -> ToolResult[FieldChange]:
         """Rename a field (written to the data source; virtual fields in the project).
 
         Styles, labels and filters that use the old name are reported: they stop working.
@@ -328,7 +329,7 @@ class FieldsToolset(Toolset):
         return result
 
     @tool(destructive=True)
-    def delete(self, layer: str, fields: list[str]) -> ToolResult[FieldChange]:
+    def delete(self, layer: LayerRef, fields: list[FieldRef]) -> ToolResult[FieldChange]:
         """Delete fields and their values from a vector layer (virtual fields from the project).
 
         Styles, labels and filters that use them are reported: they stop working.
@@ -370,12 +371,12 @@ class FieldsToolset(Toolset):
     @tool(destructive=False)
     def join(
         self,
-        layer: str,
-        join_layer: str,
-        field: str,
-        join_field: str,
+        layer: LayerRef,
+        join_layer: LayerRef,
+        field: FieldRef,
+        join_field: FieldRef,
         *,
-        fields: list[str] | None = None,
+        fields: list[FieldRef] | None = None,
         prefix: str | None = None,
     ) -> ToolResult[TableJoin]:
         """Join attributes of another layer or table by a key field (a live QGIS join).
@@ -432,7 +433,7 @@ class FieldsToolset(Toolset):
         return result
 
     @tool(destructive=False, idempotent=True)
-    def unjoin(self, layer: str, join_layer: str) -> dict[str, Any]:
+    def unjoin(self, layer: LayerRef, join_layer: LayerRef) -> dict[str, Any]:
         """Remove a table join (the joined fields disappear; no data is changed).
 
         Args:
@@ -463,12 +464,12 @@ class FieldsToolset(Toolset):
     @tool(destructive=False)
     def spatial_join(
         self,
-        layer: str,
-        join_layer: str,
+        layer: LayerRef,
+        join_layer: LayerRef,
         *,
         predicates: list[Predicate] | None = None,
         method: JoinMethod = "first",
-        fields: list[str] | None = None,
+        fields: list[FieldRef] | None = None,
         summaries: list[Summary] | None = None,
         keep_unmatched: bool = True,
         prefix: str = "",

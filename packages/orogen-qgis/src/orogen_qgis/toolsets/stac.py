@@ -11,6 +11,7 @@ from typing import Any, Literal
 from orogen_protocol import ToolError, ToolResult, Toolset, tool
 from orogen_qgis import stac
 from orogen_qgis.paths import guard_write
+from orogen_qgis.refs import CrsRef, FileOut
 from orogen_qgis.stac import LoadResult, Resampling, SearchResult
 from orogen_qgis.toolsets.web import _add_raster, resolve_aoi
 
@@ -37,7 +38,7 @@ class CollectionList:
     collections: list[CollectionInfo]
 
 
-def _aoi_4326(aoi: str | None, bbox: list[float] | None, aoi_crs: str | None) -> Any:
+def _aoi_4326(aoi: str | None, bbox: list[float] | None, aoi_crs: CrsRef | None) -> Any:
     """The AOI as an EPSG:4326 polygon (densified before transforming)."""
     from qgis.core import (
         QgsCoordinateReferenceSystem,
@@ -113,7 +114,7 @@ class StacToolset(Toolset):
         catalog: str = "earth_search",
         aoi: str | None = None,
         bbox: list[float] | None = None,
-        aoi_crs: str | None = None,
+        aoi_crs: CrsRef | None = None,
         datetime: str | None = None,
         max_cloud: float | None = None,
         max_items: int = 1000,
@@ -159,15 +160,15 @@ class StacToolset(Toolset):
         self,
         items: list[str],
         bands: list[str],
-        path: str,
+        path: FileOut,
         *,
         catalog: str = "earth_search",
         collection: str | None = None,
         aoi: str | None = None,
         bbox: list[float] | None = None,
-        aoi_crs: str | None = None,
+        aoi_crs: CrsRef | None = None,
         resolution: float | None = None,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         resampling: Resampling = "auto",
         cloud_mask: bool = False,
         values: Literal["physical", "raw"] = "physical",

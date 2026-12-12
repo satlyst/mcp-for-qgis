@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
+from orogen_qgis.refs import CrsRef, LayerRef
 from orogen_qgis.toolsets.layers import resolve_layer
 from orogen_qgis.toolsets.project import parse_crs
 
@@ -66,9 +67,9 @@ class RasterToolset(Toolset):
     @tool(read_only=True, idempotent=True)
     def sample(
         self,
-        layer: str,
+        layer: LayerRef,
         points: list[list[float]],
-        crs: str,
+        crs: CrsRef,
         *,
         bands: list[int] | None = None,
     ) -> ToolResult[SampleResult]:

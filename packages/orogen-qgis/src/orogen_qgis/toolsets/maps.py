@@ -17,7 +17,7 @@ from orogen_protocol import Image, Severity, ToolError, ToolResult, Toolset, too
 from orogen_qgis.compat import enum
 from orogen_qgis.describe import Extent, crs_info, extent_of
 from orogen_qgis.paths import writable_target
-from orogen_qgis.refs import read_rectangle
+from orogen_qgis.refs import CrsRef, FileOut, LayerRef, read_rectangle, transform_box
 from orogen_qgis.toolsets.layers import resolve_layer
 from orogen_qgis.toolsets.project import parse_crs
 
@@ -116,17 +116,17 @@ class MapToolset(Toolset):
     @tool(read_only=True)
     def render(
         self,
-        layers: list[str] | None = None,
+        layers: list[LayerRef] | None = None,
         *,
         theme: str | None = None,
         extent: dict[str, Any] | str | None = None,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         width: int = 1024,
         height: int | None = None,
         background: str = "#ffffff",
         dpi: int = 96,
         image_format: Literal["png", "jpeg"] = "png",
-        path: str | None = None,
+        path: FileOut | None = None,
         overwrite: bool = False,
     ) -> ToolResult[RenderInfo]:
         """Render layers to an image and look at it.
@@ -239,11 +239,11 @@ class MapToolset(Toolset):
     @tool(read_only=True, open_world=True)
     def render_3d(
         self,
-        dem: str | None = None,
+        dem: LayerRef | None = None,
         *,
-        layers: list[str] | None = None,
+        layers: list[LayerRef] | None = None,
         extent: dict[str, Any] | str | None = None,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         azimuth: float = 0.0,
         pitch: float = 45.0,
         distance: float | None = None,
@@ -251,7 +251,7 @@ class MapToolset(Toolset):
         width: int = 1200,
         height: int = 800,
         background: str = "#ffffff",
-        path: str | None = None,
+        path: FileOut | None = None,
         overwrite: bool = False,
         timeout: float = 180.0,
     ) -> ToolResult[Render3DInfo]:
@@ -427,7 +427,7 @@ def _visible_layers(project: Any) -> list[Any]:
     return [lyr for lyr in root.checkedLayers() if lyr is not None and lyr.isValid()]
 
 
-def _map_crs(crs: str | None, project: Any, layers: list[Any]) -> Any:
+def _map_crs(crs: CrsRef | None, project: Any, layers: list[Any]) -> Any:
     if crs:
         return parse_crs(crs)
     if project.crs().isValid():
@@ -442,13 +442,8 @@ def _map_crs(crs: str | None, project: Any, layers: list[Any]) -> Any:
     )
 
 
-def _transform(rect: Any, src: Any, dest: Any, project: Any) -> Any:
-    from qgis.core import QgsCoordinateTransform
-
-    if not src.isValid() or src == dest:
-        return rect
-    tr = QgsCoordinateTransform(src, dest, project)
-    return tr.transformBoundingBox(rect)
+def _transform(rect: Any, src: Any, dest: Any, project: Any, what: str = "extent") -> Any:
+    return transform_box(rect, src, dest, what=what)
 
 
 def _extent(extent: Any, dest: Any, layers: list[Any], project: Any) -> Any:
@@ -474,7 +469,8 @@ def _extent(extent: Any, dest: Any, layers: list[Any], project: Any) -> Any:
         exact = False
         rect = QgsRectangle()
         for layer in layers:
-            part = _transform(layer.extent(), layer.crs(), dest, project)
+            part = _transform(layer.extent(), layer.crs(), dest, project,
+                              f"extent of layer '{layer.name()}'")  # fmt: skip
             if not part.isNull():  # a single point has an extent too (of no size)
                 if rect.isNull():
                     rect = QgsRectangle(part)

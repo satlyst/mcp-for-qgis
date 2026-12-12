@@ -18,7 +18,7 @@ from typing import Any
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.journal import THEME_PIN_PREFIX
-from orogen_qgis.refs import read_rectangle
+from orogen_qgis.refs import LayerRef, read_rectangle, transform_box
 from orogen_qgis.toolsets.layers import resolve_layer
 
 #: Styles pinned for a theme; the change journal keeps them with the theme (journal.capture).
@@ -142,7 +142,7 @@ class ThemesToolset(Toolset):
         self,
         name: str,
         *,
-        layers: list[str] | None = None,
+        layers: list[LayerRef] | None = None,
         pin_styles: bool = True,
         overwrite: bool = False,
     ) -> ToolResult[ThemeInfo]:
@@ -296,9 +296,9 @@ def named_extent(name: str, dest: Any) -> Any:
     Raises:
         ToolError: ``not_found`` listing layers and bookmarks.
     """
-    from qgis.core import QgsCoordinateTransform, QgsProject
+    from qgis.core import QgsProject
 
-    project = QgsProject.instance()
+    QgsProject.instance()
     try:
         layer = resolve_layer(name)
         rect, crs = layer.extent(), layer.crs()
@@ -315,7 +315,7 @@ def named_extent(name: str, dest: Any) -> Any:
         ref = bookmark.extent()
         rect, crs = ref, ref.crs()
     if crs.isValid() and dest.isValid() and crs != dest:
-        rect = QgsCoordinateTransform(crs, dest, project).transformBoundingBox(rect)
+        rect = transform_box(rect, crs, dest, what=f"extent '{name}'")
     from qgis.core import QgsRectangle
 
     return QgsRectangle(rect)

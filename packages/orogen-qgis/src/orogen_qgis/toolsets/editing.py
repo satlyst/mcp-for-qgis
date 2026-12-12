@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any, TypedDict
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
-from orogen_qgis import policy
+from orogen_qgis import policy, refs
 from orogen_qgis.attributes import (
     canonical_fields,
     prepared_request,
@@ -42,6 +42,7 @@ from orogen_qgis.attributes import (
     vector_layer,
 )
 from orogen_qgis.compat import enum, no_geometry_flag
+from orogen_qgis.refs import CrsRef, LayerRef
 from orogen_qgis.toolsets.layers import resolve_layer
 
 #: Most features one call may add, change or delete (unless max_features is raised).
@@ -195,10 +196,10 @@ class FeaturesToolset(Toolset):
     @tool(destructive=True)
     def add(
         self,
-        layer: str,
+        layer: LayerRef,
         features: list[NewFeature],
         *,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         commit: bool | None = None,
         allow_invalid: bool = False,
         max_features: int = DEFAULT_MAX,
@@ -266,12 +267,12 @@ class FeaturesToolset(Toolset):
     @tool(destructive=True)
     def update(
         self,
-        layer: str,
+        layer: LayerRef,
         updates: list[FeatureUpdate] | None = None,
         *,
         filter: str | None = None,
         set: dict[str, Any] | None = None,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         commit: bool | None = None,
         allow_invalid: bool = False,
         dry_run: bool = False,
@@ -334,7 +335,7 @@ class FeaturesToolset(Toolset):
     @tool(destructive=True)
     def delete(
         self,
-        layer: str,
+        layer: LayerRef,
         fids: list[int] | None = None,
         *,
         filter: str | None = None,
@@ -393,7 +394,7 @@ class EditsToolset(Toolset):
     )
 
     @tool(read_only=True)
-    def status(self, layer: str | None = None) -> Sessions:
+    def status(self, layer: LayerRef | None = None) -> Sessions:
         """Edit sessions: every layer being edited (or one layer), with its unsaved edits.
 
         Args:
@@ -410,7 +411,7 @@ class EditsToolset(Toolset):
         ])  # fmt: skip
 
     @tool(destructive=False, idempotent=True)
-    def start(self, layer: str) -> SessionChange:
+    def start(self, layer: LayerRef) -> SessionChange:
         """Start an edit session: feature edits then stay unsaved until edits_commit.
 
         Args:
@@ -422,7 +423,7 @@ class EditsToolset(Toolset):
         return SessionChange(lyr.name(), "start", state=_state(lyr))
 
     @tool(destructive=True)
-    def commit(self, layer: str, *, stop: bool = True) -> SessionChange:
+    def commit(self, layer: LayerRef, *, stop: bool = True) -> SessionChange:
         """Save a layer's unsaved edits to its data source.
 
         Args:
@@ -447,7 +448,7 @@ class EditsToolset(Toolset):
         return SessionChange(lyr.name(), "commit", saved=counts, state=_state(lyr))
 
     @tool(destructive=True)
-    def rollback(self, layer: str, *, stop: bool = True) -> SessionChange:
+    def rollback(self, layer: LayerRef, *, stop: bool = True) -> SessionChange:
         """Discard a layer's unsaved edits (they cannot be recovered).
 
         Args:
@@ -465,7 +466,7 @@ class EditsToolset(Toolset):
         return SessionChange(lyr.name(), "rollback", discarded=counts, state=_state(lyr))
 
     @tool(destructive=False)
-    def undo(self, layer: str, *, steps: int = 1) -> SessionChange:
+    def undo(self, layer: LayerRef, *, steps: int = 1) -> SessionChange:
         """Undo the last unsaved edit steps of a layer (saved edits: use changes_revert).
 
         Args:
@@ -475,7 +476,7 @@ class EditsToolset(Toolset):
         return _step(layer, steps, undo=True)
 
     @tool(destructive=False)
-    def redo(self, layer: str, *, steps: int = 1) -> SessionChange:
+    def redo(self, layer: LayerRef, *, steps: int = 1) -> SessionChange:
         """Redo edit steps undone with edits_undo.
 
         Args:
@@ -771,7 +772,7 @@ def _check_constraints(layer: Any, feat: Any, where: str, result: ToolResult[Any
 class _GeometryReader:
     """Parses, converts, transforms and checks input geometries for one layer."""
 
-    def __init__(self, layer: Any, crs: str | None, allow_invalid: bool,
+    def __init__(self, layer: Any, crs: CrsRef | None, allow_invalid: bool,
                  result: ToolResult[Any]) -> None:  # fmt: skip
         from qgis.core import QgsCoordinateReferenceSystem, QgsWkbTypes
 
@@ -959,13 +960,7 @@ class _GeometryReader:
 
 
 def _crs(text: str) -> Any:
-    from qgis.core import QgsCoordinateReferenceSystem
-
-    crs = QgsCoordinateReferenceSystem(text)
-    if not crs.isValid():
-        raise ToolError(f"'{text}' is not a CRS QGIS knows.", code="invalid_crs",
-                        hint="Use an authority id such as EPSG:4326.")  # fmt: skip
-    return crs
+    return refs.crs(text)
 
 
 # --------------------------------------------------------------------------- updates
@@ -976,7 +971,7 @@ def _update_plan(  # noqa: PLR0917 - internal helper of features.update
     updates: list[FeatureUpdate] | None,
     filter_expr: str | None,
     values: dict[str, Any] | None,
-    crs: str | None,
+    crs: CrsRef | None,
     allow_invalid: bool,
     max_features: int,
     result: ToolResult[Any],
