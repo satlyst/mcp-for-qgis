@@ -877,3 +877,72 @@ def test_3d_timeout_is_capped(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
         with pytest.raises(ToolError) as caught:
             view3d.run({}, tmp_path, bad)
         assert caught.value.code == "invalid_arguments"
+
+
+# ------------------------------------------------------------- themes and layouts in the log
+
+
+def test_theme_pins_are_journalled(registry: Any, project: Any) -> None:
+    from qgis.PyQt.QtGui import QColor
+
+    call = registry.call
+    square = "POLYGON((0 0,1500 0,1500 1500,0 1500,0 0))"
+    zones = memory("zones", "Polygon", [(square, {})])
+    zones.renderer().symbol().setColor(QColor(255, 0, 0))
+    pin = "theme: red zones"
+    made = ok(call("themes.create", {"name": "red zones", "layers": ["zones"]}))["change"]
+    assert pin in zones.styleManager().styles() and made["revertable"]
+    ok(call("changes.revert", {"change_id": made["id"]}))
+    assert pin not in zones.styleManager().styles()  # the pinned style went with the theme
+    assert ok(call("themes.list", {}))["data"] == []
+
+    ok(call("themes.create", {"name": "red zones", "layers": ["zones"]}))
+    zones.renderer().symbol().setColor(QColor(0, 0, 255))  # restyled since the theme was made
+    gone = ok(call("themes.remove", {"name": "red zones"}))["change"]
+    assert pin not in zones.styleManager().styles()
+    ok(call("changes.revert", {"change_id": gone["id"]}))
+    assert ok(call("themes.list", {}))["data"][0]["pinned"] is True
+    assert pin in zones.styleManager().styles()  # pinned says true, and the style is there
+    shown = decode(ok(call("map.render", {"theme": "red zones", "width": 300, "extent": "zones"})))
+    assert red_share(shown)[0] > 0.5 and red_share(shown)[1] == 0  # with the look it kept
+    assert zones.renderer().symbol().color().name() == "#0000ff"
+    # Applying the theme puts the pinned style in use; undoing that must not overwrite it.
+    applied = ok(call("themes.apply", {"name": "red zones"}))["change"]
+    assert zones.renderer().symbol().color().name() == "#ff0000"
+    undone = ok(call("changes.revert", {"change_id": applied["id"]}))["change"]
+    assert undone["changes"] == ["zones: style changed"]  # and not the theme
+    assert zones.styleManager().currentStyle() == "default"
+    assert zones.renderer().symbol().color().name() == "#0000ff"
+    shown = decode(ok(call("map.render", {"theme": "red zones", "width": 300, "extent": "zones"})))
+    assert red_share(shown)[0] > 0.5 and red_share(shown)[1] == 0
+
+
+def test_reverts_leave_other_themes_and_layouts_alone(registry: Any, project: Any) -> None:
+    from qgis.core import QgsLayerTreeModel, QgsMapThemeCollection, QgsPrintLayout
+
+    call = registry.call
+    ok(call("project.set_crs", {"crs": "EPSG:32644"}))
+    memory("zones", "Polygon", [("POLYGON((0 0,1500 0,1500 1500,0 1500,0 0))", {})])
+    theme = ok(call("themes.create", {"name": "ours", "layers": ["zones"]}))["change"]["id"]
+    page = ok(call("layout.create_map", {"name": "ours"}))["change"]["id"]
+    root = project.layerTreeRoot()
+    themes = project.mapThemeCollection()  # made by hand, after the tool calls
+    themes.insert("mine", QgsMapThemeCollection.createThemeFromCurrentState(
+        root, QgsLayerTreeModel(root)))  # fmt: skip
+    mine = QgsPrintLayout(project)
+    mine.initializeDefaults()
+    mine.setName("mine")
+    manager = project.layoutManager()
+    manager.addLayout(mine)
+    ok(call("changes.revert", {"change_id": theme}))
+    assert themes.mapThemes() == ["mine"]
+    manager.layoutByName("ours").itemById("map").setMapRotation(30)  # edited by hand since
+    refused = call("changes.revert", {"change_id": page})
+    assert err(refused) == "conflict" and "layout 'ours'" in refused["error"]["message"]
+    assert sorted(lay.name() for lay in manager.layouts()) == ["mine", "ours"]
+    manager.layoutByName("ours").itemById("map").setMapRotation(0)  # as the call left it
+    label = {"layout": "ours", "text": "draft", "x": 10, "y": 10}
+    ok(call("changes.revert", {"change_id": ok(call("layout.add_label", label))["change"]["id"]}))
+    # QGIS writes a layout it read back a little differently: that is not a change by hand.
+    ok(call("changes.revert", {"change_id": page}))
+    assert [lay.name() for lay in manager.layouts()] == ["mine"]
