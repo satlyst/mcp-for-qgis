@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from orogen_protocol import Image, Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.compat import enum
-from orogen_qgis.paths import writable_target
+from orogen_qgis.paths import guard_write, writable_target
 
 Page = Literal["A4", "A3", "A2", "A1", "A0", "Letter", "Legal", "Tabloid"]
 Orientation = Literal["landscape", "portrait"]
@@ -45,6 +45,9 @@ COVER_WARN = 0.02
 SEGMENT_MM = 14.0
 #: North arrow size in millimetres.
 ARROW = (12.0, 16.0)
+#: Share by which map distances may differ from ground distances before the scale bar says so
+#: (UTM stays within 0.1 %; Web Mercator is 15 % out at 30 degrees latitude, 100 % at 60).
+SCALE_TOLERANCE = 0.01
 
 
 @dataclass
@@ -941,6 +944,8 @@ def _data_cover(map_item: Any, spec: PageSpec, frame: Box) -> Any:
     from qgis.PyQt.QtCore import QSize
     from qgis.PyQt.QtGui import QColor
 
+    from orogen_qgis.toolsets.maps import set_expression_context
+
     px = 2.0
     settings = QgsMapSettings()
     settings.setLayers([lyr for lyr in spec.layers if lyr.providerType() != "wms"])
@@ -949,6 +954,7 @@ def _data_cover(map_item: Any, spec: PageSpec, frame: Box) -> Any:
     settings.setOutputSize(QSize(max(1, round(frame[2] * px)), max(1, round(frame[3] * px))))
     settings.setExtent(map_item.extent())
     settings.setBackgroundColor(QColor(0, 0, 0, 0))
+    set_expression_context(settings, QgsProject.instance())  # rules may use @map_scale
     if spec.theme:
         from orogen_qgis.toolsets.views import theme_layers
 
@@ -1120,8 +1126,9 @@ def _configure_atlas(layout: Any, map_item: Any, cover: Any, page_expr: str, *,
     atlas.setPageNameExpression(page_expr)
     has_geometry = "$geometry IS NOT NULL AND NOT is_empty($geometry)"
     atlas.setFilterFeatures(True)
+    # the line break ends a "--" comment at the end of the caller's filter
     atlas.setFilterExpression(
-        f"({filter_text}) AND {has_geometry}" if filter_text else has_geometry
+        f"({filter_text}\n) AND {has_geometry}" if filter_text else has_geometry
     )
     if sort_by:
         atlas.setSortFeatures(True)
@@ -1211,7 +1218,7 @@ def _atlas_scalebar_units(layout: Any, map_item: Any, crs: Any) -> None:
     atlas.beginRender()
     try:
         atlas.seekTo(0)
-        km = _map_width_m(map_item, crs) >= 5000
+        km = _measure_map(map_item, crs).width_m >= 5000
     finally:
         atlas.endRender()
     bar.setUnits(Qgis.DistanceUnit.Kilometers if km else Qgis.DistanceUnit.Meters)
@@ -1245,10 +1252,12 @@ def _atlas_to_files(atlas: Any, exporter: Any, folder: Any, fmt: str, dpi: int, 
     """
     from qgis.core import QgsLayoutExporter
 
+    from orogen_qgis import policy
+
     if folder.exists() and not folder.is_dir():
         raise ToolError(f"'{folder}' is a file; give a folder or a .pdf path.",
                         code="invalid_arguments")  # fmt: skip
-    folder.mkdir(parents=True, exist_ok=True)
+    policy.current().check_write(folder)  # before the folder is made
     count = atlas.count()
     names = [atlas.nameForPage(i) for i in range(count)]
     width = max(3, len(str(count)))
@@ -1257,6 +1266,9 @@ def _atlas_to_files(atlas: Any, exporter: Any, folder: Any, fmt: str, dpi: int, 
     if clash and not overwrite:
         raise ToolError(f"{len(clash)} file(s) exist, e.g. '{clash[0]}'.",
                         code="already_exists", hint="Pass overwrite=true.")  # fmt: skip
+    for file in files:  # write policy and changes log, as for every other export
+        guard_write(file)
+    folder.mkdir(parents=True, exist_ok=True)
     success = enum(QgsLayoutExporter, "ExportResult", "Success")
     if not atlas.beginRender():
         raise ToolError("QGIS could not start the atlas.", code="io_error")
@@ -1497,7 +1509,8 @@ def _add_scalebar(layout: Any, map_item: Any, crs: Any, result: ToolResult[Any],
     bar.setId("scalebar")
     bar.setStyle("Single Box")
     bar.setLinkedMap(map_item)
-    width_m = _map_width_m(map_item, crs)
+    ground = _measure_map(map_item, crs)
+    width_m = ground.width_m
     km = width_m >= 5000
     units = Qgis.DistanceUnit.Kilometers if km else Qgis.DistanceUnit.Meters
     bar.setUnits(units)
@@ -1511,31 +1524,114 @@ def _add_scalebar(layout: Any, map_item: Any, crs: Any, result: ToolResult[Any],
     count = int(max(0.25 * frame_mm, 30.0) / (seg * per_unit))
     bar.setNumberOfSegments(max(2, min(4, count)))
     bar.setUnitsPerSegment(seg)
+    if not ground.qgis_right and not atlas and span > 0:
+        # QGIS would size the bar from map units. Size it here from the ground distance instead:
+        # segments in map units, labelled in km or m.
+        per_bar_unit = float(map_item.extent().width()) / span  # map units per km (or m)
+        bar.setUnits(Qgis.DistanceUnit.Unknown)
+        bar.setMapUnitsPerScaleBarUnit(per_bar_unit)
+        bar.setUnitsPerSegment(seg * per_bar_unit)
     bar.setBackgroundEnabled(True)
     layout.addLayoutItem(bar)
     bar.update()
     bar.resizeToMinimumWidth()
-    if crs.isGeographic():
-        result.warn(
-            "scalebar_geographic",
-            "The map is in degrees; the scale bar is measured on the ellipsoid at the map centre "
-            "and is only exact there.",
-            Severity.INFO,
-        )
+    _scale_warnings(ground, crs, result, atlas=atlas)
     return bar
 
 
-def _map_width_m(map_item: Any, crs: Any) -> float:
+def _scale_warnings(ground: Ground, crs: Any, result: ToolResult[Any], *, atlas: bool) -> None:
+    """Say how far the scale bar can be trusted."""
+    where = (
+        f"on the ellipsoid ({ground.ellipsoid}"
+        + ("" if ground.from_project else ", from the map CRS: the project has none")
+        + ")"
+    )
+    if not ground.qgis_right and atlas:
+        # every page has its own extent, and QGIS sizes the bar from map units on each
+        result.warn(
+            "scalebar_wrong",
+            f"The scale bar is wrong: the project has no ellipsoid, so QGIS sizes it from map "
+            f"units, and in {crs.authid()} those are {ground.stretch:.2f} times the ground "
+            f"distance on the first page (the bar is drawn {1 / ground.stretch:.2f} times its "
+            "true length). Set a projected project CRS that keeps distances (crs."
+            "suggest_projected, project.set_crs) and make the atlas again.",
+            Severity.CRITICAL,
+            stretch=round(ground.stretch, 4),
+        )
+    elif crs.isGeographic():
+        result.warn(
+            "scalebar_geographic",
+            f"The map is in degrees; the scale bar is measured {where} at the map centre "
+            "and is only exact there.",
+            Severity.INFO,
+        )
+    elif ground.distorted:
+        result.warn(
+            "scalebar_projection_scale",
+            f"{crs.authid()} does not keep distances: at the map centre a distance on the map "
+            f"is {ground.stretch:.2f} times the distance on the ground, and the factor changes "
+            f"across the map. The scale bar shows ground distance, measured {where} at the map "
+            "centre; the map scale (1:n) is the projection's, not the ground's. For a map to "
+            "measure on, use a projected CRS for the area (crs.suggest_projected).",
+            Severity.WARNING,
+            stretch=round(ground.stretch, 4),
+        )
+
+
+@dataclass
+class Ground:
+    """How the map's width compares with the ground (internal).
+
+    Args:
+        width_m: Width the scale bar is sized for, in metres, along the middle of the map.
+        stretch: Map distance divided by ground distance at the map centre (for degrees:
+            counted as QGIS does without an ellipsoid, 111.3 km each).
+        distorted: The map CRS is in degrees, or its distances are off by more than
+            SCALE_TOLERANCE.
+        qgis_right: QGIS itself sizes a scale bar correctly for this map.
+        ellipsoid: Ellipsoid the ground distance was measured on.
+        from_project: The ellipsoid is the project's (else the map CRS's own).
+    """
+
+    width_m: float
+    stretch: float
+    distorted: bool
+    qgis_right: bool
+    ellipsoid: str
+    from_project: bool
+
+
+def _measure_map(map_item: Any, crs: Any) -> Ground:
+    """Measure the map's width on the ground and decide who sizes the scale bar.
+
+    QGIS measures a scale bar on the project's ellipsoid. An Orogen project often has none
+    (ellipsoid NONE); QGIS then takes map units as ground distance, which is right for UTM
+    and the like, but not for degrees (a degree of longitude counted as 111.3 km at any
+    latitude) nor for Web Mercator (distances stretched by 1/cos(latitude)).
+    """
     from qgis.core import QgsDistanceArea, QgsPointXY, QgsProject
 
+    project = QgsProject.instance()
     ext = map_item.extent()
-    if not crs.isGeographic():
-        return float(ext.width()) * float(_metres_per_unit(crs))
+    planar = float(ext.width()) * _metres_per_unit(crs)
+    named = project.ellipsoid()
+    from_project = bool(named) and named.upper() != "NONE"
+    ellipsoid = named if from_project else (crs.ellipsoidAcronym() or "EPSG:7030")
     da = QgsDistanceArea()
-    da.setSourceCrs(crs, QgsProject.instance().transformContext())
-    da.setEllipsoid(crs.ellipsoidAcronym() or "EPSG:7030")
-    y = ext.center().y()
-    return float(da.measureLine(QgsPointXY(ext.xMinimum(), y), QgsPointXY(ext.xMaximum(), y)))
+    da.setSourceCrs(crs, project.transformContext())
+    measured = 0.0
+    if da.setEllipsoid(ellipsoid):
+        y = ext.center().y()
+        measured = float(
+            da.measureLine(QgsPointXY(ext.xMinimum(), y), QgsPointXY(ext.xMaximum(), y))
+        )
+    if not measured > 0:  # no ellipsoid for this CRS: map units are all there is
+        return Ground(planar, 1.0, False, True, ellipsoid, from_project)
+    stretch = planar / measured
+    distorted = bool(crs.isGeographic()) or abs(stretch - 1.0) > SCALE_TOLERANCE
+    # QGIS draws the measured width with a project ellipsoid, else the planar one
+    width = measured if (from_project or distorted) else planar
+    return Ground(width, stretch, distorted, from_project or not distorted, ellipsoid, from_project)
 
 
 def _metres_per_unit(crs: Any) -> float:
@@ -1551,6 +1647,9 @@ def _add_north_arrow(layout: Any, map_item: Any, pos: tuple[float, float]) -> No
     arrow.setId("north_arrow")
     arrow.setPicturePath(":/images/north_arrows/layout_default_north_arrow.svg")
     arrow.setLinkedMap(map_item)
+    # True north, not the grid's: they differ by the convergence angle, which is large in
+    # conic and polar CRSs. QGIS turns the arrow as the map moves.
+    arrow.setNorthMode(enum(type(arrow), "NorthMode", "TrueNorth"))
     layout.addLayoutItem(arrow)
     _place(arrow, (pos[0], pos[1], 12, 16))
 
