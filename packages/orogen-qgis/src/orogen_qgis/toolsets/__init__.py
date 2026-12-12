@@ -15,6 +15,7 @@ from orogen_qgis.toolsets.layers import LayersToolset
 from orogen_qgis.toolsets.layout import LayoutToolset
 from orogen_qgis.toolsets.maps import MapToolset
 from orogen_qgis.toolsets.mesh import MeshToolset
+from orogen_qgis.toolsets.models import ModelsToolset
 from orogen_qgis.toolsets.processing import ProcessingToolset
 from orogen_qgis.toolsets.project import ProjectToolset
 from orogen_qgis.toolsets.raster import RasterToolset
@@ -31,6 +32,7 @@ def default_toolsets() -> list[Toolset]:
         ProjectToolset(),
         LayersToolset(),
         ProcessingToolset(),
+        ModelsToolset(),
         MapToolset(),
         RasterToolset(),
         CrsToolset(),
@@ -64,6 +66,7 @@ __all__ = [
     "LayoutToolset",
     "MapToolset",
     "MeshToolset",
+    "ModelsToolset",
     "ProcessingToolset",
     "ProjectToolset",
     "RasterToolset",
