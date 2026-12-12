@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -331,6 +332,61 @@ async def test_batch_runs_each_set_and_hides_nothing(jobs_app: OrogenApp, tmp_pa
 
     empty = await jobs_app.call("batch.run", {"algorithm": "fake:alg", "runs": []})
     assert empty["error"]["code"] == "invalid_arguments"
+
+
+async def test_batch_runs_side_by_side_on_the_workers(tmp_path: Path) -> None:
+    def run(name: str, **params: Any) -> dict[str, Any]:
+        return {"parameters": {"OUTPUT": str(tmp_path / name), **params},
+                "output_names": {"OUTPUT": name}}  # fmt: skip
+
+    application = OrogenApp(fake_host(), workers=3, job_wait=5, worker_idle=60)
+    await application.start()
+    try:
+        seen: list[tuple[float, float | None, str | None]] = []
+        names = [f"p{i}.txt" for i in range(7)]
+        started = time.monotonic()
+        batch = await application.call(
+            "batch.run",
+            {"algorithm": "fake:alg", "common": {"SECONDS": 1.0},
+             "runs": [run(n, FAIL=(n == "p4.txt")) for n in names]},
+            progress=lambda done, total, message: seen.append((done, total, message)),
+        )  # fmt: skip
+        elapsed = time.monotonic() - started
+        data = batch["data"]
+        assert data["parallel"] == 3
+        # one run alone, then six on three workers: about 3 s where one by one takes 7 s
+        assert elapsed < 5.5, elapsed
+        states = [r["state"] for r in data["runs"]]
+        assert states == ["done"] * 4 + ["failed"] + ["done"] * 2  # in the order given
+        assert [r["run"] for r in data["runs"]] == list(range(7))
+        outputs = [r["result"]["outputs"][0]["value"] for r in data["runs"] if "result" in r]
+        assert outputs == [str(tmp_path / n) for n in names if n != "p4.txt"]
+        assert [w["run"] for w in batch["warnings"] if w["code"] == "distance_in_degrees"] == \
+            list(range(7))  # fmt: skip
+        assert [done for done, _total, _message in seen] == [float(i) for i in range(1, 8)]
+        assert {total for _done, total, _message in seen} == {7.0}
+
+        # the first run goes alone: if it fails and stop_on_error is set, nothing else starts
+        stop = await application.call("batch.run", {
+            "algorithm": "fake:alg", "stop_on_error": True,
+            "runs": [run("s0.txt", FAIL=True), run("s1.txt"), run("s2.txt")],
+        })  # fmt: skip
+        assert [r["state"] for r in stop["data"]["runs"]] == ["failed", "skipped", "skipped"]
+        assert not (tmp_path / "s1.txt").exists() and not (tmp_path / "s2.txt").exists()
+
+        started = time.monotonic()
+        single = await application.call("batch.run", {
+            "algorithm": "fake:alg", "parallel": 1, "common": {"SECONDS": 0.5},
+            "runs": [run(f"q{i}.txt") for i in range(4)],
+        })  # fmt: skip
+        assert single["data"]["parallel"] == 1 and time.monotonic() - started >= 2.0
+        more = await application.call("batch.run", {
+            "algorithm": "fake:alg", "parallel": 9, "runs": [run("r0.txt"), run("r1.txt")],
+        })  # fmt: skip
+        assert more["data"]["parallel"] == 3
+        assert "parallel_limited" in codes(more)
+    finally:
+        await application.close()
 
 
 async def test_batch_is_no_way_around_a_blocked_run(tmp_path: Path) -> None:
