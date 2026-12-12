@@ -586,6 +586,20 @@ def _graduated(
                 code="invalid_arguments",
                 hint="Use mode='categorized' for text values.",
             )
+    if method == "log":
+        # Checked here, not from the breaks: QGIS versions differ in what they return for a
+        # logarithm of zero or a negative number (NaN breaks, or classes that hide the values).
+        from qgis.core import QgsAggregateCalculator
+
+        lowest, found = layer.aggregate(QgsAggregateCalculator.Aggregate.Min, name)
+        if found and lowest is not None and float(lowest) <= 0:
+            raise ToolError(
+                f"No log classes could be made from '{name}': logarithmic classes need values "
+                f"above 0, and its lowest value is {float(lowest):g}.",
+                code="invalid_arguments",
+                hint="Use another method (quantile, jenks, equal), or style an expression that "
+                "is always above 0.",
+            )
     renderer = QgsGraduatedSymbolRenderer(name)
     renderer.setSourceSymbol(base.clone())
     renderer.setSourceColorRamp(ramp.clone())
