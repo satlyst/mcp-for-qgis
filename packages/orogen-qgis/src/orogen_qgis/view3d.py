@@ -27,6 +27,8 @@ from orogen_qgis.scene3d import FOV_DEG
 MEMORY_PROVIDERS = ("memory",)
 #: Space around the extent when the camera distance is worked out (fraction).
 VIEW_PAD = 1.1
+#: Longest wait for one render, in seconds: the host does nothing else meanwhile.
+MAX_TIMEOUT = 600.0
 
 
 def layer_spec(layer: Any, folder: Path) -> dict[str, Any]:
@@ -86,15 +88,39 @@ def mean_elevation(dem: Any, extent: Any, crs: Any) -> float:
     return float(stats.mean) if math.isfinite(stats.mean) else 0.0
 
 
+def package_paths() -> list[str]:
+    """The folders holding ``orogen_qgis`` and ``orogen_protocol`` as this process runs them.
+
+    A plugin installed from a zip keeps both in its own ``lib`` folder, which only the
+    running QGIS has on ``sys.path``: the child must be told.
+    """
+    import orogen_protocol
+    import orogen_qgis
+
+    found: list[str] = []
+    for package in (orogen_qgis, orogen_protocol):
+        folder = str(Path(package.__file__ or "").resolve().parents[1])
+        if folder not in found:
+            found.append(folder)
+    return found
+
+
 def launcher() -> tuple[list[str], dict[str, str]]:
     """The command prefix and environment for a child that can use OpenGL.
 
-    Xvfb with software OpenGL when ``xvfb-run`` exists, else the current X display.
+    Linux and other X11 systems: Xvfb with software OpenGL when ``xvfb-run`` exists, else the
+    current X display. Windows and macOS: Qt's own platform plugin, which has OpenGL.
 
     Raises:
-        ToolError: ``gl_unavailable`` when neither exists.
+        ToolError: ``gl_unavailable`` when no display can be had.
     """
     env = dict(os.environ)
+    inherited = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    env["PYTHONPATH"] = os.pathsep.join([*package_paths(), *inherited])
+    if sys.platform in ("win32", "cygwin", "darwin"):
+        # Not the host's own setting: it may run offscreen, where a 3D render never finishes.
+        env.pop("QT_QPA_PLATFORM", None)
+        return [], env
     env["QT_QPA_PLATFORM"] = "xcb"
     env.pop("WAYLAND_DISPLAY", None)
     xvfb = shutil.which("xvfb-run")
@@ -121,9 +147,18 @@ def python() -> str:
 def run(spec: dict[str, Any], folder: Path, timeout: float) -> float:
     """Render ``spec`` in a child process; return the render time in seconds.
 
+    Args:
+        spec: The scene (see :mod:`orogen_qgis.scene3d`).
+        folder: Scratch folder for the spec file.
+        timeout: Seconds to wait; more than ``MAX_TIMEOUT`` is cut to it.
+
     Raises:
-        ToolError: ``render_timeout``, or ``render_failed`` with the child's message.
+        ToolError: ``invalid_arguments`` for a timeout that is not positive,
+            ``render_timeout``, or ``render_failed`` with the child's message.
     """
+    if not timeout > 0:  # also refuses NaN
+        raise ToolError("timeout must be a positive number of seconds.", code="invalid_arguments")
+    timeout = min(float(timeout), MAX_TIMEOUT)
     prefix, env = launcher()
     spec_path = folder / "spec.json"
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
@@ -140,7 +175,8 @@ def run(spec: dict[str, Any], folder: Path, timeout: float) -> float:
         raise ToolError(
             f"The 3D render did not finish in {timeout:g} s.",
             code="render_timeout",
-            hint="Use a smaller image or extent, or raise timeout.",
+            hint="Use a smaller image or extent"
+            + (", or raise timeout." if timeout < MAX_TIMEOUT else "."),
         ) from exc
     report = None
     for line in reversed(stdout.splitlines()):

@@ -280,7 +280,7 @@ class MapToolset(Toolset):
             background: Sky colour (#rrggbb).
             path: Also save the image here (absolute .png path).
             overwrite: Allow replacing an existing file at ``path``.
-            timeout: Seconds to wait for the render.
+            timeout: Seconds to wait for the render (at most 600).
         """
         return _render_3d(locals())
 
