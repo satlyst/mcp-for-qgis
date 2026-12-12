@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import difflib
+import os
 import re
 import time
 import uuid
@@ -35,6 +36,7 @@ from orogen_qgis.outputs import (
     check_value_ranges,
     summarise_layer,
 )
+from orogen_qgis.paths import is_remote
 from orogen_qgis.processing_params import (
     LAYER_TYPES,
     RISKY_DEFAULTS,
@@ -46,6 +48,7 @@ from orogen_qgis.processing_params import (
     extent_value,
     has_flag,
     is_hidden,
+    layer_file,
     resolve_enum,
     resolve_layer_value,
 )
@@ -578,9 +581,11 @@ def _prepare(
             details={"problems": problems},
         )
     values, layers = _convert(alg, infos, parameters, overwrite=overwrite)
-    _pre_run_warnings(alg, infos, given=parameters, values=values, layers=layers, result=result)
     context = QgsProcessingContext()
     context.setProject(QgsProject.instance())
+    inputs = {**_file_inputs(infos, values, context), **layers}
+    _refuse_in_place_on_protected(alg, infos, values, inputs)
+    _pre_run_warnings(alg, infos, given=parameters, values=values, layers=inputs, result=result)
     ok, message = alg.checkParameterValues(values, context)
     if not ok:
         raise ToolError(
@@ -589,6 +594,60 @@ def _prepare(
             hint="processing.describe lists each parameter's type and options.",
         )
     return values, context, infos
+
+
+def _file_inputs(
+    infos: list[ParameterInfo], values: dict[str, Any], context: Any
+) -> dict[str, Any]:
+    """Inputs given as data sources, opened so the unit and CRS checks see them too.
+
+    Audit 2026-12-12: a buffer of 500 "metres" on a geographic file given by path got no
+    warning, while the same data as a project layer got a critical one.
+    """
+    from qgis.core import QgsProcessingUtils
+
+    found: dict[str, Any] = {}
+    for info in infos:
+        value = values.get(info.name)
+        if info.is_output or info.type not in LAYER_TYPES or not isinstance(value, str):
+            continue
+        if not value or is_remote(value):
+            continue
+        layer = QgsProcessingUtils.mapLayerFromString(value, context)
+        if layer is not None and layer.isValid():
+            found[info.name] = layer
+    return found
+
+
+def _refuse_in_place_on_protected(
+    alg: Any, infos: list[ParameterInfo], values: dict[str, Any], inputs: dict[str, Any]
+) -> None:
+    """An algorithm with no destination changes its input: never on a protected layer.
+
+    Audit 2026-12-12: ``native:truncatetable`` emptied a protected layer.
+    """
+    from qgis.core import QgsMapLayer, QgsProject
+
+    from orogen_qgis import policy
+
+    rules = policy.current()
+    if not rules.protected_layers or any(i.is_output for i in infos):
+        return
+    sources = rules.protected_sources(QgsProject.instance())
+    candidates = list(inputs.values())
+    for info in infos:
+        if info.type == "multilayer":
+            candidates += [v for v in values.get(info.name) or [] if isinstance(v, QgsMapLayer)]
+    for layer in candidates:
+        file = layer_file(layer)
+        if rules.is_protected(layer) or (file and os.path.realpath(file) in sources):
+            raise ToolError(
+                f"{alg.id()} changes its input in place, and '{layer.name()}' is a protected "
+                "layer.",
+                code="protected_layer",
+                hint="Protected layers are set in the user's Orogen policy; work on a copy "
+                "(layers.export) instead.",
+            )
 
 
 def _input_layers(infos: list[ParameterInfo], values: dict[str, Any], context: Any) -> list[Any]:
@@ -664,12 +723,47 @@ def _portable_value(name: str, value: Any, reasons: list[str]) -> Any:
                 "session (save the connection to use an encrypted auth config)"
             )
             return value.id()
+        state = _unsaved_state(value)
+        if state:
+            reasons.append(f"{name} is the layer '{value.name()}', which {state}")
+            return value.id()
         return QgsProcessingUtils.layerToStringIdentifier(value)
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, dict):
         return {str(k): _portable_value(name, v, reasons) for k, v in value.items()}
     return str(value)
+
+
+def _unsaved_state(layer: Any) -> str | None:
+    """What a project layer holds that its data source does not, if anything.
+
+    Another QGIS process opens the data source, so it would compute on different data than
+    the project shows: features edited but not saved, joined or virtual fields, or a CRS set
+    on the layer. Such a run must stay in this process.
+    """
+    from qgis.core import QgsVectorLayer
+
+    found = []
+    if isinstance(layer, QgsVectorLayer):
+        if layer.isModified():
+            found.append("has unsaved edits")
+        if layer.vectorJoins():
+            found.append("has joined fields")
+        fields = layer.fields()
+        if any(fields.fieldOrigin(i) == _EXPRESSION_ORIGIN() for i in range(fields.count())):
+            found.append("has virtual fields")
+    provider = layer.dataProvider()
+    if provider is not None and layer.crs().isValid() and layer.crs() != provider.crs():
+        found.append(f"has its CRS set in the project ({layer.crs().authid() or 'custom'})")
+    return " and ".join(found) or None
+
+
+def _EXPRESSION_ORIGIN() -> Any:  # noqa: N802 - reads as the enum value it returns
+    from qgis.core import QgsFields
+
+    origin = getattr(QgsFields, "FieldOrigin", QgsFields)  # scoped on Qt 6
+    return origin.OriginExpression
 
 
 def _has_password(source: str) -> bool:
@@ -751,10 +845,10 @@ def _pre_run_warnings(
 ) -> None:
     """Warn about unit and CRS mistakes before the run (benchmark: slope on degrees)."""
     for info in infos:
-        if info.type != "distance" or info.name not in values or not info.parent:
+        if info.type != "distance" or not info.parent:
             continue
         parent = layers.get(info.parent)
-        value = values[info.name]
+        value = values.get(info.name, info.default)  # a default distance is in degrees too
         if parent is None or not isinstance(value, (int, float)):
             continue
         if parent.crs().isGeographic():

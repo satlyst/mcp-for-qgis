@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Satlyst
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -345,3 +346,155 @@ def test_plan_writes_memory_outputs_to_files(
         "parameters": {"INPUT": "points", "DISTANCE": 10, "OUTPUT": "memory:x"},
     }))  # fmt: skip
     assert direct["data"]["parameters"]["OUTPUT"] == "memory:x"  # no job folder: unchanged
+
+
+def test_plan_keeps_layers_with_unsaved_state_in_this_process(
+    registry: Any, project: Any, data_dir: Path, tmp_path: Path
+) -> None:
+    """Audit 2026-12-12: a worker opens the file, so it buffered 10 features where 5 were left.
+
+    Unsaved edits, virtual fields, joins and a CRS set on the layer exist only in this QGIS.
+    """
+    from qgis.core import QgsCoordinateReferenceSystem
+
+    gpkg = tmp_path / "points.gpkg"
+    ok(registry.call("layers.add", {"source": str(data_dir / "points.geojson"), "name": "src"}))
+    ok(registry.call("layers.export", {"layer": "src", "path": str(gpkg)}))
+    layer_id = ok(registry.call("layers.add", {"source": str(gpkg), "name": "pts"}))["data"]["id"]
+    layer = project.mapLayer(layer_id)
+
+    def plan() -> dict[str, Any]:
+        planned = ok(registry.call("processing.plan", {
+            "algorithm": "native:buffer",
+            "parameters": {"INPUT": "pts", "DISTANCE": 10, "OUTPUT": "TEMPORARY_OUTPUT"},
+        }))["data"]  # fmt: skip
+        return dict(planned)
+
+    assert plan()["portable"] is True
+    assert layer.startEditing() and layer.deleteFeature(next(layer.getFeatures()).id())
+    edited = plan()
+    assert edited["portable"] is False and "unsaved edits" in edited["reason"]
+    assert edited["parameters"]["INPUT"] == layer_id  # the layer itself, not its file
+    layer.rollBack()
+    assert plan()["portable"] is True
+
+    ok(registry.call("fields.calculate", {
+        "layer": "pts", "field": "double", "expression": '"elev" * 2', "virtual": True,
+    }))  # fmt: skip
+    assert "virtual fields" in plan()["reason"]
+    ok(registry.call("fields.delete", {"layer": "pts", "fields": ["double"]}))
+    assert plan()["portable"] is True
+
+    join = {"layer": "pts", "join_layer": "src"}
+    ok(registry.call("fields.join", {**join, "field": "name", "join_field": "name"}))
+    assert "joined fields" in plan()["reason"]
+    ok(registry.call("fields.unjoin", join))
+    assert plan()["portable"] is True
+
+    layer.setCrs(QgsCoordinateReferenceSystem("EPSG:32644"))
+    assert "CRS set in the project" in plan()["reason"]
+
+
+# ---------------------------------------------------------------- audit 2026-12-12
+
+
+@pytest.fixture
+def host_policy() -> Iterator[Any]:
+    from orogen_qgis import policy
+
+    before = policy.current()
+    yield policy
+    policy.set_current(before)
+
+
+def _buffer(registry: Any, **parameters: Any) -> dict[str, Any]:
+    result: dict[str, Any] = registry.call(
+        "processing.plan", {"algorithm": "native:buffer", "parameters": parameters}
+    )
+    return result
+
+
+def test_extent_text_in_the_wrong_order_is_refused(
+    registry: Any, project: Any, data_dir: Path
+) -> None:
+    """ "78,30,79,31" (xmin,ymin,xmax,ymax) was read as x 30..78, y 31..79 without a word."""
+    ok(registry.call("layers.add", {"source": str(data_dir / "points.geojson")}))
+
+    def extract(extent: Any) -> dict[str, Any]:
+        result: dict[str, Any] = registry.call("processing.plan", {
+            "algorithm": "native:extractbyextent",
+            "parameters": {"INPUT": "points", "EXTENT": extent, "OUTPUT": "TEMPORARY_OUTPUT"},
+        })  # fmt: skip
+        return result
+
+    wrong = extract("78,30,79,31")
+    assert wrong["is_error"] and wrong["error"]["code"] == "invalid_arguments"
+    assert "xmin,xmax,ymin,ymax" in wrong["error"]["message"]
+    ok(extract("78,79,30,31 [EPSG:4326]"))
+    ok(extract({"xmin": 78, "ymin": 30, "xmax": 79, "ymax": 31, "crs": "EPSG:4326"}))
+
+
+def test_degree_distance_is_flagged_for_files_and_defaults(
+    registry: Any, project: Any, data_dir: Path
+) -> None:
+    """The warning used to need a project layer and an explicit distance."""
+    path = str(data_dir / "points.geojson")
+    by_path = ok(_buffer(registry, INPUT=path, DISTANCE=500, OUTPUT="TEMPORARY_OUTPUT"))
+    assert severities(by_path)["distance_in_degrees"] == "critical"
+    default = ok(_buffer(registry, INPUT=path, OUTPUT="TEMPORARY_OUTPUT"))  # default: 10
+    assert severities(default)["distance_in_degrees"] == "critical"
+
+
+def test_database_destination_obeys_the_file_rules(
+    registry: Any, project: Any, data_dir: Path, tmp_path: Path, host_policy: Any
+) -> None:
+    """``ogr:dbname=...`` skipped the overwrite, in-use and allowed-folder checks."""
+    gpkg = tmp_path / "db.gpkg"
+    ok(registry.call("layers.add", {"source": str(data_dir / "points.geojson"), "name": "src"}))
+    ok(registry.call("layers.export", {"layer": "src", "path": str(gpkg), "layer_name": "pts"}))
+
+    def into(table: str, path: Path = gpkg, **extra: Any) -> dict[str, Any]:
+        result: dict[str, Any] = registry.call("processing.plan", {
+            "algorithm": "native:buffer", **extra,
+            "parameters": {"INPUT": "src", "DISTANCE": 0.001,
+                           "OUTPUT": f"ogr:dbname='{path}' table=\"{table}\" (geom)"},
+        })  # fmt: skip
+        return result
+
+    assert into("pts")["error"]["code"] == "already_exists"
+    ok(into("pts", overwrite=True))
+    ok(into("fresh"))
+    ok(registry.call("layers.add", {"source": f"{gpkg}|layername=pts", "name": "open"}))
+    assert into("pts", overwrite=True)["error"]["code"] == "output_in_use"
+
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    host_policy.set_current(host_policy.HostPolicy(write_roots=(str(allowed),)))
+    # tmp_path itself is under the system temp folder, which stays writable: use the home folder
+    home = Path.home() / "orogen-audit-not-written.gpkg"
+    assert into("t", path=home)["error"]["code"] == "path_not_allowed"
+    split = registry.call("processing.plan", {
+        "algorithm": "native:splitvectorlayer",
+        "parameters": {"INPUT": "src", "FIELD": "name", "OUTPUT": str(Path.home() / "orogen-x")},
+    })  # fmt: skip
+    assert split["error"]["code"] == "path_not_allowed"
+    assert not home.exists() and not (Path.home() / "orogen-x").exists()
+
+
+def test_in_place_algorithm_refuses_a_protected_layer(
+    registry: Any, project: Any, data_dir: Path, tmp_path: Path, host_policy: Any
+) -> None:
+    """``native:truncatetable`` emptied a protected layer."""
+    gpkg = tmp_path / "parcels.gpkg"
+    ok(registry.call("layers.add", {"source": str(data_dir / "points.geojson"), "name": "src"}))
+    ok(registry.call("layers.export", {"layer": "src", "path": str(gpkg)}))
+    ok(registry.call("layers.add", {"source": str(gpkg), "name": "parcels"}))
+    host_policy.set_current(host_policy.HostPolicy(protected_layers=("parcels",)))
+    for target in ("parcels", str(gpkg)):
+        refused = registry.call(
+            "processing.run", {"algorithm": "native:truncatetable", "parameters": {"INPUT": target}}
+        )
+        assert refused["is_error"] and refused["error"]["code"] == "protected_layer", refused
+    assert project.mapLayersByName("parcels")[0].featureCount() == 3
