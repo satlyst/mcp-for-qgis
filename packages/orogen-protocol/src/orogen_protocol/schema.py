@@ -72,6 +72,61 @@ class Param:
         return out
 
 
+#: What a reference parameter can name.
+REF_KINDS = ("layer", "crs", "field", "file_in", "file_out")
+
+
+@dataclass(frozen=True)
+class Ref:
+    """Marks a parameter as a reference to something, used inside ``Annotated``.
+
+    A reference is text that names a thing the host must find: a project layer, a CRS, a
+    field, a file to read, a file to write. The marker does not change the JSON Schema (clients
+    see a string); it lets the host check that every tool reads the same kind of reference the
+    same way (see :func:`ref_kinds`).
+
+    Example:
+        ``LayerRef = Annotated[str, Ref("layer")]``
+    """
+
+    kind: str
+
+    def __post_init__(self) -> None:
+        if self.kind not in REF_KINDS:
+            raise ValueError(f"unknown reference kind '{self.kind}'; use one of {REF_KINDS}")
+
+
+def ref_kinds(func: Any, *, skip_first: bool = False) -> dict[str, str]:
+    """The reference parameters of ``func``: ``{parameter name: kind}``.
+
+    Looks through ``X | None`` and ``list[X]``, so ``layers: list[LayerRef] | None`` counts.
+    """
+    hints = typing.get_type_hints(func, include_extras=True)
+    names = list(inspect.signature(func).parameters)
+    out: dict[str, str] = {}
+    for name in names[1:] if skip_first else names:
+        kind = _ref_kind(hints.get(name))
+        if kind is not None:
+            out[name] = kind
+    return out
+
+
+def _ref_kind(tp: Any) -> str | None:
+    origin = get_origin(tp)
+    if origin is typing.Annotated:
+        base, *extras = get_args(tp)
+        for extra in extras:
+            if isinstance(extra, Ref):
+                return extra.kind
+        return _ref_kind(base)
+    if origin in (Union, types.UnionType, list, tuple):
+        for member in get_args(tp):
+            kind = _ref_kind(member)
+            if kind is not None:
+                return kind
+    return None
+
+
 class SchemaError(TypeError):
     """An annotation cannot be expressed as JSON Schema."""
 

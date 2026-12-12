@@ -5,14 +5,124 @@
 An extent is ``{"xmin", "ymin", "xmax", "ymax", "crs"?}``: the form every Orogen result prints.
 Five tools each had their own reader with different checks (one accepted NaN, one a box with
 xmax < xmin, Processing raised a KeyError on a missing key). They all read it here now.
+
+The other references are text, and a tool says which kind a parameter is by its type:
+
+==============  =======================================  ==================================
+type            names                                    read with
+==============  =======================================  ==================================
+``LayerRef``    a project layer, by id or name           :func:`layer`
+``CrsRef``      a CRS: authority id, WKT or PROJ string  :func:`crs`
+``FieldRef``    a field of a layer, by name              ``attributes.canonical_fields``
+``FileIn``      an existing file to read (absolute)      ``paths.existing_file``
+``FileOut``     a file to write (absolute)               ``paths.writable_target``
+==============  =======================================  ==================================
+
+The types do not change what clients see (a string). They let one test check that every tool
+answers a bad reference of a kind with the same error (``test_contract.py``).
 """
 
 from __future__ import annotations
 
+import difflib
 import math
-from typing import Any
+from typing import Annotated, Any
 
-from orogen_protocol import ToolError
+from orogen_protocol import Ref, ToolError
+
+LayerRef = Annotated[str, Ref("layer")]
+CrsRef = Annotated[str, Ref("crs")]
+FieldRef = Annotated[str, Ref("field")]
+FileIn = Annotated[str, Ref("file_in")]
+FileOut = Annotated[str, Ref("file_out")]
+
+#: The error code every tool gives for a bad reference of each kind.
+REF_ERRORS = {
+    "layer": ("not_found", "ambiguous_layer"),
+    "crs": ("invalid_crs",),
+    "field": ("unknown_field",),
+    "file_in": ("not_found", "invalid_arguments"),
+    "file_out": ("invalid_arguments", "path_not_allowed"),
+}
+
+
+def find_layer(ref: Any) -> Any:
+    """The project layer ``ref`` names (id, exact name, else case-insensitive name), or None.
+
+    Raises:
+        ToolError: ``ambiguous_layer`` listing the ids when several layers have the name.
+    """
+    from qgis.core import QgsProject
+
+    if not isinstance(ref, str) or not ref:
+        return None
+    project = QgsProject.instance()
+    found = project.mapLayer(ref)
+    if found is not None:
+        return found
+    candidates = project.mapLayersByName(ref) or [
+        lyr for lyr in project.mapLayers().values() if lyr.name().lower() == ref.lower()
+    ]
+    if len(candidates) > 1:
+        ids = [lyr.id() for lyr in candidates]
+        raise ToolError(
+            f"{len(candidates)} layers are named '{ref}'.",
+            code="ambiguous_layer",
+            hint=f"Use a layer id instead: {', '.join(ids)}",
+            details={"ids": ids},
+        )
+    return candidates[0] if candidates else None
+
+
+def layer(ref: Any) -> Any:
+    """The project layer ``ref`` names.
+
+    Raises:
+        ToolError: ``not_found`` listing the layers (closest names first), or
+            ``ambiguous_layer`` listing the ids.
+    """
+    from qgis.core import QgsProject
+
+    found = find_layer(ref)
+    if found is not None:
+        return found
+    names = sorted(lyr.name() for lyr in QgsProject.instance().mapLayers().values())
+    close = difflib.get_close_matches(str(ref), names, n=3, cutoff=0.6)
+    shown = ", ".join(names[:25]) + (" ..." if len(names) > 25 else "")
+    hint = f"Layers in the project: {shown}" if names else "The project has no layers."
+    if close:
+        hint = f"Did you mean {', '.join(repr(c) for c in close)}? " + hint
+    raise ToolError(
+        f"No layer with id or name '{ref}'.",
+        code="not_found",
+        hint=hint,
+        details={"layers": names[:100], "close": close},
+    )
+
+
+def crs(text: Any) -> Any:
+    """A valid CRS from ``EPSG:32644``, a WKT string or a PROJ string.
+
+    Raises:
+        ToolError: ``invalid_crs`` if QGIS does not recognise it.
+    """
+    from qgis.core import QgsCoordinateReferenceSystem
+
+    obj = QgsCoordinateReferenceSystem()
+    if isinstance(text, str) and text.strip():
+        obj = QgsCoordinateReferenceSystem(text)
+        if not obj.isValid():
+            obj = QgsCoordinateReferenceSystem.fromWkt(text)
+        if not obj.isValid() and text.strip().startswith("+proj"):
+            obj = QgsCoordinateReferenceSystem.fromProj(text)
+    if not obj.isValid():
+        raise ToolError(
+            f"'{text}' is not a CRS QGIS recognises.",
+            code="invalid_crs",
+            hint="Use an authority id such as EPSG:4326 or EPSG:32644, or a WKT string.",
+        )
+    return obj
+
 
 EXTENT_KEYS = ("xmin", "ymin", "xmax", "ymax")
 EXTENT_HINT = (

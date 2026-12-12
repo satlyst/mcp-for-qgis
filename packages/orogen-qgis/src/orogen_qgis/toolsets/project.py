@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any
 
 from orogen_protocol import Param, Severity, ToolError, ToolResult, Toolset, tool
+from orogen_qgis import refs
 from orogen_qgis.describe import CrsInfo, crs_info, crs_warnings
 from orogen_qgis.paths import existing_file, writable_target
 
@@ -59,20 +60,7 @@ def parse_crs(crs: str) -> Any:
     Raises:
         ToolError: ``invalid_crs`` if QGIS does not recognise it.
     """
-    from qgis.core import QgsCoordinateReferenceSystem
-
-    obj = QgsCoordinateReferenceSystem(crs)
-    if not obj.isValid():
-        obj = QgsCoordinateReferenceSystem.fromWkt(crs)
-    if not obj.isValid() and crs.strip().startswith("+proj"):
-        obj = QgsCoordinateReferenceSystem.fromProj(crs)
-    if not obj.isValid():
-        raise ToolError(
-            f"'{crs}' is not a CRS QGIS recognises.",
-            code="invalid_crs",
-            hint="Use an authority id such as EPSG:4326 or EPSG:32644, or a WKT string.",
-        )
-    return obj
+    return refs.crs(crs)
 
 
 def temporary_layers(project: Any) -> dict[str, str]:

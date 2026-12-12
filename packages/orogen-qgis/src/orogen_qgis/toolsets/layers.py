@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
+from orogen_qgis import refs
 from orogen_qgis.attributes import (
     FeaturePage,
     FieldStats,
@@ -57,37 +58,12 @@ def _project() -> Any:
 
 
 def resolve_layer(ref: str) -> Any:
-    """Find a layer by id, exact name, or case-insensitive name.
+    """Find a layer by id, exact name, or case-insensitive name (see :func:`refs.layer`).
 
     Raises:
         ToolError: ``not_found`` listing the layers, or ``ambiguous_layer`` listing the ids.
     """
-    project = _project()
-    layer = project.mapLayer(ref)
-    if layer is not None:
-        return layer
-    exact = project.mapLayersByName(ref)
-    candidates = exact or [
-        lyr for lyr in project.mapLayers().values() if lyr.name().lower() == ref.lower()
-    ]
-    if len(candidates) == 1:
-        return candidates[0]
-    if len(candidates) > 1:
-        ids = [lyr.id() for lyr in candidates]
-        raise ToolError(
-            f"{len(candidates)} layers are named '{ref}'.",
-            code="ambiguous_layer",
-            hint=f"Use a layer id instead: {', '.join(ids)}",
-            details={"ids": ids},
-        )
-    names = sorted(lyr.name() for lyr in project.mapLayers().values())
-    shown = ", ".join(names[:25]) + (" ..." if len(names) > 25 else "")
-    raise ToolError(
-        f"No layer with id or name '{ref}'.",
-        code="not_found",
-        hint=f"Layers in the project: {shown}" if names else "The project has no layers.",
-        details={"layers": names[:100]},
-    )
+    return refs.layer(ref)
 
 
 class LayersToolset(Toolset):
