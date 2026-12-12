@@ -31,7 +31,7 @@ from typing import Any
 from qgis.PyQt.QtCore import QObject, QTimer, pyqtSignal
 from qgis.PyQt.QtNetwork import QHostAddress, QTcpServer, QTcpSocket
 
-from orogen_protocol import discovery, framing, jsonrpc
+from orogen_protocol import approval, discovery, framing, jsonrpc
 from orogen_protocol.dispatcher import HostDispatcher
 from orogen_protocol.errors import ErrorCode, ProtocolError
 from orogen_protocol.registry import ToolRegistry
@@ -79,7 +79,10 @@ class Connection:
             around_call=server.around_call,
         )
         #: Tools the user allowed with "don't ask again" for this client.
+        #: Each entry is one tool on one target (:func:`orogen_protocol.approval.scope`).
         self.remembered: set[str] = set()
+        #: The run just approved as a plan, so it is not asked again when it runs here.
+        self.approved_once: str | None = None
         self.connected_at = time.time()
         #: Set when the socket closes; a dialog or request still open for this client closes.
         self.gone = False
@@ -376,34 +379,45 @@ class DesktopServer(QObject):  # type: ignore[misc]  # PyQt base class
             spec = self.registry.resolve(name).spec
         except Exception:
             return run()  # unknown tool: the registry answers with did-you-mean
-        pattern = self.blocked(spec.qualified_name)
+        # A background run reaches QGIS as processing.plan: blocking and approving follow
+        # the tool the user knows, processing.run (audit 2026-12-12).
+        known = approval.public_name(spec.qualified_name)
+        pattern = self.blocked(known) or self.blocked(spec.qualified_name)
         if pattern is not None:
             return _refusal(
                 "tool_blocked",
-                f"{spec.qualified_name} is blocked in the Orogen settings in QGIS (rule "
-                f"'{pattern}').",
+                f"{known} is blocked in the Orogen settings in QGIS (rule '{pattern}').",
                 "Do this another way, or ask the user to change the blocked tools in the Orogen "
                 "panel.",
             )
         confirm = params.get("confirm")
+        given = arguments if isinstance(arguments, dict) else None
         wants = isinstance(confirm, dict) or (
-            self.confirm_destructive() and spec.destructive and not spec.read_only
+            self.confirm_destructive() and approval.is_destructive(spec, given)
         )
-        if wants and conn is not None and spec.qualified_name not in conn.remembered:
+        # "Don't ask again" covers this tool on this target only. A run the user approved as
+        # a plan is not asked a second time when it then runs here.
+        covered = approval.scope(spec, given)
+        once = conn is not None and conn.approved_once == covered
+        if conn is not None:
+            conn.approved_once = None
+        if wants and conn is not None and covered not in conn.remembered and not once:
             message = (confirm or {}).get("message") if isinstance(confirm, dict) else None
             if self.approver is None:
-                return _refusal("approval_required", f"{spec.qualified_name} needs the user's "
+                return _refusal("approval_required", f"{known} needs the user's "
                                 "approval, and QGIS cannot show the dialog.",
                                 "Tell the user and stop.")  # fmt: skip
             approved, remember = self.approver(
-                spec.qualified_name, message or _describe(spec, arguments), arguments, conn
+                known, message or _describe(spec, arguments), arguments, conn
             )
             if not approved:
-                return _refusal("not_approved", f"The user declined {spec.qualified_name} in "
+                return _refusal("not_approved", f"The user declined {known} in "
                                 "QGIS.", "Do not retry it; ask the user what they want "
                                 "instead.")  # fmt: skip
             if remember:
-                conn.remembered.add(spec.qualified_name)
+                conn.remembered.add(covered)
+            if known != spec.qualified_name:
+                conn.approved_once = covered
         before = policy.current()
         policy.set_current(conn.policy() if conn is not None else self.base_policy())
         if self.activity is not None:
@@ -428,7 +442,11 @@ def _refusal(code: str, message: str, hint: str) -> dict[str, Any]:
 
 def _describe(spec: Any, arguments: Any) -> str:
     summary = (spec.description or "").strip().splitlines()[0] if spec.description else ""
-    return f"The AI wants to run {spec.qualified_name}: {summary}"
+    known = approval.public_name(spec.qualified_name)
+    if known != spec.qualified_name:
+        summary = "run a QGIS Processing algorithm"
+    why = approval.reason(spec, arguments if isinstance(arguments, dict) else None)
+    return f"The AI wants to run {known}: {summary} ({why})."
 
 
 __all__ = ["REFUSALS", "CallRecord", "Connection", "DesktopServer", "ErrorCode"]

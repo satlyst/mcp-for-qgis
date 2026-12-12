@@ -111,6 +111,41 @@ async def test_ask_mode_with_elicitation(apps: list[OrogenApp], protocol: str) -
         assert code_of(unticked) == "not_approved"
         remembered = await client.call_tool("demo_erase", {"name": "fourth"})
         assert not remembered.is_error
-        again = await client.call_tool("demo_erase", {"name": "fifth"})  # not asked again
+        again = await client.call_tool("demo_erase", {"name": "fourth"})  # not asked again
         assert not again.is_error
+        assert len(asked) == 4
+
+
+async def test_arguments_decide_what_a_call_can_do(apps: list[OrogenApp]) -> None:
+    """Audit 2026-12-12: only the tool's fixed labels were checked."""
+    apps.append(readonly := await make_app(Policy(mode="read-only")))
+    async with Client(build_server(readonly, mode="eager")) as client:
+        assert not (await client.call_tool("demo_picture", {})).is_error
+        writes = await client.call_tool("demo_picture", {"path": "/tmp/p.png"})
+        assert code_of(writes) == "read_only_mode" and "writes a file" in writes.content[0].text
+    apps.append(asking := await make_app(Policy(mode="ask")))
+    async with Client(build_server(asking, mode="eager")) as client:
+        assert not (await client.call_tool("demo_picture", {"path": "/tmp/p.png"})).is_error
+        replace = await client.call_tool("demo_picture", {"path": "/tmp/p.png", "overwrite": True})
+        assert code_of(replace) == "approval_required"
+        assert "overwrite=true" in replace.content[0].text
+
+
+async def test_dont_ask_again_covers_one_target(apps: list[OrogenApp]) -> None:
+    """One tick used to approve every later call of the tool, whatever it worked on."""
+    apps.append(app := await make_app(Policy(mode="ask")))
+    asked: list[str] = []
+
+    async def elicit(_context: Any, params: Any) -> types.ElicitResult:
+        asked.append(params.message)
+        return types.ElicitResult(action="accept", content={"approve": True, "remember": True})
+
+    async with Client(build_server(app, mode="eager"), elicitation_callback=elicit) as client:
+        for name in ("roads", "roads", "rivers", "roads"):
+            assert not (await client.call_tool("demo_erase", {"name": name})).is_error
+        assert len(asked) == 2  # once for roads, once for rivers
+        for args in ({"path": "/tmp/a.png", "overwrite": True},
+                     {"path": "/tmp/a.png", "overwrite": True},
+                     {"path": "/tmp/b.png", "overwrite": True}):  # fmt: skip
+            assert not (await client.call_tool("demo_picture", args)).is_error
         assert len(asked) == 4

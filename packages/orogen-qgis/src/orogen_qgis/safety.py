@@ -22,11 +22,20 @@ def install(registry: ToolRegistry, *, lock_layers: bool = True) -> None:
     from qgis.core import QgsProject
 
     registry.add_middleware(journal.middleware)
+    registry.add_middleware(_note_protected)
     if not lock_layers:
         return
     project = QgsProject.instance()
     protect(list(project.mapLayers().values()))
     project.layersAdded.connect(protect)
+
+
+def _note_protected(spec: Any, arguments: dict[str, Any], call: Any) -> Any:
+    """Before each call, learn which layers are protected: the call may rename one."""
+    from qgis.core import QgsProject
+
+    policy.current().note_protected(QgsProject.instance())
+    return call()
 
 
 def protect(layers: list[Any]) -> None:

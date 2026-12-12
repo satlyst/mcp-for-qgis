@@ -184,10 +184,11 @@ class OrogenApp:
         arguments: dict[str, Any] | None,
         *,
         progress: ProgressCallback | None = None,
+        confirm: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run a host tool by qualified name, turning host failures into error results."""
         try:
-            return await self.host.call_tool(name, arguments, progress=progress)
+            return await self.host.call_tool(name, arguments, progress=progress, confirm=confirm)
         except HostError as exc:
             return error_result(
                 "host_error",
@@ -255,7 +256,9 @@ class OrogenApp:
             problems = _wait_problems(arguments or {})
             if problems:
                 return error_result("invalid_arguments", problems)
-            result = await self.jobs.run_processing(dict(arguments or {}), progress=progress)
+            result = await self.jobs.run_processing(
+                dict(arguments or {}), progress=progress, confirm=confirm
+            )
             return self._mark_restart(result, restarted)
         try:
             result = await self.host.call_tool(

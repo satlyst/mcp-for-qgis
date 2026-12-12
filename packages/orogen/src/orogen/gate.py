@@ -3,7 +3,8 @@
 """The permission gate: every tool call passes here before it reaches QGIS (ADR-0026).
 
 In order: blocked tools, read-only mode, the network switch, then in ``ask`` mode the user's
-approval for any tool that can delete or overwrite (``destructive``). Approval uses MCP
+approval for any call that can delete or overwrite: a ``destructive`` tool, or any tool given
+``overwrite=true`` and the like (:mod:`orogen_protocol.approval`). Approval uses MCP
 elicitation: a form request on the handshake protocol, or an ``input_required`` result (with a
 sealed request state binding the answer to these exact arguments) on 2026-07-28. A client
 without elicitation cannot ask, so the call is refused with a clear message: the agent must
@@ -25,6 +26,7 @@ from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from orogen.catalog import mcp_name
 from orogen.policy import Policy
 from orogen.results import error_result
+from orogen_protocol import approval
 
 log = logging.getLogger(__name__)
 
@@ -35,7 +37,7 @@ _SCHEMA: dict[str, Any] = {
         "approve": {"type": "boolean", "title": "Allow this change", "default": False},
         "remember": {
             "type": "boolean",
-            "title": "Don't ask again for this tool in this session",
+            "title": "Don't ask again for this tool on the same target in this session",
             "default": False,
         },
     },
@@ -83,18 +85,20 @@ class Gate:
             return _refuse("tool_blocked", f"{mcp_name(name)} is blocked by the Orogen policy "
                            f"(rule '{pattern}').", "Do this another way, or ask the user to "
                            "change [tools] blocked in their policy file.")  # fmt: skip
-        if self.policy.mode == "read-only" and not spec.read_only:
+        if self.policy.mode == "read-only" and approval.changes_something(spec, arguments):
+            what = "changes the project, layers or files"
+            if spec.read_only:  # e.g. map.render with a path
+                what = "writes a file when given a path"
             return _refuse(
                 "read_only_mode",
-                f"Orogen is in read-only mode; {mcp_name(name)} changes the project, layers or "
-                "files.",
+                f"Orogen is in read-only mode; {mcp_name(name)} {what}.",
                 "Only read-only tools can run. The user can change the mode (orogen serve "
                 "--permission).",
             )
         if not self.policy.network and spec.open_world:
             return _refuse("network_disabled", f"{mcp_name(name)} reaches the internet, which "
                            "the Orogen policy turns off.", "Use local data.")  # fmt: skip
-        if self.policy.mode == "ask" and spec.destructive and not spec.read_only:
+        if self.policy.mode == "ask" and approval.is_destructive(spec, arguments):
             if self.host_confirms is not None and self.host_confirms():
                 return {"confirm": {"tool": mcp_name(name), "message": _message(spec, arguments)}}
             return await self._approve(ctx, spec, arguments, params)
@@ -109,13 +113,15 @@ class Gate:
         modern = session.protocol_version in MODERN_PROTOCOL_VERSIONS
         connection = self._process if modern else getattr(session, "_connection", None)
         name = spec.qualified_name
-        if connection is not None and name in self._remembered.get(connection, set()):
+        covered = approval.scope(spec, arguments)
+        if connection is not None and covered in self._remembered.get(connection, set()):
             return None
         if not _can_elicit(session):
             return _refuse(
                 "approval_required",
-                f"{mcp_name(name)} can delete or overwrite data, and Orogen is set to ask the "
-                "user first, but this client cannot show approval requests (MCP elicitation).",
+                f"{mcp_name(name)} needs approval ({approval.reason(spec, arguments)}), and "
+                "Orogen is set to ask the user first, but this client cannot show approval "
+                "requests (MCP elicitation).",
                 "Tell the user this call needs their approval and stop; do not proceed on a "
                 "chat reply. The user can allow it by starting Orogen with --permission allow "
                 '(or mode = "allow" in their policy), or use a client that supports '
@@ -144,7 +150,7 @@ class Gate:
         content = answer.content or {}
         if answer.action == "accept" and content.get("approve") is True:
             if content.get("remember") is True and connection is not None:
-                self._remembered.setdefault(connection, set()).add(name)
+                self._remembered.setdefault(connection, set()).add(covered)
             return None
         verb = {"accept": "did not approve", "decline": "declined", "cancel": "cancelled"}
         return _refuse("not_approved", f"The user {verb.get(answer.action, 'declined')} "
@@ -184,9 +190,9 @@ def _message(spec: Any, arguments: dict[str, Any]) -> str:
     shown = json.dumps(arguments, default=str)
     if len(shown) > 600:
         shown = shown[:600] + " ..."
-    return (f"Orogen wants to run {mcp_name(spec.qualified_name)} ({summary}) - it can change "
-            f"or delete data.\nArguments: {shown}\nChanges are logged and can be reverted with "
-            "changes_revert.")  # fmt: skip
+    return (f"Orogen wants to run {mcp_name(spec.qualified_name)} ({summary}) - "
+            f"{approval.reason(spec, arguments)}.\nArguments: {shown}\nChanges are logged and "
+            "can be reverted with changes_revert; a replaced file cannot.")  # fmt: skip
 
 
 def _refuse(code: str, message: str, hint: str) -> dict[str, Any]:

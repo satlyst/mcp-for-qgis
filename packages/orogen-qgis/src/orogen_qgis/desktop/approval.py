@@ -62,7 +62,9 @@ def ask_user(
     note = QLabel("Changes are recorded in the Orogen panel and can be reverted there.")
     note.setWordWrap(True)
     layout.addWidget(note)
-    remember = QCheckBox("Don't ask again for this tool while this AI stays connected")
+    remember = QCheckBox(
+        "Don't ask again for this tool on the same target while this AI stays connected"
+    )
     remember.setObjectName("remember")
     layout.addWidget(remember)
     buttons = QHBoxLayout()

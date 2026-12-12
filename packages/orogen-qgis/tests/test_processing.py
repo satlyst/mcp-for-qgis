@@ -534,3 +534,14 @@ def test_raster_statistics_are_exact_unless_the_raster_is_huge(
     result: Any = outputs.ToolResult()
     outputs.summarise_layer(summary, layer, result)
     assert "statistics_sampled" in {w.code for w in result.warnings}
+
+
+def test_database_strings_are_not_processing_destinations(registry: Any, project: Any) -> None:
+    ok(registry.call("layers.create", {"name": "pts", "geometry": "point", "crs": "EPSG:32644"}))
+    res = registry.call("processing.run", {
+        "algorithm": "native:buffer",
+        "parameters": {"INPUT": "pts", "DISTANCE": 10,
+                       "OUTPUT": 'postgres:dbname=\'gis\' table="public"."out" (geom)'},
+    })  # fmt: skip
+    assert res["is_error"] and res["error"]["code"] == "not_supported"
+    assert "db.import_layer" in res["error"]["hint"]

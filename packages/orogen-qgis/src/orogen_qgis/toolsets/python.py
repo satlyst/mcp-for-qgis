@@ -13,8 +13,10 @@ What limits it:
 * **Guards** (a Python audit hook, active only while the code runs, on its thread): file writes,
   deletes and renames follow the policy's allowed folders and protected sources; starting
   processes and loading native libraries (``ctypes``) are refused; network connections are
-  refused when the policy turns the network off. Writes made inside C++ (GDAL, QGIS
-  providers) are not seen by the hook.
+  refused when the policy turns the network off (TCP and UDP); starting threads and
+  replacing the policy are refused. Work done inside C++ is not seen by the hook: writes by
+  GDAL and QGIS providers, and Qt's own classes (``QFile``, ``QProcess``,
+  ``QNetworkAccessManager``).
 * **Journal**: the call runs inside the change journal like any tool, so its project and layer
   changes are logged and revertable, and undone if the code raises. The code itself is kept in
   the changes log.
@@ -295,6 +297,8 @@ _WRITE_EVENTS: dict[str, tuple[int, ...]] = {
 }  # fmt: skip
 _PROCESS_EVENTS = ("subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn",
                    "os.fork", "os.forkpty", "pty.spawn", "os.startfile")  # fmt: skip
+_NETWORK_EVENTS = ("socket.connect", "socket.getaddrinfo", "socket.sendto", "socket.bind",
+                   "socket.gethostbyname", "socket.sendmsg")  # fmt: skip
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 
 
@@ -318,8 +322,11 @@ def _hook(event: str, args: tuple[Any, ...]) -> None:
                               "for GRASS, SAGA or GDAL tools.")  # fmt: skip
     elif event.startswith("ctypes."):
         raise PermissionError("python.execute may not use ctypes.")
-    elif event in ("socket.connect", "socket.getaddrinfo") and not policy.current().network:
+    elif event in _NETWORK_EVENTS and not policy.current().network:
         raise PermissionError("Network access is turned off by the Orogen policy.")
+    elif event == "_thread.start_new_thread":
+        # a new thread would run outside these guards and outlive the time limit
+        raise PermissionError("python.execute may not start threads.")
     elif event == "sys.addaudithook":
         raise PermissionError("python.execute may not add audit hooks.")
 
@@ -339,11 +346,29 @@ def _guarded() -> Any:
     if not _hook_installed:
         sys.addaudithook(_hook)
         _hook_installed = True
+    import _thread
+
+    def no_threads(*args: Any, **kwargs: Any) -> Any:
+        # Python before 3.12 raises no audit event for a new thread
+        if getattr(_guard, "active", False):
+            raise PermissionError("python.execute may not start threads.")
+        return start(*args, **kwargs)
+
+    start = _thread.start_new_thread
+    patched = [(m, n) for m in (_thread, threading)
+               for n in ("start_new_thread", "_start_new_thread", "_start_joinable_thread")
+               if getattr(m, n, None) is start]  # fmt: skip
+    for module, name in patched:
+        setattr(module, name, no_threads)
     _guard.active = True
+    policy.freeze(True)
     try:
         yield
     finally:
+        policy.freeze(False)
         _guard.active = False
+        for module, name in patched:
+            setattr(module, name, start)
 
 
 __all__ = ["ExecutionTimeout", "PythonToolset"]

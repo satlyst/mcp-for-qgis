@@ -5,7 +5,8 @@
 The server loads the policy files, decides permission modes and asks the user; it passes the
 host what only the host can enforce, as JSON in ``OROGEN_HOST_POLICY``:
 
-* ``protected_layers``: name, id or source-path patterns (``fnmatch``). Protected vector
+* ``protected_layers``: name, id or source-path patterns (``fnmatch``); protection follows
+  the layer and its file through renames and re-adding. Protected vector
   layers are made read-only; a call that changes a protected layer's data, fields or CRS, or
   removes it, is rolled back and fails (see :mod:`orogen_qgis.journal`); nothing may be
   written over its source file. Display settings (style, name, visibility) may change.
@@ -95,15 +96,41 @@ class HostPolicy:
     # ------------------------------------------------------------------ layers
 
     def is_protected(self, layer: Any) -> bool:
-        """True if ``layer`` (a QgsMapLayer) matches a protected pattern."""
+        """True if ``layer`` (a QgsMapLayer) is protected.
+
+        A pattern matches the layer's name, id or source file (as written, and with symbolic
+        links resolved), exactly or as an ``fnmatch`` pattern. Protection then follows the
+        layer and its data, not the name: a layer that matched once stays protected after it
+        is renamed, and so does any other layer reading the same file (audit 2026-12-12:
+        renaming a protected layer, or adding its file again under another name, lifted the
+        protection).
+        """
         if not self.protected_layers:
             return False
-        names = {layer.name(), layer.id(), *_source_paths(layer)}
-        return any(
-            fnmatch.fnmatchcase(name, pattern)
-            for pattern in self.protected_layers
-            for name in names
-        )
+        ids, sources = _known.setdefault(self.protected_layers, (set(), set()))
+        paths = _source_paths(layer)
+        real = {os.path.realpath(p) for p in paths}
+        names = {layer.name(), layer.id(), *paths, *real}
+        matched = layer.id() in ids or bool(real & sources)
+        for pattern in self.protected_layers:
+            if matched:
+                break
+            wanted = {pattern}
+            if os.path.isabs(pattern):
+                wanted.add(os.path.realpath(pattern))
+            matched = any(
+                name == w or fnmatch.fnmatchcase(name, w) for w in wanted for name in names
+            )
+        if matched:
+            ids.add(layer.id())
+            sources.update(real)
+        return matched
+
+    def note_protected(self, project: Any) -> None:
+        """Learn which layers are protected now, before a call can rename them."""
+        if self.protected_layers:
+            for layer in project.mapLayers().values():
+                self.is_protected(layer)
 
     def protected_sources(self, project: Any) -> set[str]:
         """Real paths of every protected layer's source files."""
@@ -163,7 +190,11 @@ def _source_paths(layer: Any) -> list[str]:
     return [path] if path and os.path.isabs(path) else []
 
 
+#: Layers and files found protected so far, per set of patterns: (layer ids, real paths).
+_known: dict[tuple[str, ...], tuple[set[str], set[str]]] = {}
+
 _current = HostPolicy.from_env()
+_frozen = False
 
 
 def current() -> HostPolicy:
@@ -172,9 +203,21 @@ def current() -> HostPolicy:
 
 
 def set_current(policy: HostPolicy) -> None:
-    """Replace the policy (tests)."""
+    """Replace the policy (QGIS Desktop per client; tests).
+
+    Raises:
+        PermissionError: While ``python.execute`` runs agent code, which may not swap it.
+    """
     global _current  # noqa: PLW0603 - one policy per host process
+    if _frozen:
+        raise PermissionError("The Orogen policy cannot be changed by python.execute code.")
     _current = policy
 
 
-__all__ = ["ENV", "HostPolicy", "current", "set_current"]
+def freeze(on: bool) -> None:
+    """Refuse :func:`set_current` while agent code runs (``python.execute``)."""
+    global _frozen  # noqa: PLW0603
+    _frozen = on
+
+
+__all__ = ["ENV", "HostPolicy", "current", "freeze", "set_current"]
