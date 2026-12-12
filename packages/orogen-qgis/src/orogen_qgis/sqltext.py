@@ -3,18 +3,26 @@
 """SQL text handling for the database tools: split, classify, inspect.
 
 A lexer, not a parser. It knows quoting and comments well enough to split scripts and to find
-keywords outside strings. It handles:
+keywords outside strings, following each database's own rules:
 
-- ``'...'`` strings with ``''`` escapes, and ``E'...'`` strings with backslash escapes;
+- ``'...'`` strings with ``''`` escapes; ``E'...'`` strings with backslash escapes (PostgreSQL);
 - ``"..."`` identifiers;
 - ``$tag$...$tag$`` dollar quoting (PostgreSQL);
-- ``[...]`` and backtick identifiers (SQL Server, SQLite);
-- ``--`` comments and nested ``/* */`` comments.
+- ``[...]`` (SQL Server, SQLite) and backtick identifiers (SQLite);
+- ``--`` comments, which PostgreSQL ends at a carriage return as well as at a line feed;
+- ``/* */`` comments, nested on PostgreSQL and SQL Server only.
 
-Wherever a guess matters, a server-side guard backs it up: read-only transactions,
-read-only file handles. The guesses that have no such backup are the lexical read-only check
-for databases without one (SQL Server, Oracle, HANA) and the degree-units warning. The
-database tools say so in their results.
+Text that two servers (or two settings of one server) would read differently is refused
+instead of guessed: a backslash before a quote in a plain PostgreSQL string (its meaning
+depends on ``standard_conforming_strings``), a lone carriage return in a ``--`` comment
+outside PostgreSQL, ``/*`` inside a comment and Oracle ``q'[...]'`` quoting on the databases
+Orogen has not been tested against, a NUL character (the client library cuts the text
+there) and unbalanced parentheses.
+
+The lexer is not the guard. On PostgreSQL the server itself runs the user's text as exactly
+one statement inside a read-only transaction (see :mod:`orogen_qgis.db`); file databases are
+read through a read-only handle. Only SQL Server, Oracle and HANA rest on this lexer alone,
+and the database tools say so in their results.
 """
 
 from __future__ import annotations
@@ -38,7 +46,70 @@ TRANSACTION_VERBS = {
     "abort",
     "prepare",
 }
-WRITE_WORDS = {"insert", "update", "delete", "merge", "upsert", "replace", "into"}
+#: Words that end or split a transaction wherever they stand (``ON COMMIT DROP``, SQLite's
+#: ``OR ROLLBACK`` and ``RAISE(ABORT, ...)`` are not statements and are left alone).
+TRANSACTION_WORDS = {"commit", "rollback", "abort", "savepoint"}
+#: Two-word forms: ``BEGIN``, ``END``, ``SET`` and ``RELEASE`` alone are too common in SQL
+#: (``CASE ... END``, trigger bodies, ``UPDATE ... SET``) to refuse.
+TRANSACTION_PAIRS = {
+    "start": {"transaction"},
+    "begin": {"transaction", "work", "isolation", "deferred", "immediate", "exclusive"},
+    "end": {"transaction", "work"},
+    "prepare": {"transaction"},
+    "release": {"savepoint"},
+    "set": {"transaction", "transaction_read_only", "default_transaction_read_only"},
+}
+#: Words that write. REPLACE is not here: it is a write as the statement's verb (``REPLACE
+#: INTO``, which also has INTO) but a function in ``SELECT replace(name, 'a', 'b')``.
+WRITE_WORDS = {"insert", "update", "delete", "merge", "upsert", "into"}
+DDL_WORDS = {"create", "drop", "alter", "truncate"}
+#: What a ``WITH ...`` statement can go on to do.
+MAIN_VERBS = {"select", "insert", "update", "delete", "merge", "values", "table", "replace"}
+ROW_READERS = {"select", "values", "table"}
+DML_VERBS = {"insert", "update", "delete", "merge", "replace"}
+#: SQLite PRAGMAs that only report. Every other PRAGMA, and any of these given a value,
+#: counts as a write (``PRAGMA user_version(7)`` sets the version).
+READ_PRAGMAS = {
+    "application_id",
+    "collation_list",
+    "compile_options",
+    "data_version",
+    "database_list",
+    "encoding",
+    "foreign_key_check",
+    "foreign_key_list",
+    "foreign_keys",
+    "freelist_count",
+    "function_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "integrity_check",
+    "journal_mode",
+    "module_list",
+    "page_count",
+    "page_size",
+    "pragma_list",
+    "quick_check",
+    "schema_version",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+    "user_version",
+}
+#: Read PRAGMAs whose parenthesis names what to report on (a table, an index, a row limit).
+PRAGMAS_WITH_ARGUMENT = {
+    "foreign_key_check",
+    "foreign_key_list",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "integrity_check",
+    "quick_check",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+}
 #: Functions whose results are in CRS units, i.e. degrees on a geographic CRS.
 METRIC_FUNCTIONS = {
     "st_area",
@@ -105,31 +176,50 @@ class Token:
 
 
 class SqlLexError(ValueError):
-    """Unterminated string, identifier, dollar quote or comment."""
+    """Text that cannot be read safely: unterminated or ambiguous quoting or comments."""
 
 
-def tokenize(sql: str, dialect: Dialect = "generic") -> list[Token]:
+#: PostgreSQL's whitespace. Python's ``str.isspace`` also accepts characters (no-break space,
+#: U+0085, ...) that the servers read as part of an identifier.
+_SPACE = " \t\n\r\f\v"
+_DIGITS = "0123456789"
+
+
+def _ident_start(c: str) -> bool:
+    """Letters, ``_`` and every non-ASCII character start an identifier (PostgreSQL, SQLite)."""
+    return c == "_" or ("a" <= c.lower() <= "z") or ord(c) >= 128
+
+
+def _ident_part(c: str) -> bool:
+    return _ident_start(c) or c in _DIGITS or c == "$"
+
+
+def tokenize(sql: str, dialect: Dialect = "generic") -> list[Token]:  # noqa: PLR0912, PLR0915
     """Tokens of ``sql`` outside comments.
 
     Raises:
-        SqlLexError: For an unterminated quote or comment.
+        SqlLexError: For an unterminated or ambiguous quote or comment, a NUL character or
+            unbalanced parentheses.
     """
+    if "\x00" in sql:
+        # libpq and SQLite take C strings: the server would see only the text before the NUL.
+        raise SqlLexError("The SQL contains a NUL character.")
     out: list[Token] = []
     i, n, depth = 0, len(sql), 0
     while i < n:
         c = sql[i]
-        if c.isspace():
+        if c in _SPACE:
             i += 1
         elif sql.startswith("--", i):
-            j = sql.find("\n", i)
-            i = n if j < 0 else j + 1
+            i = _skip_line_comment(sql, i, dialect)
         elif sql.startswith("/*", i):
-            i = _skip_block_comment(sql, i, nested=dialect in ("postgres", "generic"))
+            i = _skip_block_comment(sql, i, dialect)
         elif c == "'":
-            j = _end_of_quoted(sql, i, "'", backslash=False)
+            j = _end_of_string(sql, i, dialect)
             out.append(Token("string", sql[i + 1 : j - 1], depth, i))
             i = j
-        elif c in "eE" and i + 1 < n and sql[i + 1] == "'" and not _word_before(sql, i):
+        elif c in "eE" and dialect == "postgres" and sql.startswith("'", i + 1):
+            # Only PostgreSQL has E'...' strings; elsewhere this is a name and then a string.
             j = _end_of_quoted(sql, i + 1, "'", backslash=True)
             out.append(Token("string", sql[i + 2 : j - 1], depth, i))
             i = j
@@ -142,57 +232,132 @@ def tokenize(sql: str, dialect: Dialect = "generic") -> list[Token]:
             out.append(Token("ident", sql[i + 1 : j - 1], depth, i))
             i = j
         elif c == "[" and dialect in ("mssql", "sqlite"):
-            j = sql.find("]", i + 1)
-            if j < 0:
-                raise SqlLexError(f"Unterminated [identifier] at offset {i}.")
-            out.append(Token("ident", sql[i + 1 : j], depth, i))
-            i = j + 1
-        elif c == "$" and dialect in ("postgres", "generic") and (tag := _dollar_tag(sql, i)):
+            j = _end_of_bracket(sql, i, doubled=dialect == "mssql")
+            out.append(Token("ident", sql[i + 1 : j - 1], depth, i))
+            i = j
+        elif c == "$" and dialect == "postgres" and (tag := _dollar_tag(sql, i)):
             j = sql.find(tag, i + len(tag))
             if j < 0:
                 raise SqlLexError(f"Unterminated dollar quote {tag} at offset {i}.")
             out.append(Token("string", sql[i + len(tag) : j], depth, i))
             i = j + len(tag)
-        elif c.isalpha() or c == "_":
+        elif _ident_start(c):
             j = i + 1
-            while j < n and (sql[j].isalnum() or sql[j] in "_$"):
+            while j < n and _ident_part(sql[j]):
                 j += 1
+            if dialect == "generic" and sql[i:j].lower() in ("q", "nq") and sql.startswith("'", j):
+                raise SqlLexError(
+                    f"Oracle q'...' quoting at offset {i} is not supported; use a plain string."
+                )
             out.append(Token("word", sql[i:j], depth, i))
             i = j
-        elif c.isdigit():
-            j = i + 1
-            while j < n and (sql[j].isalnum() or sql[j] == "."):
-                j += 1
+        elif c in _DIGITS:
+            j = _end_of_number(sql, i)
             out.append(Token("number", sql[i:j], depth, i))
             i = j
         else:
             if c == ")":
-                depth = max(depth - 1, 0)
+                if depth == 0:
+                    raise SqlLexError(f"Unbalanced ')' at offset {i}.")
+                depth -= 1
             out.append(Token("punct", c, depth, i))
             if c == "(":
                 depth += 1
             i += 1
+    if depth:
+        raise SqlLexError("Unbalanced '(': a parenthesis is never closed.")
     return out
 
 
-def _word_before(sql: str, i: int) -> bool:
-    return i > 0 and (sql[i - 1].isalnum() or sql[i - 1] == "_")
+def _end_of_number(sql: str, i: int) -> int:
+    """Offset just past ``12``, ``1.5`` or ``1.5e-3``; letters after a number are a new token."""
+    n, j = len(sql), i
+    while j < n and sql[j] in _DIGITS:
+        j += 1
+    if j < n and sql[j] == ".":
+        j += 1
+        while j < n and sql[j] in _DIGITS:
+            j += 1
+    if j < n and sql[j] in "eE":
+        k = j + 1
+        if k < n and sql[k] in "+-":
+            k += 1
+        if k < n and sql[k] in _DIGITS:
+            while k < n and sql[k] in _DIGITS:
+                k += 1
+            j = k
+    return j
 
 
-def _skip_block_comment(sql: str, i: int, *, nested: bool) -> int:
-    level, j = 0, i
-    while j < len(sql):
-        if sql.startswith("/*", j):
-            level = level + 1 if nested or level == 0 else level
-            j += 2
-        elif sql.startswith("*/", j):
+def _skip_line_comment(sql: str, i: int, dialect: Dialect) -> int:
+    """Offset of the line end that closes the ``--`` comment at ``i``.
+
+    PostgreSQL ends the comment at a carriage return or a line feed; SQLite only at a line
+    feed. A lone carriage return would hide the rest of the line from one and show it to the
+    other, so outside PostgreSQL it is refused.
+    """
+    n, j = len(sql), i
+    while j < n and sql[j] not in "\r\n":
+        j += 1
+    if j < n and sql[j] == "\r" and dialect != "postgres" and not sql.startswith("\n", j + 1):
+        raise SqlLexError(
+            f"A carriage return inside the -- comment at offset {i} is ambiguous; "
+            "end the line with a line feed."
+        )
+    return j
+
+
+def _skip_block_comment(sql: str, i: int, dialect: Dialect) -> int:
+    """Offset just past the ``/* */`` comment at ``i``.
+
+    PostgreSQL and SQL Server nest comments; SQLite does not, so there the first ``*/`` ends
+    it. For the other databases (Oracle, HANA) a ``/*`` inside a comment is refused: read
+    one way it hides what follows, read the other way it does not.
+    """
+    nested = dialect in ("postgres", "mssql")
+    level, j, n = 1, i + 2, len(sql)
+    while j < n:
+        if sql.startswith("*/", j):
             level -= 1
             j += 2
             if level == 0:
                 return j
+        elif sql.startswith("/*", j):
+            if nested:
+                level += 1
+                j += 2
+                continue
+            if dialect == "generic":
+                raise SqlLexError(
+                    f"'/*' inside the comment at offset {i} is ambiguous on this database; "
+                    "remove the inner comment."
+                )
+            j += 1  # SQLite: "/*/" inside a comment ends it
         else:
             j += 1
     raise SqlLexError(f"Unterminated /* comment at offset {i}.")
+
+
+def _end_of_string(sql: str, i: int, dialect: Dialect) -> int:
+    """Offset just past the plain ``'...'`` string starting at ``i``.
+
+    PostgreSQL reads a backslash in a plain string as an escape when
+    ``standard_conforming_strings`` is off. A string that would end at different places under
+    the two settings is refused, so the result does not depend on the setting.
+    """
+    end = _end_of_quoted(sql, i, "'", backslash=False)
+    if dialect == "postgres" and "\\" in sql[i:end]:
+        try:
+            other = _end_of_quoted(sql, i, "'", backslash=True)
+        except SqlLexError:
+            other = -1
+        if other != end:
+            raise SqlLexError(
+                f"The string at offset {i} has a backslash before a quote, which PostgreSQL "
+                "reads differently depending on standard_conforming_strings; write it as "
+                "E'...' with \\\\ and \\' escapes."
+            )
+    return end
 
 
 def _end_of_quoted(sql: str, i: int, quote: str, *, backslash: bool) -> int:
@@ -213,12 +378,25 @@ def _end_of_quoted(sql: str, i: int, quote: str, *, backslash: bool) -> int:
     raise SqlLexError(f"Unterminated {what} starting at offset {i}.")
 
 
+def _end_of_bracket(sql: str, i: int, *, doubled: bool) -> int:
+    """Offset just past ``[identifier]``; SQL Server writes a ``]`` inside it as ``]]``."""
+    j = i + 1
+    while j < len(sql):
+        if sql[j] == "]":
+            if doubled and sql.startswith("]", j + 1):
+                j += 2
+                continue
+            return j + 1
+        j += 1
+    raise SqlLexError(f"Unterminated [identifier] at offset {i}.")
+
+
 def _dollar_tag(sql: str, i: int) -> str | None:
     """``$tag$`` (or ``$$``) starting at ``i``; None for ``$1`` parameters."""
     j = i + 1
-    if j < len(sql) and sql[j].isdigit():
+    if j < len(sql) and sql[j] in _DIGITS:
         return None
-    while j < len(sql) and (sql[j].isalnum() or sql[j] == "_"):
+    while j < len(sql) and (_ident_start(sql[j]) or sql[j] in _DIGITS):
         j += 1
     if j < len(sql) and sql[j] == "$":
         return sql[i : j + 1]
@@ -228,10 +406,23 @@ def _dollar_tag(sql: str, i: int) -> str | None:
 def split_statements(sql: str, dialect: Dialect = "generic") -> list[str]:
     """Split a script into statements at top-level semicolons; empty ones are dropped.
 
+    A SQLite ``CREATE TRIGGER ... BEGIN ...; END`` stays whole: its body ends at ``; END``,
+    as SQLite itself decides it.
+
     Raises:
-        SqlLexError: For an unterminated quote or comment.
+        SqlLexError: For text :func:`tokenize` refuses.
     """
-    cuts = [t.start for t in tokenize(sql, dialect) if t.kind == "punct" and t.text == ";"]
+    toks = tokenize(sql, dialect)
+    cuts, first = [], 0
+    for k, t in enumerate(toks):
+        if t.kind != "punct" or t.text != ";" or t.depth:
+            continue
+        if dialect == "sqlite" and _is_trigger(toks[first:k]):
+            closed = k - 2 >= first and toks[k - 1].low == "end" and toks[k - 2].text == ";"
+            if not closed:
+                continue
+        cuts.append(t.start)
+        first = k + 1
     parts, prev = [], 0
     for cut in [*cuts, len(sql)]:
         piece = sql[prev:cut].strip()
@@ -239,6 +430,16 @@ def split_statements(sql: str, dialect: Dialect = "generic") -> list[str]:
             parts.append(piece)
         prev = cut + 1
     return parts
+
+
+def _is_trigger(toks: list[Token]) -> bool:
+    words = [t.low for t in toks[:3] if t.kind == "word"]
+    return words[:2] == ["create", "trigger"] or (
+        len(words) == 3
+        and words[0] == "create"
+        and words[1] in ("temp", "temporary")
+        and words[2] == "trigger"
+    )
 
 
 @dataclass
@@ -249,12 +450,19 @@ class Statement:
         text: The statement, without a trailing semicolon.
         verb: Its first word, lower case (``select``, ``with``, ``update``, ...).
         reads_only: True if nothing in it writes (lexically).
+        action: What it does once ``WITH ...`` and ``EXPLAIN ANALYZE`` are looked through:
+            ``delete`` for ``WITH a AS (...) DELETE FROM t``.
         data_loss: Why it can destroy data (``DROP TABLE``, ``DELETE without WHERE``, ...).
-        transaction_control: BEGIN / COMMIT / ROLLBACK and friends.
+        transaction_control: BEGIN / COMMIT / ROLLBACK and friends, as the statement or as
+            words inside it.
         non_transactional: PostgreSQL refuses it inside a transaction (VACUUM, ...).
-        dml: INSERT / UPDATE / DELETE at the top (rows affected can be counted).
+        dml: INSERT / UPDATE / DELETE / MERGE / REPLACE (rows affected can be counted).
         has_returning: A top-level RETURNING clause.
         tables: (schema, table) pairs it reads or writes.
+        write_targets: (schema, table) pairs it changes, drops or alters.
+        drops_schemas: Schemas a ``DROP SCHEMA`` removes.
+        files: Files it writes or opens (SQLite ``VACUUM INTO``, ``ATTACH``); None for a
+            target that is not a plain string.
         metric_functions: Functions whose results are in CRS units.
         geodetic: It uses geography or measures on the ellipsoid (spheroid functions).
         transform_targets: Target SRIDs of ``ST_Transform(geom, <srid>)`` calls; a
@@ -264,12 +472,16 @@ class Statement:
     text: str
     verb: str
     reads_only: bool
+    action: str = ""
     data_loss: str | None = None
     transaction_control: bool = False
     non_transactional: bool = False
     dml: bool = False
     has_returning: bool = False
     tables: list[tuple[str | None, str]] = field(default_factory=list)
+    write_targets: list[tuple[str | None, str]] = field(default_factory=list)
+    drops_schemas: list[str] = field(default_factory=list)
+    files: list[str | None] = field(default_factory=list)
     metric_functions: list[str] = field(default_factory=list)
     geodetic: bool = False
     transform_targets: list[int] = field(default_factory=list)
@@ -279,7 +491,7 @@ def classify(sql: str, dialect: Dialect = "generic") -> Statement:
     """Describe one statement (see :class:`Statement`).
 
     Raises:
-        SqlLexError: For an unterminated quote or comment.
+        SqlLexError: For text :func:`tokenize` refuses.
         ValueError: For an empty statement.
     """
     text = sql.strip().rstrip(";").strip()
@@ -289,17 +501,25 @@ def classify(sql: str, dialect: Dialect = "generic") -> Statement:
         raise ValueError("The statement is empty.")
     verb = words[0].low
     lows = {t.low for t in words}
-    top = [t.low for t in words if t.depth == 0]
-    stmt = Statement(text=text, verb=verb, reads_only=False)
-    stmt.transaction_control = verb in TRANSACTION_VERBS
+    # EXPLAIN without ANALYZE runs nothing; with it, the statement after it really runs.
+    body, analyze = _explained(toks) if verb == "explain" else (toks, False)
+    runs = verb != "explain" or analyze
+    action, main = _action(body)
+    top = [t.low for t in body if t.kind == "word" and t.depth == 0]
+    stmt = Statement(text=text, verb=verb, reads_only=False, action=action)
+    stmt.transaction_control = verb in TRANSACTION_VERBS or transaction_words(toks)
     stmt.non_transactional = any(top[: len(seq)] == list(seq) for seq in NON_TRANSACTIONAL) or (
         "concurrently" in top and verb in ("create", "drop", "reindex", "refresh")
     )
     if verb in READ_VERBS:
-        stmt.reads_only = _reads_only(verb, lows, toks)
-    stmt.dml = verb in ("insert", "update", "delete")
+        stmt.reads_only = _reads_only(verb, action, lows, toks, runs=runs)
+    stmt.dml = verb != "explain" and action in DML_VERBS
     stmt.has_returning = "returning" in top
-    stmt.data_loss = _data_loss(verb, top)
+    if runs:
+        stmt.data_loss = _data_loss(action, top, body, main)
+        stmt.write_targets, stmt.drops_schemas = _write_targets(body, main)
+        if dialect == "sqlite":
+            stmt.files = _file_targets(body)
     stmt.tables = _tables(toks)
     stmt.metric_functions = sorted(
         {
@@ -314,6 +534,59 @@ def classify(sql: str, dialect: Dialect = "generic") -> Statement:
     stmt.geodetic = bool(lows & GEODETIC_WORDS)
     stmt.transform_targets = _transform_targets(toks)
     return stmt
+
+
+def _explained(toks: list[Token]) -> tuple[list[Token], bool]:
+    """The statement after ``EXPLAIN [ANALYZE] [VERBOSE] | EXPLAIN (options)``, and ANALYZE."""
+    k = next(i for i, t in enumerate(toks) if t.kind == "word") + 1
+    analyze = False
+    if k < len(toks) and toks[k].text == "(" and toks[k].kind == "punct":
+        depth = toks[k].depth
+        k += 1
+        while k < len(toks) and toks[k].depth > depth:
+            analyze = analyze or toks[k].low in ("analyze", "analyse")
+            k += 1
+        k += 1  # the closing parenthesis
+    else:
+        options = ("analyze", "analyse", "verbose", "query", "plan")
+        while k < len(toks) and toks[k].kind == "word" and toks[k].low in options:
+            analyze = analyze or toks[k].low in ("analyze", "analyse")
+            k += 1
+    return toks[k:], analyze
+
+
+def _action(body: list[Token]) -> tuple[str, int]:
+    """What the statement does, and the index of that word: the verb after ``WITH ...``."""
+    first = next((i for i, t in enumerate(body) if t.kind == "word"), None)
+    if first is None:
+        return "", -1
+    if body[first].low != "with":
+        return body[first].low, first
+    depth = body[first].depth
+    for i in range(first + 1, len(body)):
+        t = body[i]
+        if t.kind == "word" and t.depth == depth and t.low in MAIN_VERBS:
+            return t.low, i
+    return "with", first
+
+
+def transaction_words(toks: list[Token]) -> bool:
+    """COMMIT, ROLLBACK, SAVEPOINT, START TRANSACTION ... anywhere outside strings."""
+    for i, t in enumerate(toks):
+        if t.kind != "word":
+            continue
+        nxt = toks[i + 1].low if i + 1 < len(toks) and toks[i + 1].kind == "word" else ""
+        if nxt in TRANSACTION_PAIRS.get(t.low, ()):
+            return True
+        after = toks[i + 2].low if i + 2 < len(toks) else ""
+        if (t.low, nxt) == ("set", "session") and after in ("characteristics", "authorization"):
+            return True
+        if t.low in TRANSACTION_WORDS and i:
+            prev = toks[i - 1]
+            clause = prev.kind == "word" and prev.low in ("on", "or", "conflict")
+            if not clause and prev.text != "(":
+                return True
+    return False
 
 
 def _transform_targets(toks: list[Token]) -> list[int]:
@@ -342,30 +615,46 @@ def _transform_targets(toks: list[Token]) -> list[int]:
     return out
 
 
-def _reads_only(verb: str, lows: set[str], toks: list[Token]) -> bool:
+def _reads_only(verb: str, action: str, lows: set[str], toks: list[Token], *, runs: bool) -> bool:
     if verb == "pragma":
-        return not any(t.kind == "punct" and t.text == "=" for t in toks)
-    if verb == "explain":
-        return not ({"analyze", "analyse"} & lows and lows & WRITE_WORDS)
-    if verb == "show":
+        return _read_pragma(toks)
+    if verb == "show" or not runs:
         return True
-    return not (lows & WRITE_WORDS) and not ({"create", "drop", "alter", "truncate"} & lows)
+    if verb in ("with", "explain") and action not in ROW_READERS:
+        return False
+    return not (lows & WRITE_WORDS) and not (lows & DDL_WORDS)
 
 
-def _data_loss(verb: str, top: list[str]) -> str | None:
-    if verb == "truncate":
+def _read_pragma(toks: list[Token]) -> bool:
+    """``PRAGMA [schema.]name`` or ``name(argument)`` for a PRAGMA that only reports."""
+    if any(t.kind == "punct" and t.text == "=" for t in toks):
+        return False
+    k = 1
+    if len(toks) > k + 1 and toks[k + 1].text == ".":
+        k += 2
+    if k >= len(toks) or toks[k].kind not in ("word", "ident"):
+        return False
+    name, rest = toks[k].low, toks[k + 1 :]
+    if name not in READ_PRAGMAS:
+        return False
+    return not rest or (name in PRAGMAS_WITH_ARGUMENT and rest[0].text == "(")
+
+
+def _data_loss(action: str, top: list[str], body: list[Token], main: int) -> str | None:
+    if action == "truncate":
         return "TRUNCATE removes every row"
     if (
-        verb == "drop"
+        action == "drop"
         and len(top) > 1
         and top[1] in ("table", "schema", "database", "owned", "extension")
     ):
         what = top[1].upper()
         cascade = " (CASCADE also drops dependent objects)" if "cascade" in top else ""
         return f"DROP {what} deletes data{cascade}"
-    if verb in ("delete", "update") and "where" not in top:
-        return f"{verb.upper()} without WHERE changes every row"
-    if verb == "alter" and "drop" in top:
+    unfiltered = _unfiltered(body, main)
+    if unfiltered:
+        return f"{unfiltered.upper()} without WHERE changes every row"
+    if action == "alter" and "drop" in top:
         k = top.index("drop")
         nxt = top[k + 1] if k + 1 < len(top) else ""
         if nxt not in (
@@ -382,6 +671,101 @@ def _data_loss(verb: str, top: list[str]) -> str | None:
         ):
             return "ALTER TABLE ... DROP removes a column and its data"
     return None
+
+
+def _unfiltered(body: list[Token], main: int) -> str | None:
+    """``delete`` or ``update`` if one runs without WHERE: as the statement or inside a CTE."""
+    for k, t in enumerate(body):
+        if t.kind != "word" or t.low not in ("delete", "update"):
+            continue
+        # A statement starts the text, follows WITH's definitions, or opens a parenthesis.
+        if k != main and not (k and body[k - 1].kind == "punct" and body[k - 1].text == "("):
+            continue
+        where = False
+        for later in body[k + 1 :]:
+            if later.depth < t.depth:
+                break
+            if later.depth == t.depth and later.kind == "word" and later.low == "where":
+                where = True
+                break
+        if not where:
+            return t.low
+    return None
+
+
+#: Words before UPDATE that make it a clause, not a statement (FOR UPDATE, ON UPDATE, ...).
+_UPDATE_CLAUSES = {"for", "do", "on", "key", "or", "before", "after", "of"}
+_OBJECT_WORDS = {"table", "view", "materialized", "foreign", "index", "sequence", "only"}
+
+
+def _write_targets(body: list[Token], main: int) -> tuple[list[tuple[str | None, str]], list[str]]:
+    """Tables the statement changes, drops or alters, and schemas it drops."""
+    found: list[tuple[str | None, str]] = []
+    schemas: list[str] = []
+
+    def low(j: int) -> str:
+        return body[j].low if 0 <= j < len(body) and body[j].kind == "word" else ""
+
+    def names(j: int) -> None:
+        """Comma-separated names from ``j``, after object words and IF EXISTS."""
+        while low(j) in _OBJECT_WORDS or low(j) in ("if", "exists", "concurrently"):
+            j += 1
+        while True:
+            parts: list[str] = []
+            while j < len(body) and body[j].kind in ("word", "ident"):
+                parts.append(body[j].text if body[j].kind == "ident" else body[j].low)
+                j += 1
+                if j < len(body) and body[j].kind == "punct" and body[j].text == ".":
+                    j += 1
+                    continue
+                break
+            if not parts:
+                return
+            found.append((parts[-2] if len(parts) > 1 else None, parts[-1]))
+            if j >= len(body) or body[j].text != ",":
+                return
+            j += 1
+
+    for k, t in enumerate(body):
+        if t.kind != "word":
+            continue
+        if t.low == "into" or (t.low == "update" and low(k - 1) not in _UPDATE_CLAUSES):
+            names(k + 1)
+        elif t.low == "delete" and low(k + 1) == "from":
+            names(k + 2)
+        elif k == main and t.low == "drop" and low(k + 1) == "schema":
+            j = k + 2
+            while low(j) in ("if", "exists"):
+                j += 1
+            while j < len(body) and body[j].kind in ("word", "ident"):
+                schemas.append(body[j].text if body[j].kind == "ident" else body[j].low)
+                if j + 1 >= len(body) or body[j + 1].text != ",":
+                    break
+                j += 2
+        elif k == main and t.low in ("truncate", "drop", "alter", "refresh", "copy"):
+            names(k + 1)
+    keep = [n for n in dict.fromkeys(found) if n[1].lower() not in ("select", "values", "set")]
+    return keep, schemas
+
+
+def _file_targets(body: list[Token]) -> list[str | None]:
+    """Files a SQLite statement writes or opens: ``VACUUM INTO 'f'``, ``ATTACH 'f' AS x``."""
+    words = [(i, t.low) for i, t in enumerate(body) if t.kind == "word"]
+    if not words:
+        return []
+    first, verb = words[0]
+    target: int | None = None
+    if verb == "vacuum":
+        target = next((i + 1 for i, w in words if w == "into"), None)
+    elif verb == "attach":
+        target = first + 2 if len(words) > 1 and words[1] == (first + 1, "database") else first + 1
+    if target is None:
+        return []
+    tok = body[target] if target < len(body) else None
+    last = target + 1 == len(body) or body[target + 1].low == "as"
+    if tok is None or tok.kind != "string" or not last:
+        return [None]
+    return [tok.text.replace("''", "'")]
 
 
 def _tables(toks: list[Token]) -> list[tuple[str | None, str]]:
