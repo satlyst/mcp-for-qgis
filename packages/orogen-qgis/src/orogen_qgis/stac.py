@@ -49,6 +49,11 @@ MAX_PIXELS = 40_000_000
 SCL_CLOUD = {1, 3, 8, 9, 10}
 #: Landsat QA_PIXEL bits treated as cloud: fill, dilated cloud, cirrus, cloud, shadow.
 QA_CLOUD_BITS = (0, 1, 2, 3, 4)
+#: When the output grid is coarser than the cloud mask, a cell is masked when more than this
+#: share of its observed mask pixels is cloud. The data are averages of every native pixel,
+#: so a kept cell can hold up to this much cloud; 0.5 (the majority) would keep cells that
+#: are half cloud.
+CLOUD_FRACTION_MAX = 0.2
 #: Most source pixels read per band (coarse grids average every native pixel).
 MAX_SOURCE_PIXELS = 1_500_000_000
 #: Surface reflectance above this is implausible (bright snow/cloud reach about 1.2).
@@ -259,19 +264,25 @@ def asset_nodata(asset: dict[str, Any]) -> float | None:
 
 def value_rule(url: str, item: dict[str, Any], key: str, asset: dict[str, Any]) -> Rule:
     """The DN -> physical rule for one asset of one item (see the module docstring)."""
+    coll = str(item.get("collection", "")).lower()
+    landsat_l2 = "landsat" in coll and ("c2-l2" in coll or "c2l2" in coll)
+    classified = "classification:classes" in asset or "classification:bitfields" in asset
+    if landsat_l2 and key.lower() in ("qa", "st_qa") and not classified:
+        # Not a class band: ST_QA is the surface-temperature uncertainty, kelvin x 0.01
+        # (USGS Landsat 8-9 Collection 2 Level-2 Science Product Guide).
+        return Rule(0.01, 0.0, "USGS Collection 2 Level-2 surface temperature uncertainty (K)")
     if (
         _CATEGORICAL.match(key)
         or "classification:classes" in asset
         or "classification:bitfields" in asset
     ):
         return Rule(1.0, 0.0, "classes or bit flags (not scaled)", "classes")
-    coll = str(item.get("collection", "")).lower()
     props = item.get("properties", {})
     meta = _metadata_scale(asset)
     prov = provider(url)
     if coll.startswith("sentinel-2") and "l2a" in coll and _REFLECTANCE_KEYS.match(key):
         return _sentinel2_rule(prov, coll, item, props, meta)
-    if "landsat" in coll and ("c2-l2" in coll or "c2l2" in coll):
+    if landsat_l2:
         return _landsat_rule(key, meta)
     if meta:
         return Rule(meta[0], meta[1], "STAC raster scale/offset")
@@ -822,7 +833,7 @@ def load(
         )
     with _gdal_env(), tempfile.TemporaryDirectory(prefix="orogen-stac-") as tmp:
         grid = _grid(url, items, bands, aoi, resolution=resolution, crs=crs)
-        masks = _cloud_masks(url, items, grid, tmp, result) if cloud_mask else {}
+        masks, cloud = _cloud_masks(url, items, grid, tmp, result) if cloud_mask else ({}, {})
         stack, infos = [], []
         for band in bands:
             a, info = _band(
@@ -838,14 +849,25 @@ def load(
     if masks:
         seen = np.zeros_like(observed)
         clear = np.zeros_like(observed)
-        for m in masks.values():
+        least: Any = np.full(observed.shape, np.inf)  # cloud share of the clearest item
+        for i, m in masks.items():
             seen |= m >= 0
             clear |= m == 0
+            least = np.where(m >= 0, np.minimum(least, cloud[i]), least)
         if seen.any():
-            cloud_pct = round(100.0 * float((seen & ~clear).sum() / seen.sum()), 2)
-            result.warn("cloud_masked", f"{cloud_pct} % of the observed AOI was cloud, shadow or "
-                        "defective in every item and is nodata.", Severity.INFO,
-                        cloud_percent=cloud_pct)  # fmt: skip
+            cloud_pct = round(100.0 * float(least[seen].mean()), 2)
+            masked = round(100.0 * float((seen & ~clear).sum() / seen.sum()), 2)
+            text = (f"{cloud_pct} % of the observed AOI was cloud, shadow or defective in every "
+                    "item and is nodata.")  # fmt: skip
+            if any(((f > 0) & (f < 1)).any() for f in cloud.values()):
+                text = (
+                    f"{cloud_pct} % of the observed AOI was cloud, shadow or defective in every "
+                    f"item. The cells are coarser than the cloud mask: those more than "
+                    f"{100 * CLOUD_FRACTION_MAX:g} % cloud are nodata ({masked} % of the cells); "
+                    f"the others can hold up to {100 * CLOUD_FRACTION_MAX:g} % cloud."
+                )
+            result.warn("cloud_masked", text, Severity.INFO, cloud_percent=cloud_pct,
+                        masked_percent=masked)  # fmt: skip
     inside = _aoi_mask(aoi, grid)
     aoi_valid = float(observed[inside].mean()) if inside.any() else 0.0
     if aoi_valid < 0.99:
@@ -995,15 +1017,13 @@ def _target_crs(items: list[dict[str, Any]], crs: str | None, aoi: Any) -> str:
     return max(weight, key=lambda c: weight[c])
 
 
-def _warp(src: str, dst: str, grid: _Grid, alg: str, nodata: float | None) -> Any:
-    """Warp one asset onto the grid; returns the array (float64) and its validity."""
-    import numpy as np
+def _open(src: str) -> Any:
+    """Open an asset with GDAL; a failure names the asset without its signature."""
     from osgeo import gdal
 
     gdal.UseExceptions()
     try:
-        gdal.Warp(dst, src, resampleAlg=alg, srcNodata=nodata, dstNodata=nodata,
-                  **grid.warp_options())  # fmt: skip
+        return gdal.Open(src)
     except RuntimeError as e:
         from orogen_qgis.describe import redact
 
@@ -1012,19 +1032,88 @@ def _warp(src: str, dst: str, grid: _Grid, alg: str, nodata: float | None) -> An
             code="read_failed",
             hint="The asset may have moved, or a signed URL expired; search again.",
         ) from e
-    a = gdal.Open(dst).ReadAsArray().astype(np.float64)
-    valid = np.isfinite(a) if nodata is None else a != nodata
+
+
+def _warp(
+    src: Any, dst: str, grid: _Grid, alg: str, nodata: float | None, *, what: str = "", **opts: Any
+) -> Any:
+    """Warp a one-band asset (path or dataset) onto the grid: (float64 array, validity).
+
+    Validity comes from the warp itself (an alpha band): a cell is valid only where a source
+    pixel that is not nodata (``nodata`` if given, else the file's own value or mask) was
+    written. So fill pixels and cells outside the file are invalid whatever the catalogue
+    publishes.
+    """
+    import numpy as np
+    from osgeo import gdal
+
+    ds = _open(src) if isinstance(src, str) else src
+    count = sum(
+        ds.GetRasterBand(i).GetColorInterpretation() != gdal.GCI_AlphaBand
+        for i in range(1, ds.RasterCount + 1)
+    )
+    if count != 1:
+        raise ToolError(
+            f"{what or 'The asset'} has {count} bands (e.g. an RGB picture); stac.load reads "
+            "one-band assets.",
+            code="invalid_arguments",
+            hint="Load the single bands instead, e.g. red, green and blue.",
+        )
+    try:
+        out = gdal.Warp(dst, ds, resampleAlg=alg, srcNodata=nodata, dstAlpha=True,
+                        **{**grid.warp_options(), **opts})  # fmt: skip
+    except RuntimeError as e:
+        from orogen_qgis.describe import redact
+
+        name = src if isinstance(src, str) else ds.GetDescription()
+        raise ToolError(
+            f"Could not read {redact(name.split('?', maxsplit=1)[0])}: {e}",
+            code="read_failed",
+            hint="The asset may have moved, or a signed URL expired; search again.",
+        ) from e
+    a = out.GetRasterBand(1).ReadAsArray().astype(np.float64)
+    valid = (out.GetRasterBand(out.RasterCount).ReadAsArray() > 0) & np.isfinite(a)
     return a, valid
 
 
-def _cloud_masks(url: str, items: list[dict[str, Any]], grid: _Grid, tmp: str,
-                 result: ToolResult[Any]) -> dict[str, Any]:  # fmt: skip
-    """Per item: int8 array, -1 not observed, 0 clear, 1 cloud/shadow/defective."""
+def _source_nodata(item: dict[str, Any], asset: dict[str, Any], rule: Rule) -> float | None:
+    """The nodata value to read an asset with; ``None`` leaves it to the file's own.
+
+    Sentinel-2 and Landsat fill reflectance and temperature with 0. Planetary Computer does
+    not publish that, so without it a file that lacks the tag would give fill as data.
+    """
+    nd = asset_nodata(asset)
+    coll = str(item.get("collection", "")).lower()
+    known = coll.startswith("sentinel-2") or "landsat" in coll
+    if nd is None and known and rule.kind in ("reflectance", "temperature"):
+        return 0.0
+    return nd
+
+
+def _bad_classes(m: Any, kind: str) -> Any:
+    """True where mask values (SCL classes or QA_PIXEL bits) are cloud, shadow or defective."""
     import numpy as np
 
     isin: Any = np.isin  # typed in some numpy builds, untyped in others
-    out: dict[str, Any] = {}
-    bits = sum(1 << b for b in QA_CLOUD_BITS)
+    if kind == "scl":
+        return isin(m, sorted(SCL_CLOUD))
+    return (m.astype(np.uint32) & sum(1 << b for b in QA_CLOUD_BITS)) != 0
+
+
+def _cloud_masks(
+    url: str, items: list[dict[str, Any]], grid: _Grid, tmp: str, result: ToolResult[Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Per item: the mask and the cloud share of each cell.
+
+    The mask is int8: -1 not observed, 0 clear, 1 cloud/shadow/defective. The share (0-1) is
+    0 or 1 unless the grid is coarser than the mask asset: then it is the share of the cell's
+    observed mask pixels that are bad (sampling one pixel per cell would miss the rest), and
+    the cell is masked above ``CLOUD_FRACTION_MAX``.
+    """
+    import numpy as np
+
+    masks: dict[str, Any] = {}
+    shares: dict[str, Any] = {}
     for n, it in enumerate(items):
         found = _mask_asset(it)
         if found is None:
@@ -1036,12 +1125,80 @@ def _cloud_masks(url: str, items: list[dict[str, Any]], grid: _Grid, tmp: str,
         nd = asset_nodata(asset)
         if nd is None:
             nd = 0.0 if kind == "scl" else 1.0
-        m, valid = _warp(gdal_path(url, it, asset["href"]), str(Path(tmp) / f"mask{n}.tif"),
-                         grid, "near", nd)  # fmt: skip
-        bad = isin(m, sorted(SCL_CLOUD)) if kind == "scl" else (m.astype(np.uint32) & bits) != 0
-        mask = np.where(valid, bad.astype(np.int8), np.int8(-1)).astype(np.int8)
-        out[it["id"]] = mask
-    return out
+        src = _open(gdal_path(url, it, asset["href"]))
+        gt = src.GetGeoTransform()
+        coarser = grid.res > abs(gt[1]) * 1.5 and gt[2] == 0 and gt[4] == 0
+        if coarser:
+            share, valid = _cloud_share(src, grid, kind, nd, str(Path(tmp) / f"mask{n}"))
+            bad = share > CLOUD_FRACTION_MAX
+        else:
+            m, valid = _warp(src, str(Path(tmp) / f"mask{n}.tif"), grid, "near", nd)
+            bad = _bad_classes(m, kind)
+            share = bad.astype(np.float32)
+        masks[it["id"]] = np.where(valid, bad.astype(np.int8), np.int8(-1)).astype(np.int8)
+        shares[it["id"]] = np.where(valid, share, np.nan)
+    return masks, shares
+
+
+def _cloud_share(src: Any, grid: _Grid, kind: str, nodata: float, stem: str) -> tuple[Any, Any]:
+    """Share (0-1) of each grid cell's observed mask pixels that are bad, and where observed.
+
+    The part of the mask under the grid is classified pixel by pixel (0 clear, 100 bad, 255
+    not observed) in its own grid, then averaged onto the output grid.
+    """
+    import numpy as np
+    from osgeo import gdal, osr
+
+    gt = src.GetGeoTransform()
+    target, native = osr.SpatialReference(), osr.SpatialReference()
+    target.ImportFromWkt(grid.crs.toWkt())
+    native.ImportFromWkt(src.GetProjection())
+    for srs in (target, native):
+        srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    to_native = osr.CoordinateTransformation(target, native)
+    xs = [grid.x0 + k * (grid.x1 - grid.x0) / 20 for k in range(21)]
+    ys = [grid.y0 + k * (grid.y1 - grid.y0) / 20 for k in range(21)]
+    ring = [(x, y) for x in xs for y in (grid.y0, grid.y1)]
+    ring += [(x, y) for y in ys for x in (grid.x0, grid.x1)]
+    pts = np.array([p[:2] for p in to_native.TransformPoints(ring)])
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    cols = (pts[:, 0] - gt[0]) / gt[1]
+    rows = (pts[:, 1] - gt[3]) / gt[5]
+    # one pixel of margin: the grid's edges are straight only in its own CRS
+    c0 = max(0, math.floor(cols.min()) - 1) if pts.size else 0
+    c1 = min(src.RasterXSize, math.ceil(cols.max()) + 1) if pts.size else 0
+    r0 = max(0, math.floor(rows.min()) - 1) if pts.size else 0
+    r1 = min(src.RasterYSize, math.ceil(rows.max()) + 1) if pts.size else 0
+    if c1 <= c0 or r1 <= r0:
+        nothing = np.zeros((grid.height, grid.width), np.float32)
+        return nothing, nothing.astype(bool)
+    classed = gdal.GetDriverByName("GTiff").Create(
+        stem + "_classes.tif", c1 - c0, r1 - r0, 1, gdal.GDT_Byte,
+        ["COMPRESS=DEFLATE", "TILED=YES", "BIGTIFF=IF_SAFER"],
+    )  # fmt: skip
+    classed.SetGeoTransform([gt[0] + c0 * gt[1], gt[1], 0, gt[3] + r0 * gt[5], 0, gt[5]])
+    classed.SetProjection(src.GetProjection())
+    band = src.GetRasterBand(1)
+    step = max(1, 4_000_000 // (c1 - c0))  # rows per read: about 4 million pixels
+    try:
+        for r in range(r0, r1, step):
+            n = min(step, r1 - r)
+            m = band.ReadAsArray(c0, r, c1 - c0, n)
+            out = np.where(_bad_classes(m, kind), 100, 0).astype(np.uint8)
+            out[m == nodata] = 255
+            classed.GetRasterBand(1).WriteArray(out, 0, r - r0)
+    except RuntimeError as e:
+        from orogen_qgis.describe import redact
+
+        raise ToolError(
+            f"Could not read {redact(src.GetDescription().split('?', maxsplit=1)[0])}: {e}",
+            code="read_failed",
+            hint="The asset may have moved, or a signed URL expired; search again.",
+        ) from e
+    classed.FlushCache()
+    share, valid = _warp(classed, stem + ".tif", grid, "average", 255.0,
+                         outputType=gdal.GDT_Float32)  # fmt: skip
+    return (share / 100.0).astype(np.float32), valid
 
 
 def _band(
@@ -1061,18 +1218,21 @@ def _band(
 
     mosaic: Any = np.full((grid.height, grid.width), np.nan, np.float32)
     first: tuple[str, Rule] | None = None
+    rules: dict[str, Rule] = {}
     native: float | None = None
     alg_used = ""
     for n, it in enumerate(items):
         key, asset = pick_asset(it, band)
         rule = value_rule(url, it, key, asset)
         first = first or (key, rule)
+        rules[it["id"]] = rule
         px = _pixel_size(url, it, asset)
         native = native or px
         alg = _algorithm(resampling, rule, px, grid.res)
         alg_used = alg_used or alg
         a, valid = _warp(gdal_path(url, it, asset["href"]), str(Path(tmp) / f"{band}_{n}.tif"),
-                         grid, alg, asset_nodata(asset))  # fmt: skip
+                         grid, alg, _source_nodata(it, asset, rule),
+                         what=f"Asset '{key}' of {it['id']}")  # fmt: skip
         if it["id"] in masks:
             valid &= masks[it["id"]] == 0
         if values == "physical" and rule.kind != "classes":
@@ -1096,6 +1256,7 @@ def _band(
         resampling=alg_used,
         kind=rule.kind,
     )
+    _mixed_rules(info, rules, values, result)
     if native and not math.isclose(native, grid.res, rel_tol=1e-6):
         result.warn("resampled", f"{band}: native {native:g} -> {grid.res:g} ({alg_used}).",
                     Severity.INFO)  # fmt: skip
@@ -1105,6 +1266,43 @@ def _band(
                     f"pixels are {native:g}; detail finer than {stated:g} is not real.",
                     Severity.INFO)  # fmt: skip
     return mosaic, info
+
+
+def _mixed_rules(
+    info: LoadedBand, rules: dict[str, Rule], values: str, result: ToolResult[Any]
+) -> None:
+    """Say so when the items of a mosaic use different DN -> physical rules.
+
+    ``scale`` and ``offset`` of the band are the first item's; they do not describe the rest.
+    """
+    distinct = {(r.scale, r.offset) for r in rules.values() if r.kind != "classes"}
+    if len(distinct) < 2:
+        return
+    per_item = {
+        i: {"scale": r.scale, "offset": r.offset, "values": r.how} for i, r in rules.items()
+    }
+    listed = "; ".join(f"{i}: {r.how}" for i, r in rules.items())
+    if values == "physical":
+        info.values = f"per item ({listed})"
+        result.warn(
+            "mixed_value_rules",
+            f"{info.name}: the items use different scale/offset rules ({listed}). Each item was "
+            "converted with its own rule, so the values agree; the band's scale and offset are "
+            "the first item's only.",
+            Severity.INFO,
+            band=info.name,
+            rules=per_item,
+        )
+    else:
+        result.warn(
+            "mixed_value_rules",
+            f"{info.name}: the items store values with different scale/offset rules ({listed}), "
+            "so the raw numbers of this mosaic are not comparable between items. Use "
+            "values='physical', or load the items separately.",
+            Severity.WARNING,
+            band=info.name,
+            rules=per_item,
+        )
 
 
 def _algorithm(resampling: Resampling, rule: Rule, native: float | None, res: float) -> str:
