@@ -76,18 +76,31 @@ def data(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
 @pytest.fixture
 def models_dir(qgis_app: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """A temporary toolbox models folder: no test ever writes into a QGIS profile."""
+    from qgis.core import QgsProcessingUtils, QgsSettings
+
     from orogen_qgis.models import refresh_models
     from orogen_qgis.runtime import ensure_processing
 
     ensure_processing()
-    from processing.modeler.ModelerUtils import ModelerUtils
-
     folder = tmp_path / "toolbox_models"
     folder.mkdir()
-    monkeypatch.setattr(ModelerUtils, "modelsFolders", staticmethod(lambda: [str(folder)]))
+    key = "Processing/Configuration/MODELS_FOLDER"
+    settings = QgsSettings()
+    before = settings.value(key)
+    if hasattr(QgsProcessingUtils, "modelFolders"):  # QGIS 4.4+: read from the settings
+        settings.setValue(key, str(folder))
+    else:
+        from processing.modeler.ModelerUtils import ModelerUtils
+
+        monkeypatch.setattr(ModelerUtils, "modelsFolders", staticmethod(lambda: [str(folder)]))
     refresh_models()
     yield folder
     monkeypatch.undo()
+    if hasattr(QgsProcessingUtils, "modelFolders"):
+        if before:
+            settings.setValue(key, before)
+        else:
+            settings.remove(key)
     refresh_models()
 
 

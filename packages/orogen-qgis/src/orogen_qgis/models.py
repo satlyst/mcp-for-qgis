@@ -219,6 +219,11 @@ def model_provider() -> Any:
 
 def models_folder() -> Path:
     """The folder QGIS loads toolbox models from (the first one, if several are set)."""
+    from qgis.core import QgsProcessingUtils
+
+    if hasattr(QgsProcessingUtils, "modelFolders"):
+        # QGIS 4.4 moved the model provider to C++; the Python ModelerUtils is gone
+        return Path(QgsProcessingUtils.modelFolders()[0])
     from processing.modeler.ModelerUtils import ModelerUtils
 
     return Path(ModelerUtils.modelsFolders()[0])
