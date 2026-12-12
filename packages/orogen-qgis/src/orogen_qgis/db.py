@@ -16,7 +16,8 @@ Guarantees per database:
   rows affected read per statement. A dry run raises at the end, so everything rolls back
   (except sequences, which PostgreSQL never rolls back).
 - **GeoPackage, SpatiaLite.** Reads go through a read-only GDAL file handle; writes run in a
-  GDAL transaction.
+  GDAL transaction, after the write policy has been asked about the database file (allowed
+  folders, protected layers) and about files named by ``VACUUM INTO`` and ``ATTACH``.
 - **SQL Server, Oracle, SAP HANA.** The same QGIS API, but read-only is checked lexically
   only and atomicity is up to the server. Results say so. These were not tested against
   real servers.
@@ -989,7 +990,34 @@ def _single_statement(conn: Conn, sql: str, *, purpose: str) -> sqltext.Statemen
             code="transaction_control",
             hint='If one of them is a column or table name, put it in double quotes ("commit").',
         )
+    _refuse_file_escapes(conn, stmt)
     return stmt
+
+
+#: SQL that reaches other files from inside a SQLite database through GDAL: a VirtualOGR
+#: table opens any data source for update, wherever it is.
+_FILE_ESCAPES = {"virtualogr", "ogr_datasource_load_layers", "load_extension"}
+
+
+def _refuse_file_escapes(conn: Conn, stmt: sqltext.Statement) -> None:
+    """Refuse GeoPackage/SpatiaLite SQL that opens other files behind the write policy's back."""
+    if not conn.spec.file:
+        return
+    used = sorted(
+        {
+            t.low
+            for t in sqltext.tokenize(stmt.text, conn.spec.dialect)
+            if t.kind in ("word", "ident", "string") and t.low in _FILE_ESCAPES
+        }
+    )
+    if used:
+        raise ToolError(
+            f"{', '.join(used)} opens other files from inside the database, outside the "
+            "write policy; it is not available here.",
+            code="not_allowed",
+            hint="Load other files with layers.add and write them with db.import_layer or "
+            "layers.export.",
+        )
 
 
 def _exec_with_columns(conn: Conn, sql: str) -> tuple[list[str], list[list[Any]]]:
@@ -1889,6 +1917,9 @@ def execute(
             'rolls back on purpose). A column with such a name needs double quotes ("commit").',
             details={"statements": control},
         )
+    for s in stmts:
+        _refuse_file_escapes(conn, s)
+    extra_files = _statement_files(conn, stmts)
     losses = [(i + 1, s.data_loss) for i, s in enumerate(stmts) if s.data_loss]
     if losses and not allow_data_loss and not dry_run:
         listed = "; ".join(f"statement {i}: {why}" for i, why in losses)
@@ -1910,6 +1941,7 @@ def execute(
             "and cannot be a dry run.",
             code="not_transactional",
         )
+    _guard_database_write(conn, stmts, extra_files, dry_run=dry_run)
     t0 = time.monotonic()
     if conn.spec.kind == "postgres":
         counts, atomic = _pg_execute(
@@ -1950,6 +1982,115 @@ def execute(
             )
         result.warn("dry_run", note, Severity.INFO)
     return result
+
+
+def _statement_files(conn: Conn, stmts: list[sqltext.Statement]) -> list[str]:
+    """Files a GeoPackage/SpatiaLite script names in ``VACUUM INTO`` and ``ATTACH``.
+
+    Raises:
+        ToolError: ``invalid_arguments`` when a target is not a plain absolute path, so it
+            cannot be checked against the write policy.
+    """
+    if not conn.spec.file:
+        return []
+    out = []
+    for i, s in enumerate(stmts):
+        for target in s.files:
+            if target in ("", ":memory:"):
+                continue  # a private temporary or in-memory database
+            if target is None or not os.path.isabs(target):
+                raise ToolError(
+                    f"Statement {i + 1}: {s.verb.upper()} must name its file as a quoted "
+                    "absolute path, so that the write policy can check it.",
+                    code="invalid_arguments",
+                    hint="E.g. VACUUM INTO '/data/copy.gpkg' or ATTACH DATABASE "
+                    "'/data/other.gpkg' AS other.",
+                )
+            out.append(target)
+    return out
+
+
+def _guard_database_write(
+    conn: Conn, stmts: list[sqltext.Statement], extra_files: list[str], *, dry_run: bool
+) -> None:
+    """Ask the write policy before a script runs (ADR-0026).
+
+    A file database is a file like any other: it must lie in the allowed folders and must not
+    be the source of a protected layer, and the same goes for files the script names. The
+    write is noted in the changes log (as a file that was changed; SQL cannot be reverted).
+
+    A server database has no file to check. There the statements' target tables are compared
+    with the tables protected project layers read. That comparison reads the SQL text, so it
+    does not see writes made through functions, dynamic SQL, triggers, rules, updatable views
+    or cascades; a read-only database role is the real guard for a protected server table.
+
+    Raises:
+        ToolError: ``path_not_allowed`` or ``protected_layer``.
+    """
+    from orogen_qgis import policy
+    from orogen_qgis.paths import guard_write
+
+    if conn.spec.file:
+        for path in [str(conn.path), *extra_files]:
+            if dry_run:
+                policy.current().check_write(Path(path))
+            else:
+                guard_write(path)
+        return
+    protected = _protected_tables(conn)
+    for i, s in enumerate(stmts):
+        sweeping = s.action == "drop" and any(
+            w in (s.data_loss or "") for w in ("DROP DATABASE", "DROP OWNED", "DROP EXTENSION")
+        )
+        for schema, table, layer in protected:
+            hit = sweeping or any(d.lower() == schema.lower() for d in s.drops_schemas)
+            hit = hit or any(
+                name.lower() == table.lower()
+                and (sch is None or not schema or sch.lower() == schema.lower())
+                for sch, name in s.write_targets
+            )
+            if hit:
+                raise ToolError(
+                    f"Statement {i + 1} would change {quote_ident(conn, schema, table)}, which "
+                    f"the protected layer '{layer}' reads.",
+                    code="protected_layer",
+                    hint="Protected layers are set in the Orogen policy. Write to another table.",
+                )
+
+
+def _protected_tables(conn: Conn) -> list[tuple[str, str, str]]:
+    """(schema, table, layer name) of protected project layers on this server database.
+
+    A query layer protects every table its SELECT names.
+    """
+    from qgis.core import QgsDataSourceUri, QgsProject
+
+    from orogen_qgis import policy
+
+    rules = policy.current()
+    if not rules.protected_layers:
+        return []
+    target = _db_identity(conn.spec.kind, conn.uri, None)
+    providers = {conn.spec.provider} | (
+        {"postgresraster"} if conn.spec.kind == "postgres" else set()
+    )
+    out: list[tuple[str, str, str]] = []
+    for layer in QgsProject.instance().mapLayers().values():
+        if layer.providerType() not in providers or not rules.is_protected(layer):
+            continue
+        if _db_identity(conn.spec.kind, layer.source(), None) != target:
+            continue
+        u = QgsDataSourceUri(layer.source())
+        table = str(u.table()).strip()
+        if table.startswith("("):
+            try:
+                inner = sqltext.classify(table[1 : table.rfind(")")], conn.spec.dialect).tables
+            except (sqltext.SqlLexError, ValueError):
+                inner = []
+            out += [(sch or "", name, layer.name()) for sch, name in inner]
+        elif table:
+            out.append((str(u.schema()), table, layer.name()))
+    return out
 
 
 def _head(text: str) -> str:
@@ -2459,6 +2600,10 @@ def import_layer(
         )
     if exists:
         _refuse_if_loaded(conn, schema, table)
+    if conn.spec.file:
+        from orogen_qgis.paths import guard_write
+
+        guard_write(str(conn.path))  # allowed folder, not a protected layer's source; logged
     source = layer
     if filter_expr:
         source = layer.materialize(QgsFeatureRequest().setFilterExpression(filter_expr))
