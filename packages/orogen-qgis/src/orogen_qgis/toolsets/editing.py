@@ -73,7 +73,8 @@ class FeatureUpdate(TypedDict, total=False):
     Args:
         fid: Feature id (as returned by layers_features).
         attributes: New field values by field name (others are kept).
-        geometry: New geometry: WKT, EWKT or a GeoJSON geometry object.
+        geometry: New geometry: WKT, EWKT or a GeoJSON geometry object. Omitted or null keeps
+            the current geometry (a geometry cannot be removed with this tool).
     """
 
     fid: int

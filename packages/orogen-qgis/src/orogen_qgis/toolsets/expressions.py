@@ -302,9 +302,15 @@ def _features(
     other: Prepared | None = None,
 ) -> Any:
     """Features for evaluation (geometry only if something needs it), at most MAX_SCAN."""
-    request = prepared_request(layer, filter_expr, result)
-    if fids:
-        request.setFilterFids(fids)
+    if fids and filter_expr:
+        # QGIS keeps one kind of filter per request: setFilterFids would drop the expression
+        # (audit 2026-12-12), so the ids join the expression instead.
+        ids = ", ".join(str(int(f)) for f in fids)
+        request = prepared_request(layer, f"({filter_expr}) AND $id IN ({ids})", result)
+    else:
+        request = prepared_request(layer, filter_expr, result)
+        if fids:
+            request.setFilterFids(fids)
     needs_geometry = prep.needs_geometry or (other is not None and other.needs_geometry)
     if not needs_geometry and not (filter_expr and _needs_geometry(filter_expr)):
         request.setFlags(no_geometry_flag())

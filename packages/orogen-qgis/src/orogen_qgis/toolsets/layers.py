@@ -22,7 +22,12 @@ from orogen_qgis.describe import LayerInfo, describe_layer, layer_kind, redact
 from orogen_qgis.export import ExportResult, export_layer
 from orogen_qgis.new_layer import FieldSpec, GeometryKind, create_layer
 from orogen_qgis.paths import existing_file, is_remote
-from orogen_qgis.web import check_oapif_complete, check_wfs_complete, plan_web_layer
+from orogen_qgis.web import (
+    check_oapif_complete,
+    check_wfs_complete,
+    plan_web_layer,
+    service_base,
+)
 
 RASTER_SUFFIXES = {
     ".tif", ".tiff", ".vrt", ".img", ".jp2", ".asc", ".nc", ".hdf", ".h5", ".dem", ".bil",
@@ -424,7 +429,7 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
                 attribution=plan.attribution,
             )
         if service == "wfs" and check_complete and url and layer:
-            check_wfs_complete(lyr, url.split("?", 1)[0], layer, result)
+            check_wfs_complete(lyr, service_base(url), layer, result)
             if max_features and any(w.code == "wfs_incomplete" for w in result.warnings):
                 result.complete = False
         if service == "oapif" and check_complete and url:

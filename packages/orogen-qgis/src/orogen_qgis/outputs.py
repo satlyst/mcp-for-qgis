@@ -359,6 +359,11 @@ def check_hydrology(
                 cells=cells,
             )
             continue
+        if algorithm != "grass:r.water.outlet":
+            # r.watershed basins tile the whole raster, so they always reach its edges: the
+            # edge test means something only for one catchment (audit 2026-12-12). Flow from
+            # outside the DEM is reported by flow_from_outside below.
+            continue
         edges = {
             "north": int(inside[0, :].sum()),
             "south": int(inside[-1, :].sum()),
