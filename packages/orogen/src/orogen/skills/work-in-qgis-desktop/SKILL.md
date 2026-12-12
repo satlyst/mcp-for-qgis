@@ -28,7 +28,9 @@ desk: look first, agree on what to change, change it, show it.
 ## 3. Act
 - Use the normal tools (processing, editing, styling, layouts). Background Processing jobs add
   their outputs to the user's project when they finish.
-- Selections you set are visible to the user and change "selected features only" runs.
+- Selections you set are visible to the user. Processing runs on whole layers: to work on
+  the selection, take the feature ids from `selection_get` and extract them first
+  (`native:extractbyexpression` with `$id IN (...)`), then use that output.
 - The user may have to approve destructive actions in QGIS. `not_approved` or
   `paused_by_user`: stop and ask in the chat. Do not retry.
 - Do not save the project, close layers or move the view repeatedly unless asked.

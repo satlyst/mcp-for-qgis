@@ -1170,7 +1170,7 @@ def _cloud_share(src: Any, grid: _Grid, kind: str, nodata: float, stem: str) -> 
     r0 = max(0, math.floor(rows.min()) - 1) if pts.size else 0
     r1 = min(src.RasterYSize, math.ceil(rows.max()) + 1) if pts.size else 0
     if c1 <= c0 or r1 <= r0:
-        nothing = np.zeros((grid.height, grid.width), np.float32)
+        nothing: Any = np.zeros((grid.height, grid.width), np.float32)
         return nothing, nothing.astype(bool)
     classed = gdal.GetDriverByName("GTiff").Create(
         stem + "_classes.tif", c1 - c0, r1 - r0, 1, gdal.GDT_Byte,

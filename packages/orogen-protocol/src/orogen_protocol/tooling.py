@@ -366,4 +366,14 @@ def to_jsonable(value: Any) -> Any:
         return None  # NaN/inf are not valid JSON; callers flag them with a warning if it matters
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
+    kind = type(value)
+    if kind.__module__.split(".")[0] == "numpy":
+        # numpy scalars and arrays keep their type: np.int64(5) is 5, not "5" (this package
+        # may not import numpy, so they are recognised by where they come from)
+        plain = getattr(value, "tolist", None)
+        if callable(plain):
+            return to_jsonable(plain())
+    if kind.__name__ == "QVariant" and callable(getattr(value, "isNull", None)):
+        # a NULL attribute is null, not the text "NULL"
+        return None if value.isNull() else to_jsonable(value.value())
     return str(value)

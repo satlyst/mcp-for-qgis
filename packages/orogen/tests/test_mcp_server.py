@@ -150,3 +150,14 @@ async def test_host_unavailable_is_explained() -> None:
             assert called.is_error and "host_unavailable" in text_of(called)
     finally:
         await broken.close()
+
+
+def test_instructions_fit_what_clients_show() -> None:
+    """Audit 2026-12-12: 7,445 characters were sent; clients show about the first 2,000."""
+    from orogen.mcp_server import INSTRUCTIONS_LIMIT, instructions
+    from orogen.skills import load, search_path
+
+    for desktop in (False, True):
+        assert len(instructions(desktop)) <= INSTRUCTIONS_LIMIT, len(instructions(desktop))
+    assert instructions(True).startswith("LIVE:")  # live mode first, where it is read
+    assert "tool-guide" in load(search_path())
