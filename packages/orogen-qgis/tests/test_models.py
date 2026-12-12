@@ -853,7 +853,9 @@ def test_project_models_are_listed_and_run_in_the_foreground(
 
     well_model(registry, tmp_path / "served.model3")
     provider = QgsApplication.processingRegistry().providerById("project")
-    provider.add_model(load_model_file(str(tmp_path / "served.model3")))
+    # The Python provider of QGIS 3 calls it add_model; the C++ one of 4.4+ addModel.
+    add = getattr(provider, "addModel", None) or provider.add_model
+    add(load_model_file(str(tmp_path / "served.model3")))
     try:
         listed = ok(registry.call("models.list", {}))["data"]
         assert [(m["id"], m["source"], m["path"]) for m in listed] == [
