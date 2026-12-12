@@ -190,7 +190,7 @@ class StacToolset(Toolset):
         Args:
             items: Item ids from stac.search (one date for a scene; several to mosaic).
             bands: Asset keys or common names, e.g. ["red", "nir"], ["B04", "B08"],
-                ["lwir11"], ["scl"].
+                ["lwir11"], ["scl"]. One-band assets only (not RGB pictures like visual).
             path: Output GeoTIFF (Float32, nodata -9999).
             catalog: The catalogue the items came from.
             collection: The items' collection (needed only when they were not just searched).
@@ -202,7 +202,8 @@ class StacToolset(Toolset):
             resampling: auto (nearest at native or finer size, average when coarser),
                 nearest, bilinear or average. Class bands always use nearest/mode.
             cloud_mask: Mask cloud, shadow and defective pixels with each item's SCL
-                (Sentinel-2) or QA_PIXEL (Landsat).
+                (Sentinel-2) or QA_PIXEL (Landsat). On a grid coarser than the mask, cells
+                more than 20 % cloud are masked.
             values: physical (reflectance, kelvin) or raw (as stored).
             overwrite: Replace an existing file at path.
             add_to_project: Add the raster to the project.

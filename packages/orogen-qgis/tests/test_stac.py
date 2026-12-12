@@ -123,6 +123,15 @@ RB_OFFSET = {"raster:bands": [{"scale": 0.0001, "offset": -0.1, "nodata": 0}]}
             {"raster:bands": [{"scale": 0.00341802, "offset": 149.0, "nodata": 0}]},
             (0.00341802, 149.0, "temperature", False),
         ),
+        # Landsat ST_QA ("qa") is the temperature uncertainty in K x 0.01, not a class band.
+        (
+            PC,
+            _item("landsat-c2-l2"),
+            "qa",
+            {"raster:bands": [{"scale": 0.01, "nodata": -9999, "unit": "kelvin"}]},
+            (0.01, 0.0, "other", False),
+        ),
+        (ES, _item("landsat-c2-l2"), "qa", {}, (0.01, 0.0, "other", False)),
         # Class bands are never scaled.
         (ES, _item("sentinel-2-l2a"), "scl", {}, (1.0, 0.0, "classes", False)),
         (
@@ -696,6 +705,157 @@ def test_load_guards(
         "stac.load", {"catalog": url, "items": ["T1_A"], "bands": ["red"], "path": "rel.tif", **AOI}
     )
     assert rel["error"]["code"] == "invalid_arguments"
+
+
+def _extra_item(
+    url: str, f: Fake, item_id: str, x0: float, assets: dict[str, tuple[str, dict[str, Any]]]
+) -> None:
+    """Register an item for stac.load only (not found by searches): asset key -> (file, extra)."""
+    from orogen_qgis import stac
+
+    geom, bbox = _footprint(x0)
+    stac._ITEMS[(url, item_id)] = {
+        "type": "Feature",
+        "id": item_id,
+        "collection": "sentinel-2-l2a",
+        "geometry": geom,
+        "bbox": bbox,
+        "properties": {
+            "datetime": "2023-11-02T05:19:51Z",
+            "platform": "sentinel-2a",
+            "s2:mgrs_tile": item_id,
+            "s2:processing_baseline": "05.09",
+            "proj:epsg": 32644,
+        },
+        "assets": {
+            key: {
+                "href": f"{f.base}/files/{name}",
+                "type": "image/tiff; application=geotiff",
+                "roles": ["data"],
+                **extra,
+            }
+            for key, (name, extra) in assets.items()
+        },
+    }
+
+
+def test_load_fill_is_not_data_when_no_nodata_is_published(
+    fake: tuple[str, Fake], registry: Any, project: Any, tmp_path: Path
+) -> None:
+    """Planetary Computer publishes no nodata for Sentinel-2: fill must still be nodata."""
+    import numpy as np
+    from osgeo import gdal
+
+    url, f = fake
+    # tile 1's file has no nodata tag at all, and its west 30 columns are fill (0)
+    dn = f.dn["t1"].astype(np.uint16)
+    dn[:, :30] = 0
+    _write(f.root / "untagged_red.tif", dn, X0, PX, gdal.GDT_UInt16, 0)
+    ds = gdal.Open(str(f.root / "untagged_red.tif"), gdal.GA_Update)
+    ds.GetRasterBand(1).DeleteNoDataValue()
+    ds = None
+    transform = {"proj:transform": [PX, 0, X0, 0, -PX, Y0]}
+    _extra_item(url, f, "P1", X0, {"red": ("untagged_red.tif", transform)})
+    _extra_item(url, f, "P2", X0 + W * PX, {"red": ("t2_red.tif", {})})  # nodata in the file only
+    out = str(tmp_path / "pc.tif")
+    aoi = {"bbox": [X0 + 100, Y0 - 700, X0 + 1700, Y0 - 100], "aoi_crs": "EPSG:32644"}
+    res = registry.call(
+        "stac.load",
+        {"catalog": url, "items": ["P1", "P2"], "path": out, "bands": ["red"],
+         "add_to_project": False, **aoi},
+    )  # fmt: skip
+    data = ok(res)
+    a, gt = _read(out)
+    r0, c0 = _src_window(gt, a.shape)
+    assert 0 < c0 < 30
+    assert np.isnan(a[:, : 30 - c0]).all()  # tile 1's fill
+    assert np.isfinite(a[:, 30 - c0 :]).all()
+    # tile 2's area holds tile 2's pixels, not tile 1's "outside the file" zeros
+    t2 = f.dn["t2"][r0 : r0 + a.shape[0], : a.shape[1] - (W - c0)] * 0.0001
+    assert np.allclose(a[:, W - c0 :], t2, atol=1e-6)
+    assert data["aoi_valid"] == pytest.approx(1 - (30 - c0) / a.shape[1], abs=0.02)
+    assert codes(res)["partial_coverage"] == "warning"
+    assert data["bands"][0]["min"] > 0
+
+
+def test_load_cloud_share_on_a_coarse_grid(
+    fake: tuple[str, Fake], registry: Any, project: Any, tmp_path: Path
+) -> None:
+    """A 100 m grid over a 20 m SCL: the mask is the share of cloud, not one sampled pixel."""
+    import numpy as np
+    from osgeo import gdal
+
+    url, f = fake
+    rows, cols = np.mgrid[0 : H // 2, 0 : W // 2]
+    scl = np.full((H // 2, W // 2), 9, np.uint8)  # cloud ...
+    scl[(rows % 5 == 2) & (cols % 5 == 2)] = 4  # ... except the pixel under each cell centre
+    scl[:, 40:] = 4  # the east is clear, but for one cloud pixel in 25 (4 %) per cell
+    scl[(rows % 5 == 0) & (cols % 5 == 0) & (cols >= 40)] = 9
+    _write(f.root / "cloudy_scl.tif", scl, X0, 2 * PX, gdal.GDT_Byte, 0)
+    transform = {"proj:transform": [PX, 0, X0, 0, -PX, Y0], **RB_OFFSET}
+    _extra_item(
+        url, f, "CLOUDY", X0,
+        {"red": ("t1_red.tif", transform), "scl": ("cloudy_scl.tif", {})},
+    )  # fmt: skip
+    out = str(tmp_path / "coarse_cloud.tif")
+    aoi = {"bbox": [X0 + 450, Y0 - 750, X0 + 1150, Y0 - 150], "aoi_crs": "EPSG:32644"}
+    res = registry.call(
+        "stac.load",
+        {"catalog": url, "items": ["CLOUDY"], "path": out, "bands": ["red"], "resolution": 100,
+         "cloud_mask": True, "add_to_project": False, **aoi},
+    )  # fmt: skip
+    data = ok(res)
+    a, gt = _read(out)
+    assert a.shape[1] == 8 and gt[0] == X0 + 400
+    assert np.isnan(a[:, :4]).all()  # 96 % cloud: masked
+    assert np.isfinite(a[:, 4:]).all()  # 4 % cloud: kept
+    assert data["cloud_percent"] == pytest.approx((96 + 4) / 2, abs=0.01)
+    assert data["aoi_valid"] == pytest.approx(0.5, abs=0.05)
+    (warning,) = [w for w in res["warnings"] if w["code"] == "cloud_masked"]
+    assert warning["details"]["masked_percent"] == 50.0 and "coarser" in warning["message"]
+
+
+def test_load_refuses_multi_band_assets(
+    fake: tuple[str, Fake], registry: Any, project: Any, tmp_path: Path
+) -> None:
+    from osgeo import gdal
+
+    url, f = fake
+    gdal.Translate(str(f.root / "visual.tif"), str(f.root / "t1_red.tif"), bandList=[1, 1, 1])
+    _extra_item(url, f, "RGB", X0, {"visual": ("visual.tif", {})})
+    res = registry.call(
+        "stac.load",
+        {"catalog": url, "items": ["RGB"], "path": str(tmp_path / "rgb.tif"),
+         "bands": ["visual"], **AOI},
+    )  # fmt: skip
+    assert res["error"]["code"] == "invalid_arguments"
+    assert "3 bands" in res["error"]["message"] and "visual" in res["error"]["message"]
+    assert not (tmp_path / "rgb.tif").exists()
+
+
+def test_load_reports_mixed_value_rules(
+    fake: tuple[str, Fake], registry: Any, project: Any, tmp_path: Path
+) -> None:
+    url, f = fake
+    no_offset = {"raster:bands": [{"scale": 0.0001, "offset": 0, "nodata": 0}]}
+    _extra_item(url, f, "NEW", X0, {"red": ("t1_red.tif", RB_OFFSET)})
+    _extra_item(url, f, "OLD", X0 + W * PX, {"red": ("t2_red.tif", no_offset)})
+    args = {"catalog": url, "items": ["NEW", "OLD"], "bands": ["red"], "add_to_project": False}
+    res = registry.call("stac.load", {**args, "path": str(tmp_path / "mixed.tif"), **AOI})
+    (band,) = ok(res)["bands"]
+    assert codes(res)["mixed_value_rules"] == "info"
+    assert "NEW" in band["values"] and "OLD" in band["values"]
+    (warning,) = [w for w in res["warnings"] if w["code"] == "mixed_value_rules"]
+    assert warning["details"]["rules"]["NEW"]["offset"] == -0.1
+    assert warning["details"]["rules"]["OLD"]["offset"] == 0.0
+    raw = registry.call(
+        "stac.load", {**args, "values": "raw", "path": str(tmp_path / "mixed_raw.tif"), **AOI}
+    )
+    assert codes(raw)["mixed_value_rules"] == "warning"
+    same = registry.call(
+        "stac.load", {**args, "items": ["T1_A", "T2_A"], "path": str(tmp_path / "same.tif"), **AOI}
+    )
+    assert "mixed_value_rules" not in codes(same)
 
 
 def test_collections(fake: tuple[str, Fake], registry: Any) -> None:
