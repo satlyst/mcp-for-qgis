@@ -15,16 +15,30 @@ Guarantees per database:
   on Orogen's lexer agreeing with the server. A script is one implicit transaction, with
   rows affected read per statement. A dry run raises at the end, so everything rolls back
   (except sequences, which PostgreSQL never rolls back).
+
+  A read-only transaction does not stop functions that act outside it (``dblink``, server
+  files, ``set_config``, advisory locks, ``pg_terminate_backend``...). Reads refuse those by
+  name: in the text, in the plan the server makes of it (which shows what views and inlined
+  SQL functions call) and in the bodies of the user-defined functions the plan calls
+  (:func:`_pg_guard_read`).
+
+  Protected layers: while a script runs, the server is asked after every statement whether
+  a table that a protected layer reads has changed (its row counters for this transaction,
+  its file, its definition); if so the script is rolled back. That sees writes through
+  views, rules, triggers, functions, cascades and partitions (:func:`_pg_watch`).
 - **GeoPackage, SpatiaLite.** Reads go through a read-only GDAL file handle; writes run in a
   GDAL transaction, after the write policy has been asked about the database file (allowed
-  folders, protected layers) and about files named by ``VACUUM INTO`` and ``ATTACH``.
-- **SQL Server, Oracle, SAP HANA.** The same QGIS API, but read-only is checked lexically
-  only and atomicity is up to the server. Results say so. These were not tested against
-  real servers.
+  folders, protected layers), about files named by ``VACUUM INTO`` and ``ATTACH`` and about
+  the data sources of VirtualOGR tables the database already holds. Protection is per file:
+  no statement may write a file a protected layer reads, by whatever route.
+- **SQL Server, Oracle, SAP HANA.** The same QGIS API, but read-only and the protected
+  tables are checked from the SQL text only and atomicity is up to the server. Results say
+  so, and say what the text check covers. These were not tested against real servers.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -60,8 +74,8 @@ SPECS: dict[str, Spec] = {
     "geopackage": Spec("geopackage", "ogr", "GeoPackage", "sqlite", file=True),
     "spatialite": Spec("spatialite", "spatialite", "SpatiaLite", "sqlite", file=True),
     "mssql": Spec("mssql", "mssql", "Microsoft SQL Server", "mssql", schema="dbo", tested=False),
-    "oracle": Spec("oracle", "oracle", "Oracle Spatial", "generic", tested=False),
-    "hana": Spec("hana", "hana", "SAP HANA", "generic", tested=False),
+    "oracle": Spec("oracle", "oracle", "Oracle Spatial", "oracle", tested=False),
+    "hana": Spec("hana", "hana", "SAP HANA", "hana", tested=False),
 }
 PG_SYSTEM_SCHEMAS = {
     "information_schema",
@@ -460,9 +474,10 @@ def connect(
     if not spec.tested:
         result.warn(
             "untested_database",
-            f"Orogen has not been tested against {spec.label}: read-only queries are checked "
-            "from the SQL text only and scripts may not be atomic. Use a read-only login for "
-            "exploration.",
+            f"Orogen has not been tested against {spec.label}: read-only queries and protected "
+            "tables are checked from the SQL text only and scripts may not be atomic. Checked: "
+            f"{sqltext.LEXICAL_RULES[spec.dialect]}. Not seen: "
+            f"{sqltext.LEXICAL_GAPS[spec.dialect]}. Use a read-only login for exploration.",
             Severity.INFO,
         )
     result.data = ConnectionInfo(
@@ -934,7 +949,8 @@ def query(
     stmt = _single_statement(conn, sql, purpose="query")
     if not stmt.reads_only:
         raise ToolError(
-            f"db.query runs read-only statements; this one ({stmt.verb.upper()}) can change data.",
+            "db.query runs read-only statements; this one "
+            + (f"is not: {stmt.why_not_read}." if stmt.why_not_read else _not_a_read(conn, stmt)),
             code="not_read_only",
             hint="Use db.execute for INSERT/UPDATE/DELETE/DDL (it can do a dry run first).",
         )
@@ -943,6 +959,7 @@ def query(
     t0 = time.monotonic()
     kind = conn.spec.kind
     if kind == "postgres":
+        _pg_guard_read(conn, stmt, timeout_s, purpose="db.query")
         cols, raw = _pg_run_read(conn, stmt.text, timeout_s, offset=offset, limit=limit + 1)
         more = len(raw) > limit
         rows = [[_value(v, geometry) for v in r] for r in raw[:limit]]
@@ -956,7 +973,9 @@ def query(
         result.warn(
             "read_only_lexical",
             f"{conn.spec.label}: the statement was checked as read-only from its text only; "
-            "the server did not enforce it. Use a read-only login for exploration.",
+            f"the server did not enforce it. Checked: {sqltext.LEXICAL_RULES[conn.spec.dialect]}. "
+            f"Not seen: {sqltext.LEXICAL_GAPS[conn.spec.dialect]}. Use a read-only login for "
+            "exploration.",
             Severity.INFO,
         )
     units_check(conn, stmt, result)
@@ -966,6 +985,17 @@ def query(
         cols, rows, len(rows), offset, more, enforced, int((time.monotonic() - t0) * 1000)
     )
     return result
+
+
+def _not_a_read(conn: Conn, stmt: sqltext.Statement) -> str:
+    """Why a statement is not accepted as a read, for the error message."""
+    lexical = conn.spec.dialect in sqltext.LEXICAL_DIALECTS
+    if lexical and stmt.verb not in sqltext.LEXICAL_READ_VERBS:
+        return (
+            f"starts with {stmt.verb.upper()}; on {conn.spec.label}, where only the SQL text "
+            "can be checked, a read starts with SELECT or WITH."
+        )
+    return f"({stmt.verb.upper()}) can change data."
 
 
 def _split(conn: Conn, sql: str) -> list[sqltext.Statement]:
@@ -1004,6 +1034,14 @@ def _single_statement(conn: Conn, sql: str, *, purpose: str) -> sqltext.Statemen
             hint="Send them one at a time, or use db.execute for a script.",
         )
     stmt = stmts[0]
+    if stmt.batch:
+        raise ToolError(
+            f"db.{purpose} runs one statement; this text has a second SELECT that no UNION, "
+            f"EXCEPT or INTERSECT joins to the first, which {conn.spec.label} runs as "
+            "another statement.",
+            code="multiple_statements",
+            hint="Send the statements one at a time, or join them with UNION ALL.",
+        )
     if stmt.transaction_control:
         raise ToolError(
             f"db.{purpose} runs inside its own read-only transaction; the SQL has transaction "
@@ -1039,6 +1077,185 @@ def _refuse_file_escapes(conn: Conn, stmt: sqltext.Statement) -> None:
             hint="Load other files with layers.add and write them with db.import_layer or "
             "layers.export.",
         )
+
+
+# ----------------------------------------------------------------------------------------
+# PostgreSQL: side effects a read-only transaction does not stop
+# ----------------------------------------------------------------------------------------
+
+#: How deep the bodies of user-defined functions are followed (a calls b calls c).
+FUNCTION_DEPTH = 3
+_CALL = re.compile(r"(?<![\w$.])\"?([A-Za-z_][\w$]*)\"?\s*\(")
+
+
+def _side_effect(name: str, purpose: str, *, via: str = "") -> ToolError:
+    """The refusal for a side-effecting function: what, why, and what to do instead."""
+    why = sqltext.pg_side_effect(name) or ""
+    hint = sqltext.PG_ALTERNATIVES.get(why, "")
+    if purpose == "db.query":
+        hint += (
+            " If the effect is intended, run the statement with db.execute, the tool for changes."
+        )
+    else:
+        hint += " A layer's query or filter is run again on every redraw: it must only read."
+    return ToolError(
+        f"{purpose} refused {name}(){via}: it {why}. A read-only transaction does not stop it.",
+        code="side_effect",
+        hint=hint.strip(),
+        details={"function": name},
+    )
+
+
+def _text_calls(text: str) -> tuple[set[str], set[str]]:
+    """Function names called in ``text`` (SQL, a plan expression or a function body).
+
+    Returns the names in the text itself and those in string literals that read as
+    statements (dynamic SQL). Text the lexer cannot read (a PL/Python body) is searched
+    with a pattern instead.
+    """
+    try:
+        toks = sqltext.tokenize(text, "postgres")
+    except sqltext.SqlLexError:
+        return {m.lower() for m in _CALL.findall(text)}, set()
+    inner: set[str] = set()
+    for sub in sqltext.embedded_statements(toks, "postgres"):
+        inner.update(sqltext.calls(sub))
+    return set(sqltext.calls(toks)), inner
+
+
+def _refuse_side_effects(sql: str, purpose: str) -> set[str]:
+    """Refuse SQL that names a side-effecting function; returns the names it calls.
+
+    Raises:
+        ToolError: ``side_effect``.
+    """
+    direct, quoted = _text_calls(sql)
+    for name in sorted(direct):
+        if sqltext.pg_side_effect(name):
+            raise _side_effect(name, purpose)
+    for name in sorted(quoted):
+        if sqltext.pg_side_effect(name):
+            raise _side_effect(name, purpose, via=" inside a quoted statement")
+    return direct | quoted
+
+
+def _pg_plan(conn: Conn, sql: str, timeout_s: float) -> Any:
+    """The server's plan for ``sql`` as parsed JSON; nothing is executed.
+
+    ``EXPLAIN`` goes through the same read-only cursor as a read, so the text is still
+    exactly one statement to the server.
+
+    Raises:
+        ToolError: Whatever the statement itself would raise when parsed and planned.
+    """
+    text = f"EXPLAIN (VERBOSE, FORMAT JSON) {sql}"
+    _cols, rows = _pg_run_read(conn, text, timeout_s, offset=0, limit=1)
+    try:
+        return json.loads(str(rows[0][0]))
+    except (IndexError, ValueError):
+        return []
+
+
+def _plan_walk(node: Any, strings: list[str], relations: set[tuple[str, str]]) -> None:
+    """Collect every expression and every (schema, relation) of a JSON plan."""
+    if isinstance(node, dict):
+        if "Relation Name" in node:
+            relations.add((str(node.get("Schema") or ""), str(node["Relation Name"])))
+        for value in node.values():
+            _plan_walk(value, strings, relations)
+    elif isinstance(node, list):
+        for value in node:
+            _plan_walk(value, strings, relations)
+    elif isinstance(node, str):
+        strings.append(node)
+
+
+def _pg_guard_read(conn: Conn, stmt: sqltext.Statement, timeout_s: float, *, purpose: str) -> None:
+    """Refuse a read that calls a function with effects outside its read-only transaction.
+
+    Three looks, each further than the last:
+
+    1. the text, and string literals in it that are statements (``pgr_dijkstra('SELECT
+       ...')``);
+    2. the server's plan (``EXPLAIN``, which executes nothing): it shows the functions that
+       views and inlined SQL functions call;
+    3. the definitions of user-defined functions the plan calls (``pg_proc``), followed
+       :data:`FUNCTION_DEPTH` levels deep: a body that names a listed function, or a
+       function in an untrusted language (PL/Python, PL/Perl...), is refused.
+
+    Not seen: SQL text that a function builds at run time, C functions outside extensions,
+    and what an untrusted-language function in an extension does.
+
+    Raises:
+        ToolError: ``side_effect``; or the statement's own parse error.
+    """
+    names = _refuse_side_effects(stmt.text, purpose)
+    body = stmt.text
+    if stmt.verb == "explain":
+        toks = sqltext.tokenize(stmt.text, "postgres")
+        inner, analyze = sqltext.explained(toks)
+        if not analyze or not inner:
+            return  # nothing runs
+        body = stmt.text[inner[0].start :]
+    elif stmt.verb not in ("select", "with", "values", "table"):
+        return  # SHOW: no functions
+    strings: list[str] = []
+    _plan_walk(_pg_plan(conn, body, timeout_s), strings, set())
+    planned: set[str] = set()
+    for text in strings:
+        if "(" in text:
+            direct, _quoted = _text_calls(text)
+            planned |= direct
+    for name in sorted(planned - names):
+        if sqltext.pg_side_effect(name):
+            raise _side_effect(name, purpose, via=", which a view or function in the query calls")
+    _pg_guard_functions(conn, names | planned, purpose)
+
+
+def _pg_guard_functions(conn: Conn, names: set[str], purpose: str) -> None:
+    """Look into the user-defined functions among ``names`` (see :func:`_pg_guard_read`)."""
+    seen: set[str] = set()
+    todo = {n for n in names if n}
+    for _level in range(FUNCTION_DEPTH):
+        todo -= seen
+        if not todo:
+            return
+        seen |= todo
+        wanted = ", ".join(_lit(n) for n in sorted(todo)[:500])
+        sql = f"""
+SELECT p.proname, n.nspname, l.lanname, l.lanpltrusted,
+  CASE WHEN p.prosrc <> '' THEN p.prosrc WHEN p.prokind IN ('f', 'p')
+    THEN pg_get_functiondef(p.oid) ELSE '' END
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+  JOIN pg_language l ON l.oid = p.prolang
+WHERE lower(p.proname) IN ({wanted}) AND l.lanname NOT IN ('internal', 'c')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass
+                  AND d.objid = p.oid AND d.deptype = 'e')"""
+        try:
+            rows = run_rows(conn, _pg_read(conn, sql, 30))
+        except ToolError:
+            return  # a server too old for this catalog query: the first two looks stand
+        todo = set()
+        for name, schema, language, trusted, body in rows:
+            full = f"{schema}.{name}"
+            if language not in ("sql", "plpgsql") and trusted not in (True, "t", 1):
+                raise ToolError(
+                    f"{purpose} refused {full}(): it is written in {language}, an untrusted "
+                    "language that can do anything on the server (files, programs, other "
+                    "connections), so it cannot be checked.",
+                    code="side_effect",
+                    hint="If it is safe and intended, run the statement with db.execute, the "
+                    "tool for changes."
+                    if purpose == "db.query"
+                    else "A layer's query or filter must only read.",
+                    details={"function": full},
+                )
+            direct, quoted = _text_calls(str(_none(body) or ""))
+            for called in sorted(direct | quoted):
+                if sqltext.pg_side_effect(called):
+                    raise _side_effect(called, purpose, via=f", which {full}() calls")
+            todo |= direct | quoted
 
 
 def _exec_with_columns(conn: Conn, sql: str) -> tuple[list[str], list[list[Any]]]:
@@ -1962,11 +2179,11 @@ def execute(
             "and cannot be a dry run.",
             code="not_transactional",
         )
-    _guard_database_write(conn, stmts, extra_files, dry_run=dry_run)
+    watch = _guard_database_write(conn, stmts, extra_files, dry_run=dry_run, result=result)
     t0 = time.monotonic()
     if conn.spec.kind == "postgres":
         counts, atomic = _pg_execute(
-            conn, stmts, dry_run=dry_run, timeout_s=timeout_s, alone=bool(lonely)
+            conn, stmts, dry_run=dry_run, timeout_s=timeout_s, alone=bool(lonely), watch=watch
         )
     elif conn.spec.file:
         counts, atomic = _gdal_execute(conn, stmts, dry_run=dry_run, alone=bool(lonely))
@@ -2032,21 +2249,35 @@ def _statement_files(conn: Conn, stmts: list[sqltext.Statement]) -> list[str]:
 
 
 def _guard_database_write(
-    conn: Conn, stmts: list[sqltext.Statement], extra_files: list[str], *, dry_run: bool
-) -> None:
+    conn: Conn,
+    stmts: list[sqltext.Statement],
+    extra_files: list[str],
+    *,
+    dry_run: bool,
+    result: ToolResult[Any] | None = None,
+) -> Watch | None:
     """Ask the write policy before a script runs (ADR-0026).
 
     A file database is a file like any other: it must lie in the allowed folders and must not
-    be the source of a protected layer, and the same goes for files the script names. The
-    write is noted in the changes log (as a file that was changed; SQL cannot be reverted).
+    be the source of a protected layer, and the same goes for files the script names and for
+    the data sources of VirtualOGR tables the database holds. The write is noted in the
+    changes log (as a file that was changed; SQL cannot be reverted).
 
     A server database has no file to check. There the statements' target tables are compared
-    with the tables protected project layers read. That comparison reads the SQL text, so it
-    does not see writes made through functions, dynamic SQL, triggers, rules, updatable views
-    or cascades; a read-only database role is the real guard for a protected server table.
+    with the tables protected project layers read:
+
+    - by name, from the SQL text (every server);
+    - on PostgreSQL also by what the names stand for in the catalog: a view's tables, a
+      parent's partitions and children;
+    - on PostgreSQL the returned :class:`Watch` then has the server report, after each
+      statement, whether a protected table really changed (:func:`_pg_execute`). That sees
+      what no text shows: triggers, rules, functions, cascades.
+
+    On SQL Server, Oracle and HANA only the text is compared; ``result`` gets a warning that
+    says so when protected layers read this database.
 
     Raises:
-        ToolError: ``path_not_allowed`` or ``protected_layer``.
+        ToolError: ``path_not_allowed``, ``protected_layer`` or ``side_effect``.
     """
     from orogen_qgis import policy
     from orogen_qgis.paths import guard_write
@@ -2057,8 +2288,11 @@ def _guard_database_write(
                 policy.current().check_write(Path(path))
             else:
                 guard_write(path)
-        return
+        _guard_virtual_tables(conn)
+        return None
     protected = _protected_tables(conn)
+    if conn.spec.kind == "postgres":
+        _refuse_escapes(stmts, dry_run=dry_run, protected=bool(protected))
     for i, s in enumerate(stmts):
         sweeping = s.action == "drop" and any(
             w in (s.data_loss or "") for w in ("DROP DATABASE", "DROP OWNED", "DROP EXTENSION")
@@ -2077,12 +2311,143 @@ def _guard_database_write(
                     code="protected_layer",
                     hint="Protected layers are set in the Orogen policy. Write to another table.",
                 )
+    if not protected:
+        return None
+    if conn.spec.kind != "postgres":
+        if result is not None:
+            result.warn(
+                "protection_lexical",
+                f"{conn.spec.label}: protected layers read this database, and the script was "
+                "compared with their tables by name only. A write that reaches them through a "
+                "view, synonym, trigger, procedure or cascade is not seen. Give protected "
+                "tables a read-only login as well.",
+                Severity.WARNING,
+                tables=sorted({quote_ident(conn, sch, t) for sch, t, _ in protected}),
+            )
+        return None
+    watch = _pg_watch(conn, protected)
+    for i, s in enumerate(stmts):
+        for group in _pg_reach(conn, s.write_targets).values():
+            for rel in group:
+                if rel.oid in watch.rels:
+                    how = "" if rel is group[0] else f" through {group[0].label}"
+                    raise watch.refusal(i, rel.oid, f"would be changed{how}")
+    if not watch.counted and result is not None:
+        result.warn(
+            "protection_partial",
+            "This server does not count row changes (track_counts is off), so a write that "
+            "reaches a protected table through a trigger, rule, function or cascade cannot be "
+            "detected. Names, views and partitions were checked; truncation and changes of "
+            "definition still are.",
+            Severity.WARNING,
+        )
+    return watch
+
+
+def _guard_virtual_tables(conn: Conn) -> None:
+    """Apply the write policy to data sources that VirtualOGR tables in the database open.
+
+    A SQLite database can hold ``CREATE VIRTUAL TABLE x USING VirtualOGR('/other/file', 1)``
+    made elsewhere. GDAL opens that file for update, and ``INSERT INTO x`` then writes it
+    without the SQL naming a file (verified with GDAL 3.4 on a database without triggers or
+    views; with them GDAL itself refuses). So every such data source must be a file the
+    policy lets this call write.
+
+    Raises:
+        ToolError: ``path_not_allowed``, ``protected_layer`` or ``not_allowed``.
+    """
+    import sqlite3
+
+    from orogen_qgis import policy
+
+    rules = policy.current()
+    if rules.write_roots is None and not rules.protected_layers:
+        return
+    try:
+        with sqlite3.connect(f"file:{conn.path}?mode=ro", uri=True) as c:
+            rows = c.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql LIKE "
+                "'CREATE VIRTUAL TABLE%'"
+            ).fetchall()
+    except sqlite3.Error:
+        return
+    for name, sql in rows:
+        try:
+            toks = sqltext.tokenize(str(sql), "sqlite")
+        except sqltext.SqlLexError:
+            toks = []
+        k = next((i for i, t in enumerate(toks) if t.kind == "word" and t.low == "using"), None)
+        if k is None or k + 1 >= len(toks) or toks[k + 1].low != "virtualogr":
+            continue
+        source = next((t.text.replace("''", "'") for t in toks[k + 2 :] if t.kind == "string"), "")
+        what = f"The database has a VirtualOGR table '{name}' that opens '{source}' for writing"
+        if not os.path.isabs(source):
+            raise ToolError(
+                f"{what}; it is not a file path the write policy can check.",
+                code="not_allowed",
+                hint="Drop that virtual table (outside Orogen), or work on a copy of the "
+                "database without it.",
+            )
+        try:
+            rules.check_write(Path(source))
+        except ToolError as e:
+            raise ToolError(
+                f"{what}, so SQL on this database can change that file. {e.message}",
+                code=e.code,
+                hint="Drop that virtual table (outside Orogen), or work on a copy of the "
+                "database without it.",
+            ) from e
+
+
+def _refuse_escapes(stmts: list[sqltext.Statement], *, dry_run: bool, protected: bool) -> None:
+    """Refuse what a transaction cannot hold back, when the call depends on holding it back.
+
+    ``dblink_exec`` runs on another connection and ``COPY ... TO PROGRAM`` outside the
+    database: a dry run cannot roll them back, and the check on protected tables, which
+    watches this transaction, cannot see them.
+
+    Raises:
+        ToolError: ``side_effect``.
+    """
+    if not dry_run and not protected:
+        return
+    why = (
+        "a dry run cannot roll it back"
+        if dry_run
+        else "protected layers read this database and the check on them cannot see it"
+    )
+    hint = (
+        "Run the other connection's statements on that database with db.connect and "
+        "db.execute; write files with layers.export."
+    )
+    for i, s in enumerate(stmts):
+        direct, quoted = _text_calls(s.text)
+        for name in sorted(direct | quoted):
+            if sqltext.escapes_transaction(name):
+                raise ToolError(
+                    f"Statement {i + 1} calls {name}(), which "
+                    f"{sqltext.pg_side_effect(name)}; {why}.",
+                    code="side_effect",
+                    hint=hint,
+                    details={"statement": i + 1, "function": name},
+                )
+        words = [t.low for t in sqltext.tokenize(s.text, "postgres") if t.kind == "word"]
+        if s.action == "copy" and ("program" in words or ("to" in words and "stdout" not in words)):
+            raise ToolError(
+                f"Statement {i + 1} is a COPY to a program or a file on the server, which is "
+                f"outside the transaction; {why}.",
+                code="side_effect",
+                hint=hint,
+                details={"statement": i + 1},
+            )
 
 
 def _protected_tables(conn: Conn) -> list[tuple[str, str, str]]:
     """(schema, table, layer name) of protected project layers on this server database.
 
-    A query layer protects every table its SELECT names.
+    A query layer protects every table its SELECT names, and on PostgreSQL every table the
+    server's plan for it reads (which looks through views and catches names the lexer
+    missed).
     """
     from qgis.core import QgsDataSourceUri, QgsProject
 
@@ -2104,14 +2469,164 @@ def _protected_tables(conn: Conn) -> list[tuple[str, str, str]]:
         u = QgsDataSourceUri(layer.source())
         table = str(u.table()).strip()
         if table.startswith("("):
+            query = table[1 : table.rfind(")")]
             try:
-                inner = sqltext.classify(table[1 : table.rfind(")")], conn.spec.dialect).tables
+                inner = sqltext.classify(query, conn.spec.dialect).tables
             except (sqltext.SqlLexError, ValueError):
                 inner = []
             out += [(sch or "", name, layer.name()) for sch, name in inner]
+            if conn.spec.kind == "postgres":
+                relations: set[tuple[str, str]] = set()
+                try:
+                    _plan_walk(_pg_plan(conn, query, 30), [], relations)
+                except ToolError:
+                    relations = set()
+                out += [(sch, name, layer.name()) for sch, name in sorted(relations)]
         elif table:
             out.append((str(u.schema()), table, layer.name()))
-    return out
+    return list(dict.fromkeys(out))
+
+
+@dataclass(frozen=True)
+class Rel:
+    """A relation in a PostgreSQL catalog."""
+
+    oid: int
+    schema: str
+    name: str
+    kind: str
+
+    @property
+    def label(self) -> str:
+        """``"schema"."name"`` with its kind when it is not a plain table."""
+        kinds = {
+            "v": "view",
+            "m": "materialized view",
+            "p": "partitioned table",
+            "f": "foreign table",
+        }
+        quoted = ".".join('"' + p.replace('"', '""') + '"' for p in (self.schema, self.name))
+        return f"the {kinds[self.kind]} {quoted}" if self.kind in kinds else quoted
+
+
+def _pg_reach(conn: Conn, names: list[tuple[str | None, str]]) -> dict[int, list[Rel]]:
+    """By index of each name the catalog knows: the relation, then all it stands for.
+
+    A view stands for the relations its query reads (``pg_rewrite`` and ``pg_depend``, views
+    over views included); a partitioned table or an inheritance parent for its partitions
+    and children (``pg_inherits``). A write through the name can change any of them, and a
+    layer on the name shows their rows. A name without a schema is resolved with the
+    connection's search path, as the server would.
+
+    Not followed: what a function called in a view reads, and a materialized view's base
+    tables (it keeps its own copy of their rows).
+    """
+    if not names:
+        return {}
+    values = ", ".join(
+        f"({i}, {_lit(sch) if sch else 'NULL'}::text, {_lit(name)}::text)"
+        for i, (sch, name) in enumerate(names)
+    )
+    sql = f"""
+WITH RECURSIVE want(i, s, t) AS (VALUES {values}),
+root(i, oid) AS (
+  SELECT w.i, c.oid FROM want w JOIN pg_class c ON c.relname = w.t
+    JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = w.s
+  UNION ALL
+  SELECT w.i, to_regclass(quote_ident(w.t))::oid FROM want w
+  WHERE w.s IS NULL AND to_regclass(quote_ident(w.t)) IS NOT NULL),
+reach(i, oid, step) AS (
+  SELECT i, oid, 0 FROM root
+  UNION
+  SELECT r.i, x.oid, 1 FROM reach r CROSS JOIN LATERAL (
+    SELECT d.refobjid AS oid FROM pg_rewrite w
+      JOIN pg_class v ON v.oid = w.ev_class AND v.relkind = 'v'
+      JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = w.oid
+        AND d.refclassid = 'pg_class'::regclass
+    WHERE w.ev_class = r.oid AND d.refobjid <> r.oid
+    UNION ALL
+    SELECT h.inhrelid FROM pg_inherits h WHERE h.inhparent = r.oid) x)
+SELECT r.i, min(r.step), c.oid::bigint, n.nspname, c.relname, c.relkind
+FROM reach r JOIN pg_class c ON c.oid = r.oid JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+GROUP BY r.i, c.oid, n.nspname, c.relname, c.relkind ORDER BY r.i, min(r.step), c.oid"""
+    groups: dict[int, list[Rel]] = {}
+    for i, step, oid, schema, name, kind in run_rows(conn, _pg_read(conn, sql, 30)):
+        rel = Rel(int(oid), str(schema), str(name), str(kind))
+        if int(step) == 0:
+            groups[int(i)] = [rel]
+        elif int(i) in groups:
+            groups[int(i)].append(rel)
+    return groups
+
+
+@dataclass
+class Watch:
+    """The relations a script must not change, for the server to check as the script runs.
+
+    Args:
+        rels: By oid: the relation, the protected layer that reads it, and the relation the
+            layer names when that is another one (a view, a partitioned parent).
+        counted: The server counts row changes per transaction (``track_counts``).
+    """
+
+    rels: dict[int, tuple[Rel, str, Rel | None]]
+    counted: bool = True
+
+    def refusal(self, index: int | None, oid: int, what: str, *, after: bool = False) -> ToolError:
+        """The error for statement ``index`` (None: not a script) touching relation ``oid``.
+
+        ``after`` says the change was seen as it happened, and rolled back.
+        """
+        rel, layer, root = self.rels[oid]
+        via = f" through {root.label}" if root is not None else ""
+        where = "" if index is None else f"Statement {index + 1}: "
+        details: dict[str, Any] = {"table": f"{rel.schema}.{rel.name}", "layer": layer}
+        if index is not None:
+            details["statement"] = index + 1
+        return ToolError(
+            f"{where}{rel.label} {what}; the protected layer '{layer}' reads it{via}. "
+            + ("The whole script was rolled back: nothing was kept." if after else "Nothing ran."),
+            code="protected_layer",
+            hint="Protected layers are set in the Orogen policy. Write to another table; if "
+            "the statement does not name this one, a view, rule, trigger, function, "
+            "foreign-key cascade or partition leads to it.",
+            details=details,
+        )
+
+
+def _guard_pg_table(conn: Conn, schema: str, table: str) -> None:
+    """Refuse to replace a PostgreSQL table that a protected layer reads.
+
+    Directly, or as a partition, an inheritance child or the table under a view.
+
+    Raises:
+        ToolError: ``protected_layer``.
+    """
+    protected = _protected_tables(conn)
+    if not protected:
+        return
+    watch = _pg_watch(conn, protected)
+    for group in _pg_reach(conn, [(schema or None, table)]).values():
+        for rel in group:
+            if rel.oid in watch.rels:
+                raise watch.refusal(None, rel.oid, "would be replaced")
+
+
+def _pg_watch(conn: Conn, protected: list[tuple[str, str, str]]) -> Watch:
+    """Everything protected layers read on this PostgreSQL database, as catalog relations."""
+    reach = _pg_reach(conn, [(sch or None, table) for sch, table, _ in protected])
+    rels: dict[int, tuple[Rel, str, Rel | None]] = {}
+    for i, (_sch, _table, layer) in enumerate(protected):
+        group = reach.get(i, [])
+        for rel in group:
+            rels.setdefault(rel.oid, (rel, layer, None if rel is group[0] else group[0]))
+    counted = True
+    try:
+        counted = str(run_rows(conn, "SHOW track_counts")[0][0]).lower() == "on"
+    except (ToolError, IndexError):
+        counted = False
+    return Watch(rels, counted)
 
 
 def _head(text: str) -> str:
@@ -2119,8 +2634,115 @@ def _head(text: str) -> str:
     return one if len(one) <= 120 else one[:117] + "..."
 
 
+PROTECTED = "orogen-protected"
+
+
+def _pg_fingerprint(watch: Watch) -> str:
+    """A query giving, per watched relation, what a change would alter (run by the server).
+
+    One JSON object, oid -> ``inserted,updated,deleted,filenode,definition``:
+
+    - the rows this transaction inserted, updated and deleted in it, from the server's own
+      counters (``pg_stat_get_xact_tuples_*``), whoever issued the write: the statement, a
+      rule, a trigger, a function, a foreign-key cascade, a partition's parent;
+    - its file node, which TRUNCATE and rewrites replace (the counters do not count those);
+    - a digest of its name, schema, columns, children and, for a view, its query.
+
+    A dropped relation has no entry. Every name is schema-qualified and the oids are
+    literals, so nothing the script created can stand in for a catalog table or function.
+    """
+    oids = ",".join(str(o) for o in sorted(watch.rels))
+    cat = "pg_catalog"
+    return f"""SELECT {cat}.jsonb_build_object('track', {cat}.current_setting('track_counts'))
+  || coalesce({cat}.jsonb_object_agg(c.oid::{cat}.text, {cat}.concat_ws(',',
+    {cat}.pg_stat_get_xact_tuples_inserted(c.oid),
+    {cat}.pg_stat_get_xact_tuples_updated(c.oid),
+    {cat}.pg_stat_get_xact_tuples_deleted(c.oid),
+    coalesce({cat}.pg_relation_filenode(c.oid)::{cat}.text, '-'),
+    {cat}.md5({cat}.concat_ws('|', c.relname, c.relnamespace, c.relkind, c.relpersistence,
+      (SELECT {cat}.string_agg({cat}.concat_ws(':', a.attnum, a.attname, a.atttypid,
+          a.atttypmod, a.attnotnull, a.attisdropped), ',' ORDER BY a.attnum)
+       FROM {cat}.pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0),
+      (SELECT {cat}.string_agg(h.inhrelid::{cat}.text, ',' ORDER BY h.inhrelid)
+       FROM {cat}.pg_inherits h WHERE h.inhparent = c.oid),
+      (SELECT {cat}.string_agg({cat}.md5(w.ev_action::{cat}.text), ',' ORDER BY w.oid)
+       FROM {cat}.pg_rewrite w WHERE w.ev_class = c.oid AND w.ev_type = '1'))))),
+    '{{}}'::{cat}.jsonb)
+  FROM {cat}.pg_class c WHERE c.oid = ANY ('{{{oids}}}'::{cat}.oid[])"""
+
+
+def _pg_compare(index: int) -> str:
+    """PL/pgSQL that raises if a watched relation changed since ``_orogen_was`` was taken.
+
+    The comparison runs with ``search_path`` set to ``pg_catalog`` (and restored after), so
+    operators and functions are the server's own even if the script changed the path.
+    """
+    return (
+        "_orogen_path := pg_catalog.current_setting('search_path'); "
+        "PERFORM pg_catalog.set_config('search_path', 'pg_catalog', true); "
+        "EXECUTE _orogen_fp INTO _orogen_now; "
+        "IF _orogen_now IS DISTINCT FROM _orogen_was THEN "
+        f"RAISE EXCEPTION '{PROTECTED} {index} %', (SELECT string_agg(k || '=' || "
+        "coalesce(_orogen_was ->> k, '') || '>' || coalesce(_orogen_now ->> k, ''), ';') "
+        "FROM jsonb_object_keys(_orogen_was) k "
+        "WHERE (_orogen_was ->> k) IS DISTINCT FROM (_orogen_now ->> k)); END IF; "
+        "PERFORM pg_catalog.set_config('search_path', _orogen_path, true);"
+    )
+
+
+def _pg_changed(watch: Watch, index: int, report: str) -> ToolError:
+    """The refusal for the server's report ``oid=before>after;...`` after statement ``index``."""
+    first: tuple[int, str] | None = None
+    for item in report.split(";"):
+        key, _, change = item.partition("=")
+        before, _, after = change.partition(">")
+        if key == "track":
+            return ToolError(
+                f"Statement {index + 1} switched off the server's row counters "
+                "(track_counts), which the check on protected layers relies on. The whole "
+                "script was rolled back: nothing was kept.",
+                code="protected_layer",
+                hint="Remove the SET track_counts from the script.",
+            )
+        if not key.isdigit() or int(key) not in watch.rels:
+            continue
+        was, now = before.split(","), after.split(",")
+        if not after:
+            what = "was dropped"
+        elif len(was) != 5 or len(now) != 5:
+            what = "was changed"
+        else:
+            rows = [
+                f"{int(n) - int(w):,} row(s) {verb}"
+                for w, n, verb in zip(
+                    was[:3], now[:3], ("inserted", "updated", "deleted"), strict=True
+                )
+                if w.isdigit() and n.isdigit() and int(n) != int(w)
+            ]
+            what = "was changed (" + ", ".join(rows) + ")" if rows else ""
+            if was[3] != now[3]:
+                what = "was truncated or rewritten"
+            elif was[4] != now[4]:
+                what = "had its definition changed (name, columns, partitions or view query)"
+            what = what or "was changed"
+        first = first or (int(key), what)
+    if first is None:
+        return ToolError(
+            f"Statement {index + 1} changed a table that a protected layer reads. The whole "
+            "script was rolled back: nothing was kept.",
+            code="protected_layer",
+        )
+    return watch.refusal(index, first[0], first[1], after=True)
+
+
 def _pg_execute(
-    conn: Conn, stmts: list[sqltext.Statement], *, dry_run: bool, timeout_s: float, alone: bool
+    conn: Conn,
+    stmts: list[sqltext.Statement],
+    *,
+    dry_run: bool,
+    timeout_s: float,
+    alone: bool,
+    watch: Watch | None = None,
 ) -> tuple[dict[int, int], bool]:
     """One PQexec = one implicit transaction; each statement runs by ``EXECUTE`` in a DO block.
 
@@ -2129,6 +2751,19 @@ def _pg_execute(
     DIAGNOSTICS``. Transaction commands cannot run there ("EXECUTE of transaction commands is
     not implemented"), so no text, however it was split, can commit part of the script or
     escape a dry run. The timeout covers the whole script.
+
+    With a ``watch`` the block takes a fingerprint of the protected relations before the
+    first statement (:func:`_pg_fingerprint`) and compares it after each one; a difference
+    raises, which rolls the whole script back. This is the server reporting what the
+    statements did, not Orogen reading what they say.
+
+    What it cannot see: a write made outside this transaction (``dblink``, refused before
+    it runs when it is named in the text), rows of a foreign table, and row changes when a
+    superuser has switched ``track_counts`` off. A change made and undone inside the script
+    (a rolled-back savepoint in a function) still counts, and is refused.
+
+    A statement that must run alone (VACUUM, CREATE INDEX CONCURRENTLY...) has no
+    transaction to roll back: for it only the names were checked.
     """
     from qgis.core import QgsProviderConnectionException
 
@@ -2137,11 +2772,26 @@ def _pg_execute(
         return {}, True
     everything = "\n".join(s.text for s in stmts)
     block, quote = _tag(everything, "do"), _tag(everything, "q")
+    guarded = watch is not None and bool(watch.rels)
+    fingerprint = _pg_fingerprint(watch) if watch is not None and guarded else ""
+    declare = "DECLARE _orogen_n bigint;"
+    if guarded:
+        declare += (
+            " _orogen_was jsonb; _orogen_now jsonb; _orogen_path text;"
+            f" _orogen_fp text := {quote}{fingerprint}{quote};"
+        )
     lines = [
         f"SET LOCAL statement_timeout = {_timeout_ms(timeout_s)};",
         "CREATE TEMP TABLE _orogen_counts (i int, n bigint) ON COMMIT DROP;",
-        f"DO {block} DECLARE _orogen_n bigint; BEGIN",
+        f"DO {block} {declare} BEGIN",
     ]
+    if guarded:
+        lines.append(
+            "_orogen_path := pg_catalog.current_setting('search_path'); "
+            "PERFORM pg_catalog.set_config('search_path', 'pg_catalog', true); "
+            "EXECUTE _orogen_fp INTO _orogen_was; "
+            "PERFORM pg_catalog.set_config('search_path', _orogen_path, true);"
+        )
     for i, s in enumerate(stmts):
         lines.append(f"EXECUTE {quote}{s.text}\n{quote};")
         if s.dml:
@@ -2149,6 +2799,8 @@ def _pg_execute(
                 "GET DIAGNOSTICS _orogen_n = ROW_COUNT; "
                 f"INSERT INTO _orogen_counts VALUES ({i}, _orogen_n);"
             )
+        if guarded:
+            lines.append(_pg_compare(i))
     if dry_run:
         lines.append(
             "RAISE EXCEPTION '" + DRY_RUN + " %', (SELECT "
@@ -2160,6 +2812,9 @@ def _pg_execute(
         rows = list(conn.qconn.executeSql(script))
     except QgsProviderConnectionException as e:
         msg = str(e)
+        hit = re.search(r"ERROR:\s+" + PROTECTED + r" (\d+) ([0-9A-Za-z=,>;\-]*)", msg)
+        if watch is not None and hit:
+            raise _pg_changed(watch, int(hit.group(1)), hit.group(2)) from e
         m = re.search(r"ERROR:\s+" + DRY_RUN + r" ([0-9=,]*)", msg)
         if dry_run and m:
             pairs = [p.split("=") for p in m.group(1).split(",") if p]
@@ -2463,11 +3118,17 @@ def check_filter(conn: Conn, filter_sql: str, table: Any = None) -> None:
             code="invalid_sql",
             hint=hint,
         )
+    if conn.spec.kind == "postgres":
+        _refuse_side_effects(filter_sql, "db.add_layer")
     if conn.spec.kind == "postgres" and table is not None:
         source = quote_ident(conn, table.schema(), table.tableName())
+        probe = f"SELECT 1 FROM {source} WHERE {filter_sql}"
         try:
-            _pg_run_read(conn, f"SELECT 1 FROM {source} WHERE {filter_sql}", 30, offset=0, limit=0)
+            _pg_run_read(conn, probe, 30, offset=0, limit=0)
+            _pg_guard_read(conn, sqltext.classify(probe, "postgres"), 30, purpose="db.add_layer")
         except ToolError as e:
+            if e.code == "side_effect":
+                raise
             raise ToolError(
                 f"The server does not accept the filter as a WHERE condition: {e.message}",
                 code="invalid_sql",
@@ -2513,7 +3174,9 @@ def query_layer(
         )
     if conn.spec.kind == "postgres":
         # QGIS wraps the text in its own queries, outside a read-only transaction: have the
-        # server confirm first that it is exactly one statement returning rows.
+        # server confirm first that it is exactly one statement returning rows, and look
+        # for functions with side effects: QGIS runs the query again on every redraw.
+        _pg_guard_read(conn, stmt, 60, purpose="db.add_layer")
         _pg_run_read(conn, stmt.text, 60, offset=0, limit=0)
     opts = QgsAbstractDatabaseProviderConnection.SqlVectorLayerOptions()
     opts.sql = stmt.text
@@ -2644,6 +3307,8 @@ def import_layer(
         )
     if exists:
         _refuse_if_loaded(conn, schema, table)
+        if conn.spec.kind == "postgres":
+            _guard_pg_table(conn, schema, table)
     if conn.spec.file:
         from orogen_qgis.paths import guard_write
 

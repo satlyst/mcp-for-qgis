@@ -198,6 +198,61 @@ def test_host_uses_the_test_profile_not_the_users(qgis_app: Any) -> None:
     assert auth_db.startswith(root)
 
 
+def test_lexical_dialects_say_what_was_refused_and_why(qgis_app: Any) -> None:
+    """SQL Server, Oracle and HANA: db.query refuses before anything reaches the server."""
+    from orogen_protocol import ToolError
+    from orogen_qgis import db
+
+    def refusal(kind: str, sql: str) -> ToolError:
+        conn = db.Conn("c", db.SPECS[kind], None, "")
+        with pytest.raises(ToolError) as caught:
+            db.query(conn, sql, limit=10, offset=0, geometry="summary", timeout_s=5)
+        return caught.value
+
+    batch = refusal("mssql", "SELECT name FROM sys.tables SELECT 1")
+    assert batch.code == "multiple_statements" and "UNION" in (batch.hint or "")
+    cases = {
+        ("mssql", "SELECT 1 EXEC sp_executesql N'DROP TABLE t'"): "EXEC runs a procedure",
+        ("mssql", "SELECT * FROM OPENQUERY(srv, 'DELETE FROM t')"): "OPENQUERY sends",
+        ("mssql", "SELECT NEXT VALUE FOR dbo.seq"): "NEXT VALUE FOR advances a sequence",
+        ("mssql", "EXEC sp_who"): "starts with EXEC",
+        ("oracle", "SELECT seq.NEXTVAL FROM dual"): "NEXTVAL advances a sequence",
+        ("oracle", "SELECT * FROM t FOR UPDATE NOWAIT"): "FOR UPDATE locks",
+        ("oracle", "EXPLAIN PLAN FOR SELECT * FROM t"): "starts with EXPLAIN",
+        ("hana", "SELECT * FROM t FOR SHARE LOCK"): "FOR SHARE locks",
+        ("hana", "CALL my_proc()"): "starts with CALL",
+    }
+    for (kind, sql), why in cases.items():
+        error = refusal(kind, sql)
+        assert error.code == "not_read_only" and why in error.message, (sql, error.message)
+        assert "db.execute" in (error.hint or "")
+    for kind in ("mssql", "oracle", "hana"):
+        assert db.SPECS[kind].dialect == kind and not db.SPECS[kind].tested
+
+
+def test_lexical_protection_says_what_it_cannot_see(
+    qgis_app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On SQL Server the protected tables are compared by name, and the result says so."""
+    from orogen_protocol import ToolError, ToolResult
+    from orogen_qgis import db
+    from orogen_qgis.sqltext import classify
+
+    conn = db.Conn("c", db.SPECS["mssql"], None, "")
+    monkeypatch.setattr(db, "_protected_tables", lambda _conn: [("dbo", "parcels", "locked")])
+    # Transact-SQL needs no semicolon: the DROP is a second statement in the same text.
+    for sql in ("SELECT 1 DROP TABLE dbo.parcels", "PRINT 'x' TRUNCATE TABLE [dbo].[parcels]"):
+        with pytest.raises(ToolError) as caught:
+            db._guard_database_write(conn, [classify(sql, "mssql")], [], dry_run=False)
+        assert caught.value.code == "protected_layer", sql
+    result: ToolResult[Any] = ToolResult()
+    through_view = classify("UPDATE dbo.parcels_view SET owner = 'x' WHERE id = 1", "mssql")
+    assert db._guard_database_write(conn, [through_view], [], dry_run=False, result=result) is None
+    warning = result.warnings[0]
+    assert warning.code == "protection_lexical" and "by name only" in warning.message
+    assert "view" in warning.message and "read-only login" in warning.message
+
+
 # ----------------------------------------------------------------------------------------
 # GeoPackage and SpatiaLite
 # ----------------------------------------------------------------------------------------
@@ -596,6 +651,104 @@ def test_spatialite_cannot_open_other_files_through_sql(
     ):
         res = err(registry.call(tool, {"connection": name, "sql": sql}))
         assert res["code"] == "not_allowed", (sql, res)
+
+
+def test_file_protection_covers_views_and_triggers(gpkg: tuple[Any, str], host_policy: Any) -> None:
+    """Protection is per file: no route inside the file reaches a protected layer's table."""
+    registry, path = gpkg
+    for table in ("basins", "notes"):
+        ok(
+            registry.call(
+                "db.import_layer", {"layer": "basins", "connection": "work", "table": table}
+            )
+        )
+    routes = (
+        "create view through_view as select pk, name from basins; "
+        "create trigger through_view_i instead of insert on through_view begin "
+        "update basins set name = new.name where pk = new.pk; end; "
+        "create trigger notes_d after delete on notes begin delete from basins; end"
+    )
+    ok(registry.call("db.execute", {"connection": "work", "sql": routes}))
+    ok(registry.call("db.add_layer", {"connection": "work", "table": "basins", "name": "mapped"}))
+    host_policy.set_current(host_policy.HostPolicy(protected_layers=("mapped",)))
+    for sql in (
+        "insert into through_view (pk, name) values (1, 'changed')",
+        "delete from notes where pk = 1",
+    ):
+        res = err(registry.call("db.execute", {"connection": "work", "sql": sql}))
+        assert res["code"] == "protected_layer", (sql, res)
+    names = ok(registry.call("db.query", {"connection": path, "sql": "select name from basins"}))
+    assert sorted(r[0] for r in names["rows"]) == [f"b{i}" for i in range(6)]
+
+
+def test_a_virtual_ogr_table_cannot_carry_a_write_to_another_file(
+    registry: Any,
+    project: Any,
+    tmp_path: Path,
+    host_policy: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A VirtualOGR table already in a database writes another file without naming it.
+
+    GDAL makes such a table only in a database without triggers and views, so the database
+    here is plain SQLite with SpatiaLite's two metadata tables.
+    """
+    import sqlite3
+
+    from osgeo import gdal, ogr
+
+    target = str(tmp_path / "target.gpkg")
+    ds = ogr.GetDriverByName("GPKG").CreateDataSource(target)
+    lyr = ds.CreateLayer("secret", geom_type=ogr.wkbPoint)
+    lyr.CreateField(ogr.FieldDefn("a", ogr.OFTInteger))
+    feat = ogr.Feature(lyr.GetLayerDefn())
+    feat.SetField("a", 1)
+    lyr.CreateFeature(feat)
+    feat = lyr = ds = None
+    (tmp_path / "inside").mkdir()
+    carrier = str(tmp_path / "inside" / "carrier.sqlite")
+    with sqlite3.connect(carrier) as c:
+        c.execute("create table spatial_ref_sys (srid integer)")
+        c.execute("create table geometry_columns (f_table_name text)")
+        c.execute("create table plain (a integer)")
+    ds = gdal.OpenEx(carrier, gdal.OF_VECTOR | gdal.OF_UPDATE)
+    ds.ExecuteSQL(f"create virtual table ext using VirtualOGR('{target}', 1, 'secret')")
+    ds = None
+
+    def secret_rows() -> int:
+        with sqlite3.connect(f"file:{target}?mode=ro", uri=True) as c:
+            return int(c.execute("select count(*) from secret").fetchone()[0])
+
+    ok(registry.call("layers.add", {"source": target, "name": "kept"}))
+    host_policy.set_current(host_policy.HostPolicy(protected_layers=("kept",)))
+    for dry_run in (True, False):
+        res = err(
+            registry.call(
+                "db.execute",
+                {
+                    "connection": carrier,
+                    "sql": "insert into ext (a) values (7)",
+                    "dry_run": dry_run,
+                },
+            )
+        )
+        assert res["code"] == "protected_layer" and "VirtualOGR" in res["message"], res
+    # Even a statement that does not name the virtual table: a trigger could lead to it.
+    res = err(
+        registry.call("db.execute", {"connection": carrier, "sql": "insert into plain values (1)"})
+    )
+    assert res["code"] == "protected_layer"
+    assert secret_rows() == 1
+    # Outside the allowed folders it is refused as well; with no policy it is the user's call.
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))  # tmp_path is under /tmp
+    host_policy.set_current(host_policy.HostPolicy(write_roots=(str(tmp_path / "inside"),)))
+    res = err(
+        registry.call("db.execute", {"connection": carrier, "sql": "insert into plain values (1)"})
+    )
+    assert res["code"] == "path_not_allowed" and "VirtualOGR" in res["message"], res
+    host_policy.set_current(host_policy.HostPolicy())
+    ok(registry.call("db.execute", {"connection": carrier, "sql": "insert into plain values (1)"}))
 
 
 def test_layer_sources_leave_the_password_to_an_auth_config(qgis_app: Any) -> None:
@@ -1134,6 +1287,279 @@ def test_pg_protected_layer_tables_are_not_written(
     copy = "create table pts_copy as select * from pts; drop table pts_copy"
     ok(pg.call("db.execute", {"connection": "pg", "sql": copy, "allow_data_loss": True}))
     assert count(pg, "pg", "pts") >= 20
+
+
+# What a statement really touches, and what a read-only transaction does not stop
+# ----------------------------------------------------------------------------------------
+
+#: Ways to change ``guarded`` (and the partitioned ``guarded_parts``) without naming them.
+INDIRECT_ROUTES = """
+create table guarded (id int primary key, v text);
+insert into guarded select i, 'v' || i from generate_series(1, 10) i;
+create view guarded_view as select * from guarded;
+create view guarded_view2 as select id, v from guarded_view where id > 0;
+create table feeder (id int primary key);
+create function feeder_trigger() returns trigger language plpgsql as $f$
+  begin update guarded set v = 'by trigger' where id = 1; return new; end $f$;
+create trigger feeder_t after insert on feeder for each row execute function feeder_trigger();
+create table ruled (id int);
+create rule ruled_r as on insert to ruled do also delete from guarded where id = new.id;
+create function sweep() returns int language plpgsql as $f$
+  begin execute 'del' || 'ete from guarded where id = 2'; return 1; end $f$;
+create table owner_ (id int primary key);
+insert into owner_ values (1);
+create table guarded_child (id int primary key, owner_id int references owner_ on delete cascade);
+insert into guarded_child values (1, 1);
+create table guarded_parts (id int, v text) partition by range (id);
+create table guarded_p1 partition of guarded_parts for values from (0) to (100);
+insert into guarded_parts values (1, 'a');
+create table guarded_heir () inherits (guarded);
+"""
+
+
+@pytest.fixture
+def guarded(pg: Any, host_policy: Any) -> Iterator[Any]:
+    """Tables behind protected layers, with views, a trigger, a rule... that lead to them."""
+    names = (
+        "guarded_view2, guarded_view",
+        "feeder, ruled, guarded_child, owner_, guarded_parts, guarded_heir, guarded, stray",
+    )
+    drop = (
+        f"drop view if exists {names[0]}; drop table if exists {names[1]} cascade; "
+        "drop function if exists feeder_trigger() cascade; drop function if exists sweep()"
+    )
+    setup = {"connection": "pg", "sql": drop + ";" + INDIRECT_ROUTES, "allow_data_loss": True}
+    ok(pg.call("db.execute", setup))
+    for table in ("guarded", "guarded_child", "guarded_parts"):
+        added = pg.call(
+            "db.add_layer", {"connection": "pg", "table": table, "key": "id", "name": f"L {table}"}
+        )
+        ok(added)
+    host_policy.set_current(host_policy.HostPolicy(protected_layers=("L *",)))
+    yield pg
+    host_policy.set_current(host_policy.HostPolicy())
+    ok(pg.call("db.execute", {"connection": "pg", "sql": drop, "allow_data_loss": True}))
+
+
+def _state(pg: Any) -> list[Any]:
+    sql = (
+        "select (select string_agg(id || v, ',' order by id) from guarded), (select count(*) "
+        "from guarded_child), (select count(*) from guarded_parts), (select count(*) from "
+        "pg_class where relname in ('guarded', 'guarded_p1', 'guarded_p2', 'stray'))"
+    )
+    return list(ok(pg.call("db.query", {"connection": "pg", "sql": sql}))["rows"][0])
+
+
+@pytest.mark.parametrize(
+    ("sql", "table", "how"),
+    [
+        ("update guarded_view set v = 'x' where id = 3", "guarded", "the view"),
+        ("delete from guarded_view2 where id = 3", "guarded", "the view"),
+        ("insert into feeder values (1)", "guarded", "1 row(s) updated"),
+        ("insert into ruled values (4)", "guarded", "1 row(s) deleted"),
+        ("select sweep()", "guarded", "1 row(s) deleted"),
+        ("delete from owner_ where id = 1", "guarded_child", "1 row(s) deleted"),
+        ("truncate owner_ cascade", "guarded_child", "truncated"),
+        ("insert into guarded_p1 values (5, 'b')", "guarded_p1", "partitioned table"),
+        ("insert into guarded_heir values (50, 'heir')", "guarded_heir", '"guarded"'),
+        ("do $$ begin execute 'trunc' || 'ate guarded'; end $$", "guarded", "truncated"),
+        (
+            "do $$ begin execute 'alter table guar' || 'ded add extra int'; end $$",
+            "guarded",
+            "definition",
+        ),
+        ("do $$ begin execute 'drop table guar' || 'ded cascade'; end $$", "guarded", "dropped"),
+        (
+            "create table guarded_p2 partition of guarded_parts for values from (100) to (200)",
+            "guarded_parts",
+            "definition",
+        ),
+        ("create table stray (a int); insert into feeder values (2)", "guarded", "Statement 2"),
+        ("set search_path = pg_temp, public, pg_catalog; select sweep()", "guarded", "deleted"),
+    ],
+)
+def test_pg_protected_tables_are_guarded_by_what_statements_do(
+    guarded: Any, sql: str, table: str, how: str
+) -> None:
+    """No statement here names the protected table it changes; the server reports it."""
+    before = _state(guarded)
+    for dry_run in (True, False):
+        args = {"connection": "pg", "sql": sql, "dry_run": dry_run, "allow_data_loss": True}
+        res = err(guarded.call("db.execute", args))
+        assert res["code"] == "protected_layer", (sql, res)
+        assert f'"{table}"' in res["message"] and how in res["message"], res["message"]
+        assert "L guarded" in res["message"] and res["hint"]
+        assert _state(guarded) == before, sql
+
+
+def test_pg_protection_leaves_other_writes_alone(guarded: Any) -> None:
+    """The check is about protected tables only, and reading them is not a change."""
+    script = (
+        "create table stray as select * from guarded_view; update stray set v = 'x' where "
+        "id < 3; create index on guarded (v); comment on table guarded is 'kept'; "
+        "select id from guarded where id = 1 for share; drop table stray"
+    )
+    done = ok(
+        guarded.call("db.execute", {"connection": "pg", "sql": script, "allow_data_loss": True})
+    )
+    assert done["committed"] and done["statements"][1]["rows_affected"] == 2
+    # A change that another connection would make is outside the transaction being watched.
+    for sql in (
+        "select dblink_exec('dbname=x', 'delete from guarded')",
+        "select * from dblink('dbname=x', 'delete from guarded returning 1') as t (a int)",
+        "copy guarded to program 'cat'",
+    ):
+        res = err(guarded.call("db.execute", {"connection": "pg", "sql": sql}))
+        assert res["code"] == "side_effect" and "protected" in res["message"], (sql, res)
+
+
+def test_pg_import_cannot_replace_a_partition_of_a_protected_layer(
+    guarded: Any, project: Any
+) -> None:
+    memory_layer(project, "fresh")
+    args = {"layer": "fresh", "connection": "pg", "table": "guarded_p1", "overwrite": True}
+    res = err(guarded.call("db.import_layer", args))
+    assert res["code"] == "protected_layer" and '"guarded_parts"' in res["message"], res
+    assert _state(guarded)[2] == 1
+
+
+def test_pg_dry_run_refuses_what_it_cannot_roll_back(pg: Any, tmp_path: Path) -> None:
+    for sql in (
+        "select dblink_exec('dbname=x', 'delete from pts')",
+        f"copy pts to '{tmp_path}/never.csv'",
+        "copy (select 1) to program 'true'",
+        f"select lo_export(1, '{tmp_path}/never')",
+    ):
+        res = err(pg.call("db.execute", {"connection": "pg", "sql": sql, "dry_run": True}))
+        assert res["code"] == "side_effect" and "dry run" in res["message"], (sql, res)
+    assert not list(tmp_path.iterdir())
+
+
+def _setting(pg: Any, name: str) -> str:
+    sql = f"select current_setting('{name}')"
+    return str(ok(pg.call("db.query", {"connection": "pg", "sql": sql}))["rows"][0][0])
+
+
+def _advisory_locks(pg: Any) -> int:
+    sql = "select count(*) from pg_locks where locktype = 'advisory'"
+    return int(ok(pg.call("db.query", {"connection": "pg", "sql": sql}))["rows"][0][0])
+
+
+def test_pg_reads_refuse_functions_a_read_only_transaction_lets_through(
+    pg: Any, tmp_path: Path
+) -> None:
+    """Each of these ran inside SET TRANSACTION READ ONLY on PostgreSQL 14 before the fix."""
+    helpers = (
+        "create or replace view leaky as select id, set_config('application_name', 'leak', "
+        "false) as s from pts; "
+        "create or replace function wrapper(int) returns int language plpgsql as $f$ "
+        "begin perform pg_advisory_lock($1); return 1; end $f$; "
+        "create or replace function wrapper2(int) returns int language sql volatile as "
+        "$f$ select wrapper($1) $f$; "
+        "create or replace function dynamic(int) returns int language plpgsql as $f$ "
+        "begin execute 'select pg_advisory_lock(7)'; return 1; end $f$; "
+        "create or replace function harmless(int) returns int language plpgsql as $f$ "
+        "begin return $1 + 1; end $f$"
+    )
+    ok(pg.call("db.execute", {"connection": "pg", "sql": helpers}))
+    work_mem, app = _setting(pg, "work_mem"), _setting(pg, "application_name")
+    refused = {
+        "select set_config('work_mem', '123MB', false)": "set_config",
+        "select pg_catalog.\"set_config\" ('work_mem', '123MB', false)": "set_config",
+        "select pg_advisory_lock(42)": "pg_advisory_lock",
+        "select id from pts where pg_try_advisory_lock(id)": "pg_try_advisory_lock",
+        "select * from dblink('dbname=x', 'delete from pts') as t (a int)": "dblink",
+        "select dblink_exec('dbname=x', 'delete from pts')": "dblink_exec",
+        "select lo_import('/etc/hostname')": "lo_import",
+        f"select lo_export(1, '{tmp_path}/never')": "lo_export",
+        "select lo_create(0)": "lo_create",
+        "select pg_read_file('/etc/hostname')": "pg_read_file",
+        "select count(*) from pg_ls_dir('.')": "pg_ls_dir",
+        "select pg_terminate_backend(pid) from pg_stat_activity": "pg_terminate_backend",
+        "select pg_cancel_backend(1)": "pg_cancel_backend",
+        "select pg_reload_conf()": "pg_reload_conf",
+        "select pg_notify('c', 'x')": "pg_notify",
+        "select pg_stat_reset()": "pg_stat_reset",
+        "select query_to_xml('select set_config(''a.b'', ''c'', false)', true, false, '')": (
+            "query_to_xml"
+        ),
+        "explain analyze select set_config('work_mem', '123MB', false)": "set_config",
+        # Behind a view, a function, a function's function, dynamic SQL, a quoted query.
+        "select * from leaky": "set_config",
+        "select wrapper(42)": "pg_advisory_lock",
+        "select wrapper2(42) from pts limit 1": "pg_advisory_lock",
+        "select dynamic(1)": "pg_advisory_lock",
+        "select ts_stat('select set_config(''work_mem'', ''123MB'', false)::tsvector')": (
+            "set_config"
+        ),
+    }
+    for sql, function in refused.items():
+        res = err(pg.call("db.query", {"connection": "pg", "sql": sql}))
+        assert res["code"] == "side_effect", (sql, res)
+        assert res["details"]["function"] == function and f"{function}()" in res["message"]
+        assert "read-only transaction" in res["message"] and res["hint"], res
+    # Nothing leaked into the session QGIS keeps, and no lock is held.
+    assert _setting(pg, "work_mem") == work_mem and _setting(pg, "application_name") == app
+    assert _advisory_locks(pg) == 0
+    assert not list(tmp_path.iterdir())
+    # A layer's query and filter are read paths too.
+    layer = err(
+        pg.call("db.add_layer", {"connection": "pg", "key": "id", "sql": "select * from leaky"})
+    )
+    assert layer["code"] == "side_effect"
+    for filter_sql in ("pg_try_advisory_lock(id)", "id > wrapper(42)"):
+        args = {"connection": "pg", "table": "pts", "filter": filter_sql}
+        assert err(pg.call("db.add_layer", args))["code"] == "side_effect", filter_sql
+    assert _advisory_locks(pg) == 0
+    # The server still refuses on its own what it always refused.
+    seq = err(pg.call("db.query", {"connection": "pg", "sql": "select nextval('pts_id_seq')"}))
+    assert seq["code"] == "sql_error" and "read-only transaction" in seq["message"]
+    ok(
+        pg.call(
+            "db.execute",
+            {
+                "connection": "pg",
+                "sql": "drop view leaky; drop function wrapper2(int); drop function wrapper(int); "
+                "drop function dynamic(int); drop function harmless(int)",
+            },
+        )
+    )
+
+
+def test_pg_ordinary_reads_still_run(pg: Any) -> None:
+    ok(
+        pg.call(
+            "db.execute",
+            {
+                "connection": "pg",
+                "sql": "create or replace function plus_one(int) returns int language plpgsql "
+                "as $f$ begin return $1 + 1; end $f$",
+            },
+        )
+    )
+    reads = (
+        "select id, st_astext(st_buffer(g::geography, 10)::geometry) from pts order by id limit 2",
+        "select count(*), max(name), now(), clock_timestamp(), random() < 2 from pts",
+        "select st_area(st_transform(st_buffer(g, 0.01), 32644)), st_isvalid(g) from v_pts",
+        "select st_asgeojson(st_union(g)), st_extent(g), array_agg(id order by id) from pts",
+        "select p.id, q.id from pts p join pts q on st_dwithin(p.g::geography, "
+        "q.g::geography, 1500)",
+        "select current_setting('work_mem'), current_user, version(), pg_backend_pid() > 0",
+        "select plus_one(id), currval('pts_id_seq') is not null from pts where id = 1",
+        "select column_name from information_schema.columns where column_default like 'nextval(%'",
+        "select 'dblink_exec(x)' as text, 1 as set_config, 'select set_config' as note",
+        "with a as (select generate_series(1, 3) as i) select sum(i), pg_typeof(sum(i)) from a",
+        "select last_value from pts_id_seq",
+        "values (1, 'a'), (2, 'b')",
+        "show work_mem",
+        "explain select * from pts",
+        "explain analyze select count(*) from pts",
+        "select pg_sleep(0), pg_size_pretty(pg_relation_size('pts')), txid_current_if_assigned()",
+    )
+    for sql in reads:
+        ok(pg.call("db.query", {"connection": "pg", "sql": sql}))
+    ok(pg.call("db.add_layer", {"connection": "pg", "table": "pts", "filter": "st_x(g) > 78.05"}))
+    ok(pg.call("db.execute", {"connection": "pg", "sql": "drop function plus_one(int)"}))
 
 
 def test_pg_layer_password_is_flagged_or_left_to_the_auth_config(
