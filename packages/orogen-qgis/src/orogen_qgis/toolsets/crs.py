@@ -10,7 +10,7 @@ from typing import Any
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.describe import CrsInfo, crs_info
-from orogen_qgis.refs import read_rectangle
+from orogen_qgis.refs import CrsRef, LayerRef, read_rectangle
 from orogen_qgis.toolsets.project import parse_crs
 
 #: Most points transformed in one call.
@@ -87,7 +87,7 @@ class CrsToolset(Toolset):
     description = "Describe CRSs, transform coordinates, and pick a metric (UTM) CRS for an area."
 
     @tool(read_only=True, idempotent=True)
-    def info(self, crs: str) -> ToolResult[CrsDetails]:
+    def info(self, crs: CrsRef) -> ToolResult[CrsDetails]:
         """Describe a CRS: kind, units, ellipsoid, area of use.
 
         Args:
@@ -124,7 +124,7 @@ class CrsToolset(Toolset):
 
     @tool(read_only=True, idempotent=True)
     def transform(
-        self, points: list[list[float]], from_crs: str, to_crs: str
+        self, points: list[list[float]], from_crs: CrsRef, to_crs: str
     ) -> ToolResult[TransformResult]:
         """Transform coordinates between CRSs.
 
@@ -206,7 +206,7 @@ class CrsToolset(Toolset):
         *,
         point: list[float] | None = None,
         extent: dict[str, Any] | None = None,
-        layer: str | None = None,
+        layer: LayerRef | None = None,
     ) -> ToolResult[ProjectedSuggestion]:
         """Suggest a metric CRS (usually UTM) for an area, for distances, areas and terrain.
 
@@ -269,7 +269,7 @@ def _finite(value: Any) -> bool:
 
 
 def _lonlat_box(
-    point: list[float] | None, extent: dict[str, Any] | None, layer: str | None
+    point: list[float] | None, extent: dict[str, Any] | None, layer: LayerRef | None
 ) -> tuple[float, float, float, float]:
     from qgis.core import (
         QgsCoordinateReferenceSystem,

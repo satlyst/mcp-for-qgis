@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from orogen_protocol.errors import ToolError
+from orogen_protocol.schema import ref_kinds
 from orogen_protocol.tooling import (
     BoundTool,
     CallContext,
@@ -80,6 +81,8 @@ class ToolsetInfo:
 
 #: ``(spec, arguments, call_next) -> wire result``; see :meth:`ToolRegistry.add_middleware`.
 Middleware = Callable[[ToolSpec, dict[str, Any], Callable[[], dict[str, Any]]], dict[str, Any]]
+#: Checks one reference argument: ``(kind, value)``; raises ToolError for a bad one.
+RefChecker = Callable[[str, Any], None]
 
 
 class ToolRegistry:
@@ -91,6 +94,30 @@ class ToolRegistry:
         self._filter = name_filter or NameFilter()
         self._listeners: list[Callable[[], None]] = []
         self._middleware: list[Middleware] = []
+        self._ref_checker: RefChecker | None = None
+        self._refs: dict[str, dict[str, str]] = {}
+
+    def set_ref_checker(self, checker: RefChecker | None) -> None:
+        """Check reference arguments before any tool runs.
+
+        ``checker(kind, value)`` is called for every argument whose parameter is typed as a
+        reference (:class:`~orogen_protocol.schema.Ref`), once per item of a list, and raises
+        :class:`ToolError` for one it cannot find. A bad layer or CRS then gets the same
+        answer from every tool, whatever else the tool would have checked first.
+        """
+        self._ref_checker = checker
+
+    def _check_refs(self, bt: BoundTool, args: dict[str, Any]) -> None:
+        name = bt.spec.qualified_name
+        kinds = self._refs.get(name)
+        if kinds is None:
+            kinds = self._refs[name] = ref_kinds(bt.func)
+        assert self._ref_checker is not None
+        for param, kind in kinds.items():
+            value = args.get(param)
+            for item in value if isinstance(value, list) else [value]:
+                if item is not None:
+                    self._ref_checker(kind, item)
 
     # ------------------------------------------------------------------ registration
 
@@ -116,6 +143,7 @@ class ToolRegistry:
     def _remove_tools(self, toolset: str) -> None:
         for qn in [qn for qn, bt in self._tools.items() if bt.spec.toolset == toolset]:
             del self._tools[qn]
+            self._refs.pop(qn, None)
 
     def on_change(self, listener: Callable[[], None]) -> None:
         """Call ``listener`` whenever toolsets are added or removed."""
@@ -221,6 +249,12 @@ class ToolRegistry:
                     details={"problems": problems},
                 )
             )
+
+        if self._ref_checker is not None:
+            try:
+                self._check_refs(bt, args)
+            except ToolError as exc:
+                return _error_result(exc)
 
         kwargs = dict(args)
         if bt.context_param is not None:

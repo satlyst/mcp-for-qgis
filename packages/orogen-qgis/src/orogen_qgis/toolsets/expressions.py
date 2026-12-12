@@ -19,6 +19,7 @@ from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis.attributes import MAX_SCAN, prepared_request, vector_layer
 from orogen_qgis.compat import no_geometry_flag
 from orogen_qgis.exprs import AreaUnits, DistanceUnits, Prepared, is_number, kind_of, plain, prepare
+from orogen_qgis.refs import LayerRef
 from orogen_qgis.toolsets.layers import resolve_layer
 
 #: Most features evaluate returns values for.
@@ -125,7 +126,7 @@ class ExpressionsToolset(Toolset):
     def evaluate(
         self,
         expression: str,
-        layer: str | None = None,
+        layer: LayerRef | None = None,
         *,
         filter: str | None = None,
         fids: list[int] | None = None,
@@ -197,7 +198,7 @@ class ExpressionsToolset(Toolset):
     @tool(read_only=True, idempotent=True)
     def aggregate(
         self,
-        layer: str,
+        layer: LayerRef,
         expression: str,
         *,
         aggregates: list[Aggregate] | None = None,

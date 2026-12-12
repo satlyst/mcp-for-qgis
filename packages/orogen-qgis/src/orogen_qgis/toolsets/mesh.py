@@ -17,6 +17,7 @@ from orogen_qgis.layerkinds import (
     set_static_datasets,
     step_at,
 )
+from orogen_qgis.refs import CrsRef, LayerRef
 from orogen_qgis.toolsets.layers import resolve_layer
 
 #: Most point x time-step values one call returns.
@@ -65,7 +66,7 @@ class MeshShown:
     maximum: float | None
 
 
-def _mesh(layer: str) -> Any:
+def _mesh(layer: LayerRef) -> Any:
     from orogen_qgis.describe import layer_kind
 
     lyr = resolve_layer(layer)
@@ -86,11 +87,11 @@ class MeshToolset(Toolset):
     @tool(read_only=True, idempotent=True)
     def sample(
         self,
-        layer: str,
+        layer: LayerRef,
         dataset: str,
         points: list[list[float]],
         *,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         time: float | str | None = None,
         all_times: bool = False,
     ) -> ToolResult[MeshSample]:
@@ -193,7 +194,7 @@ class MeshToolset(Toolset):
     @tool(destructive=False, idempotent=True)
     def show(
         self,
-        layer: str,
+        layer: LayerRef,
         dataset: str,
         *,
         time: float | str | None = None,

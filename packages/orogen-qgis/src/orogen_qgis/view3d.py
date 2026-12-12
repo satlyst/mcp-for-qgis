@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from orogen_protocol import ToolError
+from orogen_qgis.refs import transform_box
 from orogen_qgis.scene3d import FOV_DEG
 
 #: Memory layers are written here as GeoPackages so the child can open them.
@@ -74,12 +75,7 @@ def camera_distance(extent: Any, width: int, height: int) -> float:
 
 def mean_elevation(dem: Any, extent: Any, crs: Any) -> float:
     """Mean DEM value over ``extent`` (in ``crs``), from a sample."""
-    from qgis.core import QgsCoordinateTransform, QgsProject
-
-    rect = extent
-    if dem.crs() != crs:
-        tr = QgsCoordinateTransform(crs, dem.crs(), QgsProject.instance())
-        rect = tr.transformBoundingBox(extent)
+    rect = transform_box(extent, crs, dem.crs(), what="view extent")
     rect = rect.intersect(dem.extent())
     if rect.isEmpty():
         raise ToolError(f"The DEM '{dem.name()}' does not cover the extent.",

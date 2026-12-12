@@ -24,6 +24,7 @@ from orogen_qgis.describe import LayerInfo, describe_layer, layer_kind, redact
 from orogen_qgis.export import ExportResult, export_layer
 from orogen_qgis.new_layer import FieldSpec, GeometryKind, create_layer
 from orogen_qgis.paths import existing_file, is_remote
+from orogen_qgis.refs import CrsRef, FieldRef, FileOut, LayerRef
 from orogen_qgis.web import (
     check_oapif_complete,
     check_wfs_complete,
@@ -92,7 +93,7 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         return out
 
     @tool(read_only=True, idempotent=True)
-    def info(self, layer: str) -> ToolResult[LayerInfo]:
+    def info(self, layer: LayerRef) -> ToolResult[LayerInfo]:
         """Describe a layer: CRS and units, extent, fields and feature count, or raster bands.
 
         Raster bands include data type, no-data, and GDAL scale/offset.
@@ -105,10 +106,10 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
     @tool(read_only=True, idempotent=True)
     def features(
         self,
-        layer: str,
+        layer: LayerRef,
         *,
         filter: str | None = None,
-        fields: list[str] | None = None,
+        fields: list[FieldRef] | None = None,
         limit: int = 50,
         offset: int = 0,
         order_by: str | None = None,
@@ -143,8 +144,8 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
     @tool(read_only=True, idempotent=True)
     def field_stats(
         self,
-        layer: str,
-        field: str,
+        layer: LayerRef,
+        field: FieldRef,
         *,
         filter: str | None = None,
     ) -> ToolResult[FieldStats]:
@@ -166,7 +167,7 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         provider: str | None = None,
         *,
         sublayer: str | None = None,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         x_field: str | None = None,
         y_field: str | None = None,
         wkt_field: str | None = None,
@@ -318,7 +319,7 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         *,
         layer: str | None = None,
         name: str | None = None,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         image_format: str | None = None,
         page_size: int | None = None,
         max_features: int | None = None,
@@ -422,7 +423,7 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         uid: str | None = None,
         geometry: str | None = None,
         geometry_type: str | None = None,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
     ) -> ToolResult[LayerInfo]:
         """Add a virtual layer: a live SQL view (SQLite/SpatiaLite) over project layers.
 
@@ -535,12 +536,12 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
     @tool(destructive=False)
     def export(
         self,
-        layer: str,
-        path: str,
+        layer: LayerRef,
+        path: FileOut,
         *,
-        crs: str | None = None,
+        crs: CrsRef | None = None,
         filter: str | None = None,
-        fields: list[str] | None = None,
+        fields: list[FieldRef] | None = None,
         layer_name: str | None = None,
         cog: bool = False,
         overwrite: bool = False,
@@ -579,9 +580,9 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         name: str,
         geometry: GeometryKind,
         *,
-        crs: str = "EPSG:4326",
+        crs: CrsRef = "EPSG:4326",
         fields: list[FieldSpec] | None = None,
-        path: str | None = None,
+        path: FileOut | None = None,
         z: bool = False,
         overwrite: bool = False,
     ) -> ToolResult[LayerInfo]:
@@ -612,7 +613,7 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         return result
 
     @tool(destructive=True, idempotent=True)
-    def remove(self, layer: str, *, discard_edits: bool = False) -> dict[str, str]:
+    def remove(self, layer: LayerRef, *, discard_edits: bool = False) -> dict[str, str]:
         """Remove a layer from the project. The data source on disk is not touched.
 
         Args:
@@ -634,7 +635,7 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         return {"removed_id": layer_id, "removed_name": layer_name}
 
     @tool(destructive=False, idempotent=True)
-    def rename(self, layer: str, name: str) -> dict[str, str]:
+    def rename(self, layer: LayerRef, name: str) -> dict[str, str]:
         """Rename a layer: the name shown in legends and used to refer to it.
 
         Args:
