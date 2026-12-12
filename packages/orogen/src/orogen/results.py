@@ -29,7 +29,7 @@ def render_text(result: dict[str, Any]) -> str:
             lines.append(f"Hint: {err['hint']}")
         details = err.get("details")
         if details:
-            lines.append("Details: " + _dump(details, MAX_TEXT_CHARS // 4))
+            lines.append("Details: " + _dump(details, MAX_TEXT_CHARS // 4)[0])
         return "\n".join(lines + activity)
 
     parts: list[str] = list(activity)
@@ -42,17 +42,25 @@ def render_text(result: dict[str, Any]) -> str:
             f"- [{w.get('severity', 'warning')}] {w.get('code')}: {w.get('message')}"
             for w in warnings
         )
+    data = result.get("data")
+    shown, cut = _dump(data, MAX_TEXT_CHARS)
     if result.get("complete") is False:
         parts.append("NOTE: this result is PARTIAL (complete=false); do not treat it as the whole.")
+    if cut and data is not None:
+        # said before the data, where it is read, not after 24,000 characters of it
+        parts.append(
+            f"NOTE: the data below is CUT after {MAX_TEXT_CHARS:,} of {MAX_TEXT_CHARS + cut:,} "
+            "characters, so it is not the whole result and may end mid-value. Ask for less "
+            "(a filter, fewer fields, a smaller limit) rather than reasoning from the cut text."
+        )
     if result.get("text"):
         parts.append(str(result["text"]))
     change = result.get("change")
     if isinstance(change, dict) and change.get("id"):
         how = "revert with changes_revert" if change.get("revertable") else "not revertable"
         parts.append(f"CHANGE {change['id']} ({how}): " + "; ".join(change.get("changes") or []))
-    data = result.get("data")
     if data is not None or not parts:
-        parts.append(_dump(data, MAX_TEXT_CHARS))
+        parts.append(shown)
     return "\n".join(parts)
 
 
@@ -67,12 +75,13 @@ def _activity(result: dict[str, Any]) -> list[str]:
     ]
 
 
-def _dump(value: Any, limit: int) -> str:
-    text = json.dumps(value, indent=1, ensure_ascii=False, default=str)
-    if len(text) > limit:
-        cut = len(text) - limit
-        text = text[:limit] + f"\n... [truncated {cut} characters; ask for less data]"
-    return text
+def _dump(value: Any, limit: int) -> tuple[str, int]:
+    """Compact JSON (no indentation: it cost a third of the tokens) and how much was cut."""
+    text = json.dumps(value, ensure_ascii=False, default=str)
+    cut = max(0, len(text) - limit)
+    if cut:
+        text = text[:limit] + f"\n... [cut {cut:,} characters; ask for less data]"
+    return text, cut
 
 
 def to_call_result(result: dict[str, Any], *, structured: bool = True) -> types.CallToolResult:

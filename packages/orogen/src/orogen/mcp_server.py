@@ -57,101 +57,47 @@ DEFAULT_DIRECT = (
 )
 
 INSTRUCTIONS = """\
-Orogen drives QGIS for real GIS work: loading data, analysis, checking results, maps.
-
-How to work:
-0. For a whole job (watershed, map layout, preparing data) read the workflow guide first:
-   list_skills, then get_skill(name).
-1. Find tools with search_tools (keywords) or list_toolsets; then describe_tools to read the
-   exact schema before calling a tool you have not used yet in this session.
-2. Run tools with call_tool (or directly, if the tool is listed).
-3. Read WARNINGS at the top of every result before using it. Severity "critical" means the
-   result is probably wrong (e.g. degrees used as metres) - fix the cause, do not report it.
-4. Results state units (CRS units, raster scale/offset). Never assume metres.
-5. Paths must be absolute. Tools refuse to overwrite files or drop unsaved work unless told to.
-6. For analysis use QGIS Processing: processing_search -> processing_describe (shows enum
-   options, units, defaults) -> processing_run. Pass layers by name and enum options by label.
-   Every output comes back measured (feature counts, raster statistics); check it.
-7. Long runs continue in a background QGIS worker: if processing_run returns a job handle,
-   call jobs_status(job_id, wait=60) until it finishes (or jobs_cancel). Outputs appear only
-   when a job succeeds.
-8. Look at your results: map_render returns an image of the layers (current state, no stale
-   canvas). Check shapes and alignment by eye before reporting a map-based conclusion.
-   Style with style.vector / style.raster / style.labels; results list the legend classes.
-9. Read data, do not guess it: layers_features (filtered, paged attributes), layers_field_stats,
-   raster_sample (values at points), crs_transform and crs_suggest_projected (pick a metric
-   CRS before measuring). Coordinates in EPSG:4326 are [longitude, latitude].
-   Expressions: expressions_evaluate tests one (errors, NULLs, quoted field names);
-   expressions_aggregate gives totals per group ($area summed by district, in km2) - no
-   helper fields needed. Areas/lengths are ellipsoidal; results state units and ellipsoid.
-   fields_calculate writes a field (checked and read back; overwrite=true to replace,
-   virtual=true for a live field), fields_add/rename/delete change fields, fields_join joins
-   a table by key (heed key_format / duplicate_keys), fields_spatial_join joins by location.
-10. Data in and out: layers_add opens files (CSV with coordinates, GeoPackage/KML/NetCDF
-   sublayers by name; meshes with their result files; LAS/LAZ/COPC point clouds, which it
-   indexes and summarises - Z range, classes), layers_add_virtual makes a live SQL view over
-   project layers (it does not reproject: ST_Transform when CRSs differ), mesh_sample reads
-   mesh values at points and times, mesh_show picks what a mesh map draws.
-   layers.add_web adds XYZ/WMS/WMTS/WFS/OGC API Features/ArcGIS layers (WFS and OGC API
-   are checked for completeness) and WCS/ArcGIS map/vector-tile layers for display only;
-   for values from a WCS or ImageServer use web_download_coverage (native grid, nodata and
-   units checked). layers.export writes vectors and GeoTIFF/COG.
-   Satellite scenes: stac_search (pick a date that covers the AOI) then stac_load with the
-   item ids - it returns physical values (reflectance 0-1, kelvin) and masks cloud.
-11. Maps for people: layout_create_map builds a whole page (title, map, legend, scale bar,
-   north arrow, credits) in one call - the frame takes the extent's shape, the scale bar avoids
-   the data, raster legends get rounded values with units (legend_units={"dem": "m"});
-   layout_export writes PDF/PNG/SVG and returns a preview image - look at it before handing
-   the map over. One page per district/basin/site: layout_create_atlas (coverage layer, filter,
-   page_name; points need scale) then layout_export_atlas (.pdf = one file, folder = one file
-   per page). Named extents: bookmarks_add, then pass the name as extent anywhere. Named
-   layer sets with their styles: themes_create, then theme= in map_render or
-   layout_create_map. A 3D look at relief: map_render_3d(dem=..., azimuth = direction the
-   view looks toward, pitch, vertical_scale).
-12. Hydrology: use the orogen:hydro_* algorithms (processing_search "watershed", "strahler",
-   "HAND"). orogen:hydro_basin_analysis does DEM -> catchment, streams with Strahler order,
-   longest flow path and morphometry in one run; the D8 raster from orogen:hydro_flow feeds
-   every other step. Extend the DEM past the divides. Snap outlets with SNAP_MODE
-   expected_area (known gauge area) or nearest_stream near confluences, and heed
-   outlet_near_confluence and catchment_contaminated warnings. Thresholds are in km².
-13. Databases (PostGIS, GeoPackage, SpatiaLite, SQL Server, Oracle, HANA): db_connect (prefer a
-   service, saved connection or ~/.pgpass over a password), db_tables / db_describe
-   (check_geometry before measuring), db_query for reads (enforced read-only, paged), db_execute
-   for changes (one transaction; dry_run first), db_add_layer to map a table or query,
-   db_import_layer to write a layer into a table. Measure geographic geometries with
-   ::geography or ST_Transform to a projected CRS.
-14. Editing data: layers_create makes an empty layer (memory or GeoPackage);
-   features_add / features_update / features_delete write features (WKT or GeoJSON, CRS
-   stated; values and geometries are checked and read back; dry_run first for bulk changes;
-   each call is one undo step). edits_status / edits_commit / edits_rollback / edits_undo
-   manage edit sessions. Every change a tool makes is logged: changes_list shows what each
-   call changed, changes_revert undoes one (it refuses if later edits conflict).
-   Refusals with codes tool_blocked, read_only_mode, approval_required, not_approved,
-   network_disabled, protected_layer or path_not_allowed come from the user's safety policy
-   (safety_status shows it): tell the user; never work around them.
-15. If tools fail in ways that look environmental (missing algorithms, import errors, remote
-   reads failing), call system.diagnose (network=true for remote reads) and report its fixes.
+Orogen drives QGIS for real GIS work: data, analysis, checked results, maps.
+1. Whole job (watershed, map layout, preparing data)? list_skills, then get_skill(name).
+   get_skill("tool-guide") says which tool fits what.
+2. Find tools: search_tools or list_toolsets. describe_tools before a tool's first use.
+   Run with call_tool (or directly if listed).
+3. Read WARNINGS at the top of every result. "critical" means the result is probably wrong
+   (degrees used as metres): fix the cause, do not report it. PARTIAL / CUT = not the whole.
+4. Never assume metres: results state units, CRS and ellipsoid. EPSG:4326 is [longitude,
+   latitude]. Pick a metric CRS (crs_suggest_projected) before measuring.
+5. Paths are absolute. Tools refuse to overwrite files or drop unsaved work unless told to.
+6. Analysis: processing_search -> processing_describe -> processing_run (layers by name,
+   options by label). If it returns a job: jobs_status(job_id, wait=60) until done. Check
+   the measured outputs.
+7. Read data, do not guess: layers_features, layers_field_stats, raster_sample,
+   expressions_aggregate. Look at results with map_render before a map-based conclusion.
+8. Changes are logged: changes_list, changes_revert. Safety refusals (tool_blocked,
+   read_only_mode, approval_required, not_approved, protected_layer): tell the user; never
+   work around them.
+9. Environment failures (missing algorithms, remote reads): system_diagnose.
 """
 
 #: Added to the instructions when Orogen works in the user's QGIS Desktop (ADR-0027).
-DESKTOP_INSTRUCTIONS = """
-QGIS Desktop live mode: you work in the QGIS window the user is looking at, beside them.
-- Start with workspace_context: the project, layers in layer-tree order with visibility,
-  selection and unsaved edits, the active layer ("this layer"), and the map view. Call it again
-  when the user mentions something you do not know about.
-- Results may begin with USER ACTIVITY: the user changed QGIS since your last call (added a
-  layer, selected features, edited, moved the map). Take it into account before acting.
-- "These features" / "the selected ones" = selection_get. To act on them, pass the layer and
-  use selection_set / processing on selected features; do not guess fids.
-- See what the user sees: canvas_view (image with a labelled coordinate grid and the true
-  extent). Move the view with canvas_set_view; show what you mean with canvas_highlight; say
-  what you are doing in QGIS with workspace_notify (short).
-- When you need a place, area or features the user has in mind, ask them to show it:
-  ask_on_map(kind=point|rectangle|polygon|line|features, message=why). Do not guess
-  coordinates the user can click.
-- The user may need to approve a change in QGIS; not_approved or paused_by_user means stop
-  and ask in the chat. Never save the project or close layers unless asked.
+DESKTOP_INSTRUCTIONS = """\
+LIVE: you work in the QGIS Desktop window the user is looking at, beside them.
+- Start with workspace_context (layers, selection, unsaved edits, view).
+- USER ACTIVITY atop a result: the user changed QGIS since your last call.
+- "These / selected features" = selection_get. Their map = canvas_view. Point at things with
+  canvas_highlight. A place only the user knows: ask_on_map, never guess coordinates.
+- not_approved or paused_by_user: stop and ask in chat. Never save the project or remove
+  layers unless asked. See get_skill("work-in-qgis-desktop").
+
 """
+
+#: Clients show only about this much of the instructions (Claude Code: 2,000 characters).
+INSTRUCTIONS_LIMIT = 2000
+
+
+def instructions(desktop: bool) -> str:
+    """The server instructions: the live-mode part first, where it is sure to be read."""
+    return (DESKTOP_INSTRUCTIONS if desktop else "") + INSTRUCTIONS
+
 
 #: Also listed directly when attached to QGIS Desktop.
 DESKTOP_DIRECT = ("workspace.context", "canvas.view", "selection.get", "ask.on_map")
@@ -423,7 +369,7 @@ def build_server(
         version=__version__,
         title="Orogen for QGIS",
         description="Lets AI agents do real GIS work in QGIS.",
-        instructions=INSTRUCTIONS + (DESKTOP_INSTRUCTIONS if app.host.kind == "desktop" else ""),
+        instructions=instructions(app.host.kind == "desktop"),
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
         on_list_resources=on_list_resources,
