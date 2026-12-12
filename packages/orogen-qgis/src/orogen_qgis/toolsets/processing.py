@@ -163,6 +163,8 @@ class RunPlan:
         ellipsoid: Project ellipsoid used for ellipsoidal measures, or ``None``.
         portable: False if an input exists only in this process (a memory layer).
         reason: Why the plan is not portable.
+        token: Names this plan to ``processing.finish`` once a background run has written
+            its outputs.
     """
 
     algorithm: str
@@ -173,6 +175,28 @@ class RunPlan:
     ellipsoid: str | None
     portable: bool = True
     reason: str | None = None
+    token: str | None = None
+
+
+@dataclass
+class FinishedPlan:
+    """The files of a finished background run that were logged.
+
+    Args:
+        files: Output files now in the changes log.
+        job_id: The job that wrote them.
+    """
+
+    files: list[str]
+    job_id: str | None = None
+
+
+def _remember_plan(planned: list[PlannedOutput]) -> str | None:
+    from orogen_qgis import journal
+
+    # temporary outputs are in the job's folder, which the changes log knows by its name
+    files = [(o.final, os.path.exists(o.final)) for o in planned if o.final and not o.temporary]
+    return journal.remember_plan(files) if files else None
 
 
 def _plain(text: str) -> str:
@@ -362,8 +386,37 @@ labels, refuses to overwrite files, warns about unit mistakes and measures every
             ellipsoid=None if ellipsoid in ("", "NONE") else ellipsoid,
             portable=not reasons,
             reason="; ".join(reasons) or None,
+            token=_remember_plan(planned),
         )
         return result
+
+    @tool(destructive=False)
+    def finish(self, token: str, *, job_id: str | None = None) -> ToolResult[FinishedPlan]:
+        """Log the files a background run wrote (called by Orogen itself after a job).
+
+        A job runs in a worker QGIS, so this QGIS's changes log does not see its files. Orogen
+        calls this once the outputs are in place; the files then appear in ``changes.list``
+        like those of any other tool (an output added to the project as a layer is logged
+        with that layer instead). Only the files of a plan made by ``processing.plan`` in
+        this session can be logged, and each plan once.
+
+        Args:
+            token: The plan's ``token``.
+            job_id: The job that ran the plan (kept in the log).
+        """
+        from orogen_qgis import journal
+
+        files = journal.take_plan(token)
+        if files is None:
+            raise ToolError(
+                "No plan with this token is waiting to be logged.",
+                code="not_found",
+                hint="Nothing to do: Orogen calls this itself after a job.",
+            )
+        written = [(path, existed) for path, existed in files if os.path.exists(path)]
+        for path, existed in written:
+            journal.note_file(path, existed=existed)
+        return ToolResult(data=FinishedPlan([path for path, _ in written], job_id))
 
     @tool(destructive=False)
     def run(

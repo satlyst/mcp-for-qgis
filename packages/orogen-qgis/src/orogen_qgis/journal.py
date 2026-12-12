@@ -34,6 +34,7 @@ import datetime as dt
 import logging
 import os
 import re
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -1109,8 +1110,9 @@ def _job_outputs(changes: list[Change], project: Any, noted: list[FileWrite]) ->
     """Files of added layers that a background Processing job wrote.
 
     The job ran in a worker QGIS, whose own journal is not this one; its outputs reach the
-    project through ``layers.add``. A file in a job's output folder was made by that job, so
-    it is logged as created by the call that added it (``delete_files`` can then remove it).
+    project through ``layers.add``. A file in a job's output folder, or one a plan of this
+    session named as its output, was made by that job, so it is logged as written by the
+    call that added it (``delete_files`` can then remove one it created).
     """
     from qgis.core import QgsProviderRegistry
 
@@ -1123,12 +1125,44 @@ def _job_outputs(changes: list[Change], project: Any, noted: list[FileWrite]) ->
         parts = QgsProviderRegistry.instance().decodeUri(layer.providerType(), layer.source())
         path = str(parts.get("path") or layer.source().split("|")[0])
         real = os.path.realpath(path)
-        if os.path.isfile(path) and real not in known and _JOB_FOLDER.search(
-            path.replace(os.sep, "/")
-        ):  # fmt: skip
+        if not os.path.isfile(path) or real in known:
+            continue
+        existed = _take_planned_file(real)
+        if existed is not None or _JOB_FOLDER.search(path.replace(os.sep, "/")):
             known.add(real)
-            out.append(FileWrite(path, created=True))
+            out.append(FileWrite(path, created=not existed))
     return out
+
+
+#: Output files of recent Processing plans, by plan token: (path, existed when planned). A
+#: background run writes them in a worker QGIS; they are logged here when the output is added
+#: as a layer, or by ``processing.finish`` when it is not.
+_PLANNED: dict[str, list[tuple[str, bool]]] = {}
+PLANS_KEPT = 500
+
+
+def remember_plan(files: list[tuple[str, bool]]) -> str:
+    """Keep the output files of a plan; returns the token that names them."""
+    token = uuid.uuid4().hex
+    _PLANNED[token] = list(files)
+    for old in list(_PLANNED)[:-PLANS_KEPT]:
+        del _PLANNED[old]
+    return token
+
+
+def take_plan(token: str) -> list[tuple[str, bool]] | None:
+    """The files of a plan that are not logged yet (once); None for an unknown token."""
+    return _PLANNED.pop(token, None)
+
+
+def _take_planned_file(real: str) -> bool | None:
+    """Whether a planned output file existed before its run; None if no plan names it."""
+    for files in _PLANNED.values():
+        for item in files:
+            if os.path.realpath(item[0]) == real:
+                files.remove(item)
+                return item[1]
+    return None
 
 
 def _ranks(state: ProjectState, ids: set[str]) -> dict[str, int]:
@@ -1185,7 +1219,7 @@ def data_conflicts(changes: list[Change], fids: FidMap) -> list[str]:
                                f"{feat[name]!r}, not {new!r}")  # fmt: skip
         for fid, (_old, new) in data.geoms.items():
             feat = now.get(now_id(fid))
-            if feat is not None and not feat.geometry().equals(new):
+            if feat is not None and not _same_geometry(feat.geometry(), new):
                 out.append(f"{data.layer_name}: geometry of feature {fid} changed since")
     return out
 
@@ -1727,6 +1761,13 @@ def _restore_settings(
         project.setTitle(title)
 
 
+def _same_geometry(a: Any, b: Any) -> bool:
+    """Geometry equality that counts two missing geometries as equal (QGIS does not)."""
+    if a.isNull() or b.isNull():
+        return bool(a.isNull() and b.isNull())
+    return bool(a.equals(b))
+
+
 # --------------------------------------------------------------------------- module state
 
 JOURNAL = Journal()
@@ -1744,4 +1785,13 @@ def note_file(path: Any, *, existed: bool) -> None:
     JOURNAL.note_file(str(path), existed=existed)
 
 
-__all__ = ["JOURNAL", "Journal", "capture", "diff", "middleware", "note_file"]
+__all__ = [
+    "JOURNAL",
+    "Journal",
+    "capture",
+    "diff",
+    "middleware",
+    "note_file",
+    "remember_plan",
+    "take_plan",
+]

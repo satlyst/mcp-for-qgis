@@ -47,3 +47,13 @@
 - MCP clients can't validate `call_tool` arguments themselves (they are `object`), so the
   server validates every call against the real schema (ADR-0005).
 - `search_tools` quality matters: keyword plus tag matching first; better ranking later if needed.
+
+## Amendment 2026-12-12: `read_tool`
+
+A client's "always allow" on `call_tool` covered every tool, including the ones that delete.
+There are now two runners. `read_tool` (annotated read-only) runs only calls that change
+nothing: it refuses a tool that is not read-only, a read-only tool given `path` (it writes a
+file) and `processing.plan` (it stands for a run), with `not_read_only` and a pointer to
+`call_tool`. `call_tool` (annotated destructive) runs anything. A user can allow `read_tool`
+for good and keep being asked for `call_tool`. `describe_tools` says which one runs each tool
+(`run_with`). The server's own permission gate is unchanged and applies to both.

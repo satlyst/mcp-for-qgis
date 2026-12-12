@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
+from orogen_qgis.compat import enum_int
 from orogen_qgis.layerkinds import (
     ensure_triangular_mesh,
     find_group,
@@ -183,7 +184,7 @@ class MeshToolset(Toolset):
 
         result.data = MeshSample(
             layer=lyr.name(), dataset=md.name(),
-            location=MESH_LOCATIONS.get(int(md.dataType()), "?"),
+            location=MESH_LOCATIONS.get(enum_int(md.dataType()), "?"),
             type="scalar" if md.isScalar() else "vector",
             crs=lyr.crs().authid() if xform is None else str(crs), points=out,
         )  # fmt: skip

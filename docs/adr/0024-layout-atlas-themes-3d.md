@@ -58,3 +58,12 @@ Measured on QGIS 3.44, the obvious calls fail without warning:
 - 3D needs Xvfb on a headless server (`apt install xvfb`). CI installs it. Each 3D view costs a QGIS start in a child process, a few seconds.
 - Memory layers are copied to a temporary GeoPackage for a 3D view, and the copy is removed afterwards.
 - Pinned theme styles appear in each layer's style list as "theme: <name>". They are removed with the theme.
+
+## Amendment 2026-12-12: atlas scale bars without a project ellipsoid
+
+QGIS sizes a scale bar again on every atlas page. Without a project ellipsoid it does so from
+map units, and no fixed setting of the bar corrects that, because the error changes with
+latitude. `layout.create_atlas` therefore sets the project ellipsoid to the map CRS's own
+when the project has none and the map CRS does not keep distances, and says so
+(`project_ellipsoid_set`, warning). The change is in the changes log and reverts with the
+atlas. A project that already has an ellipsoid is left alone.

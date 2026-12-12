@@ -14,9 +14,12 @@ What limits it:
   deletes and renames follow the policy's allowed folders and protected sources; starting
   processes and loading native libraries (``ctypes``) are refused; network connections are
   refused when the policy turns the network off (TCP and UDP); starting threads and
-  replacing the policy are refused. Work done inside C++ is not seen by the hook: writes by
-  GDAL and QGIS providers, and Qt's own classes (``QFile``, ``QProcess``,
-  ``QNetworkAccessManager``).
+  replacing the policy are refused. Qt's own classes do their work in C++, where the hook
+  does not see it, so their Python entry points are guarded the same way while the code runs
+  (:mod:`orogen_qgis.qtguard`: ``QFile``, ``QSaveFile``, ``QDir``, ``QProcess``, image
+  ``save``, ``QNetworkAccessManager``, sockets). Still not seen: files written by GDAL and by
+  QGIS classes themselves (``QgsVectorFileWriter``, ``QgsFileDownloader``, a provider's own
+  network requests).
 * **Journal**: the call runs inside the change journal like any tool, so its project and layer
   changes are logged and revertable, and undone if the code raises. The code itself is kept in
   the changes log.
@@ -42,7 +45,7 @@ from pathlib import Path
 from typing import Any
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
-from orogen_qgis import policy
+from orogen_qgis import policy, qtguard
 
 #: Characters of stdout / stderr / result returned.
 MAX_OUTPUT = 20_000
@@ -363,7 +366,9 @@ def _guarded() -> Any:
     _guard.active = True
     policy.freeze(True)
     try:
-        yield
+        with qtguard.guarded(lambda: getattr(_guard, "active", False), _check,
+                             lambda: policy.current().network):  # fmt: skip
+            yield
     finally:
         policy.freeze(False)
         _guard.active = False

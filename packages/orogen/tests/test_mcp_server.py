@@ -34,6 +34,7 @@ async def test_progressive_listing(app: OrogenApp) -> None:
             "list_toolsets",
             "search_tools",
             "describe_tools",
+            "read_tool",
             "call_tool",
             "list_skills",
             "get_skill",
@@ -82,6 +83,32 @@ async def test_meta_tools(app: OrogenApp) -> None:
         assert bad_ts.is_error and "Toolsets: batch, demo, layers" in text_of(bad_ts)
         empty = await client.call_tool("describe_tools", {})
         assert empty.is_error
+
+
+async def test_read_tool_runs_only_calls_that_read(app: OrogenApp) -> None:
+    """Audit D6: a client's "always allow" on call_tool covered every tool."""
+    async with Client(build_server(app)) as client:
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        assert tools["read_tool"].annotations.read_only_hint is True
+        assert tools["call_tool"].annotations.destructive_hint is True
+        read = await client.call_tool("read_tool", {"name": "demo.info"})
+        assert read.structured_content["data"] == {"layer_count": 0}
+        for name, arguments in (
+            ("layers.add", {"source": "/a"}),  # changes the project
+            ("demo.erase", {"name": "x"}),  # destructive
+            ("demo.picture", {"path": "/tmp/p.png"}),  # a read-only tool told to write a file
+            ("processing.plan", {"algorithm": "native:buffer"}),  # stands for a run
+        ):
+            refused = await client.call_tool("read_tool", {"name": name, "arguments": arguments})
+            assert refused.is_error and "not_read_only" in text_of(refused), name
+            assert "call_tool" in text_of(refused)
+        listed = await client.call_tool("read_tool", {"name": "layers.list"})
+        assert listed.structured_content["data"] == ["dem"]  # nothing was added above
+        unknown = await client.call_tool("read_tool", {"name": "layers.ad"})
+        assert unknown.is_error and "Did you mean" in text_of(unknown)
+        described = await client.call_tool("describe_tools", {"names": ["demo.info", "layers.add"]})
+        how = {t["name"]: t["run_with"] for t in described.structured_content["data"]["tools"]}
+        assert how == {"demo.info": "read_tool", "layers.add": "call_tool"}
 
 
 async def test_call_tool_paths(app: OrogenApp) -> None:
@@ -142,13 +169,14 @@ async def test_host_unavailable_is_explained() -> None:
     try:
         async with Client(build_server(broken)) as client:
             tools = (await client.list_tools()).tools
-            assert [t.name for t in tools][:4] == [
-                "list_toolsets", "search_tools", "describe_tools", "call_tool",
+            assert [t.name for t in tools][:5] == [
+                "list_toolsets", "search_tools", "describe_tools", "read_tool", "call_tool",
             ]  # fmt: skip
             listed = await client.call_tool("list_toolsets", {})
             assert listed.is_error and "orogen doctor" in text_of(listed)
-            called = await client.call_tool("call_tool", {"name": "demo.info"})
-            assert called.is_error and "host_unavailable" in text_of(called)
+            for runner in ("call_tool", "read_tool"):
+                called = await client.call_tool(runner, {"name": "demo.info"})
+                assert called.is_error and "host_unavailable" in text_of(called)
     finally:
         await broken.close()
 

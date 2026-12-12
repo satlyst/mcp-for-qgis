@@ -113,6 +113,36 @@ async def test_stdio_session_with_real_qgis(qgis_python: str, tmp_path: Path) ->
         layers = await client.call_tool("layers_list", {})
         assert "reprojected" in [x["name"] for x in layers.structured_content["data"]]
 
+        # audit 2026-12-12: files a job wrote to a path given by the caller were not in the
+        # changes log. Added as a layer: one entry holds the layer and its file.
+        change = done.structured_content["change"]
+        assert change["changes"] == ["reprojected: layer added", f"created {out}"]
+        # Not added: the file is logged on its own, and delete_files removes it.
+        alone = tmp_path / "alone.gpkg"
+        quiet = await client.call_tool(
+            "processing_run",
+            {
+                "algorithm": "native:reprojectlayer",
+                "parameters": {"INPUT": "wells", "TARGET_CRS": "EPSG:32644",
+                               "OUTPUT": str(alone)},
+                "add_to_project": False,
+                "wait": 120,
+            },
+        )  # fmt: skip
+        assert quiet.is_error is False, text_of(quiet)
+        assert quiet.structured_content["change"]["changes"] == [f"created {alone}"]
+        log = await client.call_tool("changes_list", {"limit": 1})
+        entry = log.structured_content["data"]["changes"][0]
+        assert entry["id"] == quiet.structured_content["change"]["id"]
+        assert entry["files"] == [{"path": str(alone), "created": True}]
+        undone = await client.call_tool(
+            "call_tool",
+            {"name": "changes.revert", "arguments": {"change_id": entry["id"],
+                                                     "delete_files": True}},
+        )  # fmt: skip
+        assert undone.is_error is False, text_of(undone)
+        assert not alone.exists() and out.exists()
+
 
 async def test_http_session_with_real_qgis(qgis_python: str, tmp_path: Path) -> None:
     """`orogen serve --transport http`: token, real tools with output schemas, resources."""

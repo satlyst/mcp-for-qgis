@@ -26,6 +26,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -518,9 +519,37 @@ class JobManager:
             warnings += added
             if change is not None:
                 result["change"] = change
+        # after the layers: a file added as a layer is logged with that layer
+        logged = await self._log_files(job, warnings)
+        if logged is not None:
+            result["change"] = _merge_changes(result.get("change"), logged)
         result["data"] = data
         result["warnings"] = _dedupe([*job.plan_warnings, *warnings])
         self._finish(job, "succeeded", result)
+
+    async def _log_files(self, job: Job, warnings: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Put the files the worker wrote into the interactive host's changes log.
+
+        The worker's own log is not the user's. Without this a run to an explicit path left
+        no trace there, and nothing to revert (audit 2026-12-12).
+        """
+        token = job.plan.get("token")
+        if not token:
+            return None
+        noted = await self.host_call("processing.finish", {"token": token, "job_id": job.id})
+        if noted.get("is_error"):
+            message = (noted.get("error") or {}).get("message", "unknown error")
+            warnings.append(
+                _warning(
+                    "outputs_not_logged",
+                    f"The output files were written but could not be added to the changes "
+                    f"log: {message}",
+                    "warning",
+                )
+            )
+            return None
+        change = noted.get("change")
+        return change if isinstance(change, dict) else None
 
     async def _add_layers(
         self, job: Job, data: dict[str, Any]
@@ -608,6 +637,25 @@ def _cancelled(job: Job) -> dict[str, Any]:
         f"Job {job.id} ({job.algorithm}) was cancelled.",
         "Nothing was written to the output paths and nothing was added to the project.",
     )
+
+
+def _merge_changes(first: dict[str, Any] | None, second: dict[str, Any]) -> dict[str, Any]:
+    """One change summary for two log entries: the first one's id, every line of both."""
+    if first is None:
+        return second
+    lines = [str(line) for line in first.get("changes") or []]
+    if not any(_ENTRY_LINE.match(line) for line in lines):  # one entry: say which
+        lines = [f"{first['id']}: {line}" for line in lines]
+    lines += [f"{second['id']}: {line}" for line in second.get("changes") or []]
+    return {
+        "id": str(first["id"]),
+        "changes": lines,
+        "revertable": bool(first.get("revertable")) and bool(second.get("revertable")),
+    }
+
+
+#: A line of a summary that already covers several log entries ("c12: ...").
+_ENTRY_LINE = re.compile(r"^c\d+: ")
 
 
 def _commit(plan: dict[str, Any], *, overwrite: bool) -> tuple[dict[str, str], list[str]]:

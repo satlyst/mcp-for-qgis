@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from orogen_protocol import Severity, ToolError, ToolResult
+from orogen_qgis.compat import enum_int
 
 #: ASPRS LAS 1.4 standard point classes (64-255 are user definable).
 ASPRS_CLASSES = {
@@ -135,7 +136,7 @@ def describe_mesh(layer: Any, result: ToolResult[Any]) -> MeshInfo:
             relative = True
         groups.append(MeshDatasetGroup(
             index=g, name=md.name(), type="scalar" if md.isScalar() else "vector",
-            location=MESH_LOCATIONS.get(int(md.dataType()), str(md.dataType())), steps=n,
+            location=MESH_LOCATIONS.get(enum_int(md.dataType()), str(md.dataType())), steps=n,
             first_time_h=_num(min(times)) if times else None,
             last_time_h=_num(max(times)) if times else None,
             minimum=_num(md.minimum()), maximum=_num(md.maximum()),
@@ -176,7 +177,7 @@ def describe_mesh(layer: Any, result: ToolResult[Any]) -> MeshInfo:
 def describe_point_cloud(layer: Any, result: ToolResult[Any]) -> PointCloudInfo:
     """Point cloud facts: index and statistics state, Z range and units, classes."""
     dp = layer.dataProvider()
-    state = {0: "not indexed", 1: "indexing", 2: "indexed"}.get(int(dp.indexingState()), "?")
+    state = {0: "not indexed", 1: "indexing", 2: "indexed"}.get(enum_int(dp.indexingState()), "?")
     info = PointCloudInfo(
         point_count=int(dp.pointCount()),
         attributes=[a.name() for a in layer.attributes().attributes()],
@@ -295,7 +296,7 @@ def wait_point_cloud(layer: Any, budget_s: float) -> None:
     idle_since: float | None = None
     while time.monotonic() < end:
         app.processEvents()
-        state = int(dp.indexingState())
+        state = enum_int(dp.indexingState())
         stats = layer.statisticsCalculationState().name.lower()
         if state == 0 or (state == 2 and stats == "calculated"):
             return

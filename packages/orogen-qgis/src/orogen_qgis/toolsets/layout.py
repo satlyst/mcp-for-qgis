@@ -1506,6 +1506,8 @@ def _add_scalebar(layout: Any, map_item: Any, crs: Any, result: ToolResult[Any],
     bar.setStyle("Single Box")
     bar.setLinkedMap(map_item)
     ground = _measure_map(map_item, crs)
+    if atlas and not ground.qgis_right:
+        ground = _give_project_ellipsoid(map_item, crs, ground, result)
     width_m = ground.width_m
     km = width_m >= 5000
     units = Qgis.DistanceUnit.Kilometers if km else Qgis.DistanceUnit.Meters
@@ -1533,6 +1535,37 @@ def _add_scalebar(layout: Any, map_item: Any, crs: Any, result: ToolResult[Any],
     bar.resizeToMinimumWidth()
     _scale_warnings(ground, crs, result, atlas=atlas)
     return bar
+
+
+def _give_project_ellipsoid(
+    map_item: Any, crs: Any, ground: Ground, result: ToolResult[Any]
+) -> Ground:
+    """Set the project ellipsoid so QGIS sizes an atlas scale bar on the ground.
+
+    Every atlas page has its own extent and QGIS sizes the bar again on each. Without a
+    project ellipsoid it does that from map units, which no fixed setting of the bar can
+    correct (the error changes with latitude). With one, QGIS measures each page itself.
+    """
+    from qgis.core import QgsProject
+
+    project = QgsProject.instance()
+    project.setEllipsoid(ground.ellipsoid)
+    again = _measure_map(map_item, crs)
+    if not again.qgis_right:  # QGIS does not know this ellipsoid: leave the project as it was
+        project.setEllipsoid("NONE")
+        return ground
+    result.warn(
+        "project_ellipsoid_set",
+        f"The project had no ellipsoid, so QGIS would have sized the scale bar from map units "
+        f"({ground.stretch:.2f} times the ground distance on the first page). The project "
+        f"ellipsoid is now {ground.ellipsoid} (the map CRS's own), and each page's scale bar "
+        "is measured on it. Measures in Orogen were already ellipsoidal; in QGIS itself, "
+        "measure tools and $area now use this ellipsoid too.",
+        Severity.WARNING,
+        ellipsoid=ground.ellipsoid,
+        stretch=round(ground.stretch, 4),
+    )
+    return again
 
 
 def _scale_warnings(ground: Ground, crs: Any, result: ToolResult[Any], *, atlas: bool) -> None:

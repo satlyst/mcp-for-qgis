@@ -514,16 +514,37 @@ def test_scale_bar_in_web_mercator_shows_ground_distance(registry: Any, project:
     assert bar_mm_per_km("utm") == pytest.approx(map_mm_per_km("utm"), rel=0.005)
 
 
-def test_atlas_scale_bar_that_cannot_be_right_is_critical(registry: Any, project: Any) -> None:
+def test_atlas_scale_bar_is_measured_on_the_ground_on_every_page(
+    registry: Any, project: Any
+) -> None:
+    """Audit: without a project ellipsoid every atlas page had a wrong scale bar."""
     ok(registry.call("project.set_crs", {"crs": "EPSG:4326"}))
-    memory("area", "Polygon", [(NORTH, {"name": "N"})], crs="EPSG:4326", fields=("name",))
+    south = "POLYGON((10 0, 11 0, 11 1, 10 1, 10 0))"
+    layer = memory("area", "Polygon", [(NORTH, {"name": "N"}), (south, {"name": "S"})],
+                   crs="EPSG:4326", fields=("name",))  # fmt: skip
     project.setEllipsoid("NONE")
-    res = ok(registry.call("layout.create_atlas", {"name": "bad", "coverage": "area"}))
-    warning = next(w for w in res["warnings"] if w["code"] == "scalebar_wrong")
-    assert warning["severity"] == "critical"
-    project.setEllipsoid("EPSG:7030")  # QGIS then measures every page on the ellipsoid
-    res = ok(registry.call("layout.create_atlas", {"name": "good", "coverage": "area"}))
+    res = ok(registry.call("layout.create_atlas", {"name": "pages", "coverage": "area"}))
     assert "scalebar_wrong" not in codes(res)
+    warning = next(w for w in res["warnings"] if w["code"] == "project_ellipsoid_set")
+    assert warning["severity"] == "warning"
+    assert project.ellipsoid() == "EPSG:7030"
+    layout = project.layoutManager().layoutByName("pages")
+    atlas = layout.atlas()
+    assert atlas.beginRender() and atlas.updateFeatures() == 2
+    seen = {}
+    for page in range(2):
+        assert atlas.seekTo(page)
+        seen[atlas.nameForPage(page)] = (bar_mm_per_km("pages"), map_mm_per_km("pages"))
+    atlas.endRender()
+    assert set(seen) == {"N", "S"}
+    for name, (bar_scale, map_scale) in seen.items():
+        assert bar_scale == pytest.approx(map_scale, rel=0.005), name
+    # the two pages really differ (a degree of longitude at 60 N is half one at the equator)
+    assert seen["N"][1] != pytest.approx(seen["S"][1], rel=0.2)
+    assert layer.isValid()
+    # a project that has an ellipsoid is left alone
+    res = ok(registry.call("layout.create_atlas", {"name": "good", "coverage": "area"}))
+    assert not codes(res) & {"scalebar_wrong", "project_ellipsoid_set"}
 
 
 def test_north_arrow_points_to_true_north(registry: Any, project: Any) -> None:
