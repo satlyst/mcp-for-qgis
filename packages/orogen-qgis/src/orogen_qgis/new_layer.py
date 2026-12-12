@@ -54,6 +54,7 @@ def create_layer(
     )
 
     from orogen_qgis.paths import writable_target
+    from orogen_qgis.processing_params import refuse_if_open
     from orogen_qgis.toolsets.fields import _make_field
     from orogen_qgis.toolsets.project import parse_crs
 
@@ -83,6 +84,7 @@ def create_layer(
         layer = memory
     else:
         out = writable_target(path, suffixes=(".gpkg",), overwrite=overwrite, what="layer file")
+        refuse_if_open(out, "path")  # replacing a file a layer reads leaves that layer broken
         options = QgsVectorFileWriter.SaveVectorOptions()
         options.driverName = "GPKG"
         options.layerName = name

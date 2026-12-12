@@ -230,11 +230,22 @@ def _export_raster(
     if not cog:
         creation += ["TILED=YES"]
     gdal.UseExceptions()
+    # The layer's CRS, not the file's: it may have been set in the project (a file without
+    # one). Audit 2026-12-12: such an export had no CRS, or relabelled UTM coordinates as WGS 84.
+    provider_crs = layer.dataProvider().crs()
+    source_srs = layer.crs().toWkt() if layer.crs().isValid() else None
     try:
         if crs and parse_crs(crs) != layer.crs():
+            if source_srs is None:
+                raise ToolError(
+                    f"'{layer.name()}' has no CRS, so it cannot be reprojected to {crs}.",
+                    code="invalid_arguments",
+                    hint="Set the layer's CRS first (layers.add with crs=...), then export.",
+                )
             dst = parse_crs(crs)
-            gdal.Warp(path, source, format=driver, dstSRS=dst.toWkt(), creationOptions=creation,
-                      resampleAlg="bilinear", multithread=True)  # fmt: skip
+            gdal.Warp(path, source, format=driver, srcSRS=source_srs, dstSRS=dst.toWkt(),
+                      creationOptions=creation, resampleAlg="bilinear",
+                      multithread=True)  # fmt: skip
             result.warn(
                 "resampled",
                 f"Reprojecting to {crs} resampled the raster (bilinear). For categorical data "
@@ -242,7 +253,9 @@ def _export_raster(
                 Severity.INFO,
             )
         else:
-            gdal.Translate(path, source, format=driver, creationOptions=creation)
+            override = source_srs if source_srs and layer.crs() != provider_crs else None
+            gdal.Translate(path, source, format=driver, creationOptions=creation,
+                           **({"outputSRS": override} if override else {}))  # fmt: skip
         ds = gdal.Open(path)
         width, height = ds.RasterXSize, ds.RasterYSize
         ds = None

@@ -120,9 +120,26 @@ def plan_delimited(
             code="invalid_arguments",
             hint="Pass crs, e.g. EPSG:4326 for longitude/latitude.",
         )
+    codes = _code_columns(header, body, skip={x, y, wkt})
+    if codes:
+        result.warn(
+            "kept_as_text",
+            f"Column(s) {', '.join(codes)} hold digits with leading zeros (codes such as "
+            "'01234'), so they are kept as text: as numbers the zeros would be lost and joins "
+            "on the code would fail.",
+            Severity.INFO,
+            columns=codes,
+        )
     return DelimitedPlan(
         uri=_uri(
-            path, delimiter=delimiter, x=x, y=y, wkt=wkt, crs=crs_out, decimal_comma=decimal_comma
+            path,
+            delimiter=delimiter,
+            x=x,
+            y=y,
+            wkt=wkt,
+            crs=crs_out,
+            decimal_comma=decimal_comma,
+            text_fields=tuple(codes),
         ),
         x_field=x,
         y_field=y,
@@ -203,9 +220,29 @@ def _crs_for(
     )
 
 
+def _code_columns(header: list[str], body: list[list[str]], *, skip: set[str | None]) -> list[str]:
+    """Columns of digit strings where some start with 0 ("01234"): codes, not numbers.
+
+    QGIS's type detection reads them as integers and drops the zeros (audit 2026-12-12).
+    """
+    found = []
+    for index, name in enumerate(header):
+        if not name or name in skip:
+            continue
+        values = [r[index].strip() for r in body if len(r) > index and r[index].strip()]
+        if (
+            values
+            and all(v.isdigit() for v in values)
+            and any(len(v) > 1 and v.startswith("0") for v in values)
+        ):
+            found.append(name)
+    return found
+
+
 def _uri(
     path: str,
     *,
+    text_fields: tuple[str, ...] = (),
     delimiter: str,
     x: str | None,
     y: str | None,
@@ -232,5 +269,7 @@ def _uri(
         query.addQueryItem("geomType", "none")
     if crs and (x or wkt):
         query.addQueryItem("crs", crs)
+    for name in text_fields:
+        query.addQueryItem("field", f"{name}:text")
     url.setQuery(query)
     return str(url.toString())

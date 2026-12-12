@@ -498,3 +498,39 @@ def test_in_place_algorithm_refuses_a_protected_layer(
         )
         assert refused["is_error"] and refused["error"]["code"] == "protected_layer", refused
     assert project.mapLayersByName("parcels")[0].featureCount() == 3
+
+
+def test_raster_statistics_are_exact_unless_the_raster_is_huge(
+    registry: Any, project: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 250k-pixel sample reported max 100 where one pixel held 9000, as if exact."""
+    import numpy as np
+    from osgeo import gdal
+
+    from orogen_qgis import outputs
+
+    path = tmp_path / "big.tif"
+    size = 1200  # 1.44 M pixels: more than the sample, far below the exact limit
+    ds = gdal.GetDriverByName("GTiff").Create(str(path), size, size, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform((500000.0, 10.0, 0.0, 3400000.0, 0.0, -10.0))
+    data = np.full((size, size), 100.0, dtype="float32")
+    data[:, : size // 2] = -9999.0
+    data[777, 901] = 9000.0
+    band = ds.GetRasterBand(1)
+    band.SetNoDataValue(-9999.0)
+    band.WriteArray(data)
+    ds = None
+    ok(registry.call("layers.add", {"source": str(path), "name": "big", "crs": "EPSG:32644"}))
+    layer = project.mapLayersByName("big")[0]
+    exact = outputs.band_stats(layer)[0]
+    assert (exact.sampled, exact.max, exact.valid_pixels) == (False, 9000.0, size * size // 2)
+    assert exact.valid_fraction == pytest.approx(0.5)
+
+    monkeypatch.setattr(outputs, "RASTER_STATS_EXACT", 1000)
+    rough = outputs.band_stats(layer)[0]
+    assert rough.sampled and rough.valid_fraction == pytest.approx(0.5, abs=0.02)
+    assert rough.valid_pixels == pytest.approx(size * size // 2, rel=0.05)  # an estimate
+    summary = outputs.OutputSummary(name="OUTPUT", type="outputRaster", value=str(path))
+    result: Any = outputs.ToolResult()
+    outputs.summarise_layer(summary, layer, result)
+    assert "statistics_sampled" in {w.code for w in result.warnings}

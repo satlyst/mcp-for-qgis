@@ -17,12 +17,19 @@ from typing import Any
 from orogen_protocol import Severity, ToolError, ToolResult
 from orogen_qgis.describe import CrsInfo, Extent, crs_info, extent_of, layer_kind
 
-RASTER_STATS_SAMPLE = 250_000  # pixels; enough for stable min/max/mean on any size of raster
+RASTER_STATS_SAMPLE = 250_000  # pixels; enough for a stable mean on any size of raster
+#: Rasters up to this many values (pixels x bands) get exact statistics: a sample can miss the
+#: extremes that the value-range checks look for (audit 2026-12-12: max 100 reported, true 9000).
+RASTER_STATS_EXACT = 30_000_000
 
 
 @dataclass
 class BandStats:
-    """Statistics of one raster band, over valid (non-no-data) pixels."""
+    """Statistics of one raster band, over valid (non-no-data) pixels.
+
+    Exact unless ``sampled``: then min, max, mean and stddev come from a sample (extremes can
+    be missed) and ``valid_pixels`` is an estimate from the sample's ``valid_fraction``.
+    """
 
     band: int
     min: float | None
@@ -31,6 +38,8 @@ class BandStats:
     stddev: float | None
     valid_pixels: int
     sampled: bool
+    valid_fraction: float | None = None
+    """Share of the pixels looked at that hold data (not no-data)."""
 
 
 @dataclass
@@ -85,10 +94,15 @@ def band_stats(layer: Any) -> list[BandStats]:
     # Keyword-only call: passing ``stats`` explicitly hits a deprecated overload in QGIS 3.40+;
     # the default is already "all statistics".
     total = int(layer.width()) * int(layer.height())
+    sampled = total * max(1, layer.bandCount()) > RASTER_STATS_EXACT
     out = []
     for band in range(1, layer.bandCount() + 1):
-        s = provider.bandStatistics(band, extent=layer.extent(), sampleSize=RASTER_STATS_SAMPLE)
+        s = provider.bandStatistics(
+            band, extent=layer.extent(), sampleSize=RASTER_STATS_SAMPLE if sampled else 0
+        )
         count = int(s.elementCount)
+        looked_at = int(s.width) * int(s.height) if sampled else total
+        fraction = min(1.0, count / looked_at) if looked_at > 0 else None
         out.append(
             BandStats(
                 band=band,
@@ -96,8 +110,9 @@ def band_stats(layer: Any) -> list[BandStats]:
                 max=_finite(s.maximumValue) if count else None,
                 mean=_finite(s.mean) if count else None,
                 stddev=_finite(s.stdDev) if count else None,
-                valid_pixels=count,
-                sampled=total > RASTER_STATS_SAMPLE,
+                valid_pixels=round(fraction * total) if sampled and fraction is not None else count,
+                sampled=sampled,
+                valid_fraction=round(fraction, 6) if fraction is not None else None,
             )
         )
     return out
@@ -140,6 +155,15 @@ def summarise_layer(summary: OutputSummary, layer: Any, result: ToolResult[Any])
                 f"Output {summary.name} has {what}. The inputs may not overlap, a CRS or "
                 "extent may be wrong, or (for a catchment) the outlet is off the stream.",
                 Severity.CRITICAL,
+                output=summary.name,
+            )
+        elif any(b.sampled for b in summary.bands):
+            result.warn(
+                "statistics_sampled",
+                f"Output {summary.name} is large, so its statistics come from a sample of about "
+                f"{RASTER_STATS_SAMPLE:,} pixels: the mean is reliable, but min and max can "
+                "miss extremes and valid_pixels is an estimate.",
+                Severity.INFO,
                 output=summary.name,
             )
 

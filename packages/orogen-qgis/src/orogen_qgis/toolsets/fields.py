@@ -23,7 +23,12 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from orogen_protocol import Severity, ToolError, ToolResult, Toolset, tool
-from orogen_qgis.attributes import canonical_fields, to_json, vector_layer
+from orogen_qgis.attributes import (
+    canonical_fields,
+    text_conversion_problem,
+    to_json,
+    vector_layer,
+)
 from orogen_qgis.compat import enum, no_geometry_flag
 from orogen_qgis.exprs import AreaUnits, DistanceUnits, is_number, kind_of, plain, prepare
 from orogen_qgis.toolsets.layers import resolve_layer
@@ -778,6 +783,10 @@ def _convert(fld: Any, values: dict[int, Any], result: ToolResult[Any]) -> dict[
             continue
         if is_number(value) and is_number(plain(conv)) and float(conv) != float(value):
             rounded.append(f"{value!r} -> {conv!r}")
+        problem = text_conversion_problem(value, plain(conv)) if isinstance(value, str) else None
+        if problem:
+            failed.append(f"feature {fid}: {problem}")
+            continue
         out[fid] = conv
     if failed:
         raise ToolError(

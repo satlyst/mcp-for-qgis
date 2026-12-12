@@ -225,7 +225,20 @@ class ProjectToolset(Toolset):
             crs: Authority id (e.g. EPSG:32644) or WKT.
             ellipsoid: Ellipsoid acronym (e.g. EPSG:7030), or "NONE" for planar measures.
         """
+        from qgis.core import QgsEllipsoidUtils
+
         project = _project()
+        if ellipsoid and ellipsoid.upper() != "NONE":
+            known = {a.upper(): a for a in QgsEllipsoidUtils.acronyms()}
+            if ellipsoid.upper() not in known:
+                # QGIS stores an unknown name and then measures on the plane without a word.
+                raise ToolError(
+                    f"Unknown ellipsoid '{ellipsoid}'.",
+                    code="invalid_arguments",
+                    hint='Use an acronym such as EPSG:7030 (WGS 84), or "NONE" for planar '
+                    "measures. Leave it out to follow the CRS.",
+                )
+            ellipsoid = known[ellipsoid.upper()]
         project.setCrs(parse_crs(crs), True)  # ellipsoid follows, as in QGIS desktop
         if ellipsoid:
             project.setEllipsoid(ellipsoid)
@@ -236,9 +249,25 @@ class ProjectToolset(Toolset):
 
 
 def _guard_unsaved(project: Any, discard_changes: bool) -> None:
-    if project.isDirty() and not discard_changes:
+    if discard_changes:
+        return
+    if project.isDirty():
         raise ToolError(
             "The current project has unsaved changes.",
             code="unsaved_changes",
             hint="Save it with project.save first, or pass discard_changes=true to drop them.",
+        )
+    # Edits in a layer's edit session do not make the project dirty, but closing loses them.
+    editing = sorted(
+        layer.name()
+        for layer in project.mapLayers().values()
+        if getattr(layer, "isModified", lambda: False)()
+    )
+    if editing:
+        raise ToolError(
+            f"Layer(s) with unsaved edits: {', '.join(editing)}.",
+            code="unsaved_changes",
+            hint="Save them with edits_commit (or drop them with edits_rollback) first, or "
+            "pass discard_changes=true to lose them.",
+            details={"layers": editing},
         )

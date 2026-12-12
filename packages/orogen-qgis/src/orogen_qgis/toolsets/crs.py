@@ -301,9 +301,39 @@ def _lonlat_box(
 
         lyr = resolve_layer(str(layer))
         rect, src = lyr.extent(), lyr.crs()
+        if not src.isValid():
+            raise ToolError(
+                f"'{lyr.name()}' has no valid CRS, so its location is unknown.",
+                code="invalid_arguments",
+                hint="Give a point or an extent in longitude/latitude instead.",
+            )
+        if rect.isNull() or not rect.isFinite():
+            raise ToolError(
+                f"'{lyr.name()}' has no extent (it is empty).", code="invalid_arguments",
+                hint="Give a point or an extent instead.",
+            )  # fmt: skip
     if src.isValid() and src != wgs84:
         rect = QgsCoordinateTransform(src, wgs84, QgsProject.instance()).transformBoundingBox(rect)
-    return rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum()
+    box = (rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum())
+    # Audit 2026-12-12: metres given without a CRS (500000, 3400000) were read as degrees and
+    # answered with a polar projection.
+    if (
+        not all(map(math.isfinite, box))
+        or box[0] > box[2]
+        or box[1] > box[3]
+        or min(box[1], box[3]) < -90
+        or max(box[1], box[3]) > 90
+        or min(box[0], box[2]) < -180
+        or max(box[0], box[2]) > 360
+    ):
+        raise ToolError(
+            "The area is not a valid longitude/latitude box: "
+            f"x {box[0]:g} to {box[2]:g}, y {box[1]:g} to {box[3]:g}.",
+            code="invalid_arguments",
+            hint="Give xmin <= xmax and ymin <= ymax, and the extent's crs if it is not "
+            "longitude/latitude (EPSG:4326).",
+        )
+    return box
 
 
 def _outside_area(points: list[list[float]], src: Any, area: Any) -> int:

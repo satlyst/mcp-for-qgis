@@ -630,13 +630,21 @@ problems (geographic CRS, scaled rasters, missing no-data, unknown feature count
         return result
 
     @tool(destructive=True, idempotent=True)
-    def remove(self, layer: str) -> dict[str, str]:
+    def remove(self, layer: str, *, discard_edits: bool = False) -> dict[str, str]:
         """Remove a layer from the project. The data source on disk is not touched.
 
         Args:
             layer: Layer id or name.
+            discard_edits: Remove it even if it has unsaved edits, which are then lost.
         """
         lyr = resolve_layer(layer)
+        if getattr(lyr, "isModified", lambda: False)() and not discard_edits:
+            raise ToolError(
+                f"'{lyr.name()}' has unsaved edits; removing it would lose them.",
+                code="unsaved_changes",
+                hint="Save them with edits_commit, drop them with edits_rollback, or pass "
+                "discard_edits=true.",
+            )
         layer_id, layer_name = lyr.id(), lyr.name()
         project = _project()
         project.removeMapLayer(layer_id)

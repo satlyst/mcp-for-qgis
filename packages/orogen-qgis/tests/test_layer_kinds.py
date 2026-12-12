@@ -454,3 +454,20 @@ def test_remote_copc_statistics_are_sampled_live(registry: Any, project: Any) ->
         pc["statistics_points"] < pc["point_count"]
         and codes(res)["statistics_sampled"] == "warning"
     )
+
+
+def test_mesh_iso_times_are_utc() -> None:
+    """Audit 2026-12-12: "…Z" was parsed as local time, so IST picked a step 5.5 h early."""
+    from orogen_qgis.layerkinds import parse_time
+
+    noon = 1577880000000  # 2020-01-01T12:00:00Z in milliseconds
+    for text in (
+        "2020-01-01T12:00:00Z",
+        "2020-01-01T12:00:00",
+        "2020-01-01 12:00:00",
+        "2020-01-01T12:00:00+00:00",
+        "2020-01-01T17:30:00+05:30",
+    ):
+        assert parse_time(text).toMSecsSinceEpoch() == noon, text
+    assert parse_time("2020-01-01").toMSecsSinceEpoch() == noon - 12 * 3_600_000
+    assert not parse_time("yesterday").isValid()
