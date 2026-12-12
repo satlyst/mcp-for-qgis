@@ -11,6 +11,10 @@ from typing import Any
 from orogen_qgis.policy import HostPolicy
 
 PREFIX = "orogen/"
+#: How the list settings are stored: 2 = one entry per line. Version 1 (no version stored)
+#: also split on commas, which cut "Roads, major" and "/data/Smith, John" in two.
+LISTS_VERSION = 2
+_LISTS = ("protected_layers", "allowed_folders", "blocked_tools")
 
 
 @dataclass
@@ -28,6 +32,7 @@ class Settings:
         blocked_tools: Tool name patterns the AI may not use (one per line, e.g. ``python_*``).
         allow_python: Offer python_execute (the server must allow it too).
         allow_network: Allow tools that reach the internet.
+        lists_version: Format of the three lists as stored (see LISTS_VERSION).
     """
 
     auto_start: bool = False
@@ -39,6 +44,7 @@ class Settings:
     blocked_tools: str = ""
     allow_python: bool = False
     allow_network: bool = True
+    lists_version: int = LISTS_VERSION
 
     @classmethod
     def load(cls) -> Settings:
@@ -51,6 +57,11 @@ class Settings:
             default = getattr(out, f.name)
             value = store.value(PREFIX + f.name, default)
             setattr(out, f.name, _coerce(value, default))
+        if not store.contains(PREFIX + "lists_version"):
+            # Saved by an older plugin, which split the lists on commas too: keep that meaning.
+            for name in _LISTS:
+                setattr(out, name, getattr(out, name).replace(",", "\n"))
+        out.lists_version = LISTS_VERSION
         return out
 
     def save(self) -> None:
@@ -82,7 +93,8 @@ class Settings:
 
 
 def _lines(text: str) -> list[str]:
-    return [part.strip() for part in text.replace(",", "\n").splitlines() if part.strip()]
+    """One entry per line: a comma may be part of a layer name or a folder path."""
+    return [part.strip() for part in text.splitlines() if part.strip()]
 
 
 def _coerce(value: Any, default: Any) -> Any:

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import shutil
 import time
@@ -112,19 +113,8 @@ class OrogenDock(QDockWidget):  # type: ignore[misc]  # PyQt base class
     def refresh_status(self) -> None:
         """Redraw the status line and buttons."""
         server = self.server
-        if server.listening:
-            clients = [c.client for c in server.connections if c.authenticated]
-            who = ", ".join(clients) if clients else "no AI client connected"
-            state = "<b style='color:#b26b00'>Paused</b>" if server.paused else (
-                "<b style='color:#1a7f37'>Listening</b>")  # fmt: skip
-            self.status.setText(
-                f"{state} as <b>{server.instance_name}</b> on 127.0.0.1:{server.port}<br>{who}"
-            )
-            self.start_button.setText("Stop")
-        else:
-            error = f"<br><span style='color:#cf222e'>{server.error}</span>" if server.error else ""
-            self.status.setText(f"<b>Stopped</b>: AI clients cannot reach this QGIS.{error}")
-            self.start_button.setText("Start")
+        self.status.setText(status_html(server))
+        self.start_button.setText("Stop" if server.listening else "Start")
         self.pause_button.setEnabled(server.listening)
 
     def _toggle_server(self) -> None:
@@ -289,6 +279,24 @@ class OrogenDock(QDockWidget):  # type: ignore[misc]  # PyQt base class
         ConnectDialog(self.server, self).exec()
 
 
+def status_html(server: Any) -> str:
+    """The status line as rich text.
+
+    Client names come from whoever connects and the instance name from the settings: both
+    are escaped, so they show as typed and cannot add markup (links, images) to the panel.
+    """
+    if not server.listening:
+        error = html.escape(str(server.error)) if server.error else ""
+        shown = f"<br><span style='color:#cf222e'>{error}</span>" if error else ""
+        return f"<b>Stopped</b>: AI clients cannot reach this QGIS.{shown}"
+    clients = [html.escape(str(c.client)) for c in server.connections if c.authenticated]
+    who = ", ".join(clients) if clients else "no AI client connected"
+    state = "<b style='color:#b26b00'>Paused</b>" if server.paused else (
+        "<b style='color:#1a7f37'>Listening</b>")  # fmt: skip
+    name = html.escape(str(server.instance_name))
+    return f"{state} as <b>{name}</b> on 127.0.0.1:{server.port}<br>{who}"
+
+
 def change_cells(row: dict[str, Any]) -> list[str]:
     """One changes-log entry as the panel's columns: id, local time, tool, what, status."""
     stamp = str(row.get("time", ""))
@@ -395,4 +403,4 @@ class ConnectDialog(QDialog):  # type: ignore[misc]  # PyQt base class
         self.output.setPlainText(f"{verdict}\n\n{text}")
 
 
-__all__ = ["ConnectDialog", "OrogenDock"]
+__all__ = ["ConnectDialog", "OrogenDock", "change_cells", "status_html"]
