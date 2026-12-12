@@ -12,8 +12,12 @@ and prints ``READY <port>`` once the server listens. Environment:
   (by clicking its real buttons).
 - ``HARNESS_SETTINGS``: JSON of plugin settings to apply before start.
 - ``HARNESS_CONTROL``: a JSON file re-read every 100 ms that scripts the user:
-  ``{"approve": "allow|deny|remember|wait", "clicks": {"point": "cancel|ignore|delay:1.5"},
-  "actions": [{"id": "a1", "do": "select|add_layer|move_map|pause|resume|dialog_count"}]}``.
+  ``{"approve": "allow|deny|remember|wait",
+  "clicks": {"point": "cancel|ignore|delay:1.5|close_bar|remove_layer"},
+  "actions": [{"id": "a1", "do": "select|add_layer|remove_layer|move_map|pause|resume|
+  dialog_count"}]}``. ``add_layer`` takes ``name`` and ``point`` ([x, y] of one feature);
+  ``close_bar`` closes the request in the message bar, ``remove_layer`` (as a click script)
+  removes the layer the request picks from.
 
 "Ask" requests are answered by simulated mouse clicks on the canvas. ``unload`` on stdin unloads
 the plugin; ``quit`` (or stdin closing) exits.
@@ -160,7 +164,15 @@ def main() -> int:
             elif do == "add_layer":
                 extra = QgsVectorLayer("Point?crs=EPSG:32644", action.get("name", "user pts"),
                                        "memory")  # fmt: skip
+                if action.get("point"):
+                    spot = QgsFeature(extra.fields())
+                    spot.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(*action["point"])))
+                    extra.dataProvider().addFeatures([spot])
+                    extra.updateExtents()
                 project.addMapLayer(extra)
+            elif do == "remove_layer":
+                for old in project.mapLayersByName(action["name"]):
+                    project.removeMapLayer(old.id())
             elif do == "move_map":
                 canvas.setExtent(QgsRectangle(500000, 3000000, 501000, 3001000))
             elif do == "pause":
@@ -202,6 +214,10 @@ def main() -> int:
         script = str(control().get("clicks", {}).get(kind, ""))
         if script == "cancel":
             capture.cancel()  # type: ignore[attr-defined]
+        elif script == "close_bar":  # the user closes the request with the bar's own button
+            bar.popWidget()
+        elif script == "remove_layer":
+            project.removeMapLayer(capture.layer.id())  # type: ignore[attr-defined]
         elif script.startswith("delay:"):
             QTimer.singleShot(int(float(script[6:]) * 1000), lambda: click(capture, kind))
         elif script != "ignore":
