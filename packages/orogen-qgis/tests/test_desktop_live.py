@@ -34,7 +34,8 @@ UPP_TOLERANCE = 2.5  # pixels of slack when comparing clicked coordinates
 class Harness:
     """A running QGIS stand-in with the plugin."""
 
-    def __init__(self, root: Path, settings: dict[str, Any] | None = None) -> None:
+    def __init__(self, root: Path, settings: dict[str, Any] | None = None,
+                 env: dict[str, str] | None = None) -> None:  # fmt: skip
         self.root = root
         self.desk = root / "desk"
         self.control_path = root / "control.json"
@@ -49,6 +50,7 @@ class Harness:
             "QT_QPA_PLATFORM": "offscreen",
             # Its own temp folder (always writable by policy), so other paths can be refused.
             "TMPDIR": str(root / "tmp"),
+            **(env or {}),
         }
         (root / "tmp").mkdir(exist_ok=True)
         self.stderr = open(root / "stderr.txt", "w")  # noqa: SIM115 - closed in stop()
@@ -578,3 +580,147 @@ def test_a_client_that_leaves_does_not_hold_qgis(harness: Harness, client: Clien
         assert ctx["data"]["layers"][-1]["name"] != "w"  # never renamed
     finally:
         harness.control()
+
+
+# --------------------------------------------------------------------------- audit fixes
+
+
+def _context(client: Client) -> dict[str, Any]:
+    return dict(client.ok("workspace.context")["data"]["canvas"])
+
+
+def _grid_columns(client: Client, source: str) -> tuple[list[float], list[float]]:
+    """Where the vertical grid lines are in the image, and where the coordinates say."""
+    plain = client.ok("canvas.view", {"source": source, "grid": False})
+    lined = client.ok("canvas.view", {"source": source, "grid": True})
+    a, b = _image(plain), _image(lined)
+    assert (a.width(), a.height()) == (b.width(), b.height())
+    px = lined["data"]["pixels"]
+    assert px == plain["data"]["pixels"]
+    ext, step = lined["data"]["extent"], lined["data"]["grid_interval"]
+    # a row half way between two horizontal lines, clear of every label
+    y = (int(ext["ymin"] / step) + 1.5) * step
+    row = int((px["top_left_y"] - y) / px["map_units_per_pixel"])
+    changed = [col for col in range(a.width()) if a.pixel(col, row) != b.pixel(col, row)]
+    found: list[list[int]] = []
+    for col in changed:  # neighbouring columns are one line
+        if found and col - found[-1][-1] <= 1:
+            found[-1].append(col)
+        else:
+            found.append([col])
+    lines = [sum(group) / len(group) for group in found]
+    first = int(ext["xmin"] / step) + 1
+    count = int(ext["xmax"] / step) - first + 1
+    want = [((first + i) * step - px["top_left_x"]) / px["map_units_per_pixel"]
+            for i in range(count)]  # fmt: skip
+    return lines, [w for w in want if 0.5 <= w <= a.width() - 1.5]
+
+
+def test_grid_lines_sit_on_their_coordinates_on_a_hidpi_screen(tmp_path: Path) -> None:
+    """Audit: with a display scale of 2 the grid was drawn at doubled pixel positions."""
+    h = Harness(tmp_path, env={"QT_SCALE_FACTOR": "2"})
+    try:
+        c = h.client()
+        c.ok("canvas.set_view", {"extent": {"xmin": 499500, "ymin": 2999500,
+                                            "xmax": 504500, "ymax": 3003500}})  # fmt: skip
+        for source in ("screen", "render"):
+            lines, want = _grid_columns(c, source)
+            assert len(want) >= 4, (source, want)
+            assert len(lines) == len(want), (source, lines, want)
+            for got, expected in zip(lines, want, strict=True):
+                assert abs(got - expected) <= 1.5, (source, lines, want)
+            # the picture itself is where the conversion says, too
+            view = c.ok("canvas.view", {"source": source, "grid": False})
+            image = _image(view)
+            assert [image.width(), image.height()] == view["data"]["image_sent"]
+            assert _pixel(view, image, 500450, 3000450) != _pixel(view, image, 500950, 3000450)
+        c.close()
+    finally:
+        h.stop()
+
+
+def test_zoom_to_one_point_keeps_a_usable_view(client: Client) -> None:
+    """Audit: zooming to a single highlighted point left a view 0.0000003 map units wide."""
+    client.ok("canvas.set_view", {"extent": {"xmin": 499500, "ymin": 2999500,
+                                              "xmax": 504500, "ymax": 3003500}})  # fmt: skip
+    before = _context(client)
+    data = client.ok("canvas.highlight", {"layer": "wells", "zoom": True, "seconds": 0})["data"]
+    assert data["count"] == 1
+    after = _context(client)
+    client.ok("canvas.clear_highlights")
+    assert after["scale"] == pytest.approx(before["scale"], rel=1e-6)  # centred, not zoomed
+    ext, spot = after["extent"], data["extent"]
+    assert (ext["xmin"] + ext["xmax"]) / 2 == pytest.approx(spot["xmin"], abs=1)
+    assert (ext["ymin"] + ext["ymax"]) / 2 == pytest.approx(spot["ymin"], abs=1)
+    assert ext["xmax"] - ext["xmin"] > 100
+
+
+def test_highlights_go_with_their_layer(harness: Harness, client: Client) -> None:
+    """Audit: a removed layer's highlights stayed on the map for good."""
+    client.ok("canvas.clear_highlights")
+    harness.control(actions=[{"id": "hl-add", "do": "add_layer", "name": "spots",
+                              "point": [501500, 3001500]}])  # fmt: skip
+    time.sleep(0.6)
+    shown = client.ok("canvas.highlight", {"layer": "spots", "seconds": 0})["data"]
+    assert shown["count"] == 1 and shown["total_highlights"] == 1
+    other = client.ok("canvas.highlight", {"layer": "parcels", "fids": [1], "seconds": 0})
+    assert other["data"]["total_highlights"] == 2
+    harness.control(actions=[{"id": "hl-remove", "do": "remove_layer", "name": "spots"}])
+    time.sleep(0.6)
+    view = client.ok("canvas.view", {"source": "render", "grid": False})
+    assert view["data"]["highlights"] == 1  # the parcel's stays
+    assert client.ok("canvas.clear_highlights")["data"]["count"] == 1
+
+
+def test_empty_geometry_is_not_highlighted(client: Client) -> None:
+    """Audit: "Polygon EMPTY" was accepted, and every later rendered view failed."""
+    for wkt in ("Polygon EMPTY", "Point EMPTY", "GEOMETRYCOLLECTION EMPTY"):
+        assert _code(client.call("canvas.highlight", {"geometry": wkt})) == "invalid_arguments"
+    assert client.ok("canvas.view", {"source": "render"})["data"]["highlights"] == 0
+    client.ok("canvas.clear_highlights")
+
+
+def test_set_view_changes_nothing_when_an_argument_is_wrong(client: Client) -> None:
+    """Audit: the rotation was applied before the other arguments were checked."""
+    client.ok("canvas.set_view", {"rotation": 0})
+    before = _context(client)
+    bad: list[dict[str, Any]] = [
+        {"rotation": 30, "scale": -1},
+        {"rotation": 30, "extent": "no such layer"},
+        {"rotation": 30, "center": {"x": "east"}},
+        {"rotation": 30, "selection": "wells"},  # nothing is selected
+        {"extent": {"xmin": 500000, "ymin": 3000000, "xmax": 501000, "ymax": 3001000},
+         "scale": 0},
+    ]  # fmt: skip
+    for arguments in bad:
+        assert client.call("canvas.set_view", arguments)["is_error"], arguments
+        now = _context(client)
+        assert now["rotation"] == 0 and now["extent"] == before["extent"], arguments
+    turned = client.ok("canvas.set_view", {"rotation": 30, "scale": 20000})["data"]
+    assert turned["rotation"] == 30 and abs(turned["scale"] - 20000) < 1
+    client.ok("canvas.set_view", {"rotation": 0})
+
+
+def test_closing_the_request_cancels_it(harness: Harness, client: Client) -> None:
+    """Audit: closing the message-bar item left the capture tool active until the timeout."""
+    before = _context(client)["map_tool"]
+    harness.control(clicks={"point": "close_bar"})
+    started = time.monotonic()
+    result = client.call("ask.on_map", {"kind": "point", "message": "Where?", "timeout": 10})
+    assert _code(result) == "user_cancelled"
+    assert time.monotonic() - started < 6  # at once, not after the 10 s timeout
+    assert _context(client)["map_tool"] == before
+
+
+def test_removing_the_layer_ends_a_feature_request(harness: Harness, client: Client) -> None:
+    """Audit: the picked-from layer going away ended in a RuntimeError."""
+    harness.control(actions=[{"id": "ask-add", "do": "add_layer", "name": "going",
+                              "point": [501500, 3001500]}],
+                    clicks={"features": "remove_layer"})  # fmt: skip
+    time.sleep(0.6)
+    started = time.monotonic()
+    result = client.call("ask.on_map", {"kind": "features", "layer": "going",
+                                        "message": "Pick some", "timeout": 10})  # fmt: skip
+    assert _code(result) == "layer_removed" and "going" in result["error"]["message"]
+    assert time.monotonic() - started < 6
+    assert not client.call("workspace.context")["is_error"]  # QGIS goes on

@@ -89,6 +89,7 @@ class LiveState:
         self.activity = activity
         self.log = MessageLog()
         self.highlights: list[Any] = []
+        self._watching_layers = False
         self.instance = ""
         #: True once the client that made the running call has disconnected: a tool waiting
         #: for the user (ask.on_map) then gives up instead of keeping the request on screen.
@@ -102,22 +103,52 @@ class LiveState:
         """Remove every highlight; returns how many there were."""
         count = 0
         for item in self.highlights:
-            try:
-                item.hide()
-                scene = item.scene()
-                if scene is not None:
-                    scene.removeItem(item)
-                count += 1
-            except RuntimeError:  # already deleted with the canvas
-                pass
+            count += _remove_item(item)
         self.highlights.clear()
         self.canvas().refresh()
         return count
 
+    def add_highlights(self, items: list[Any], layer: Any = None) -> None:
+        """Keep ``items`` as active highlights; those of a ``layer`` go when the layer does."""
+        from qgis.core import QgsProject
+
+        if layer is not None:
+            for item in items:
+                item.orogen_layer = layer.id()
+            if not self._watching_layers:
+                QgsProject.instance().layersWillBeRemoved.connect(self._layers_removed)
+                self._watching_layers = True
+        self.highlights.extend(items)
+
+    def _layers_removed(self, layer_ids: list[str]) -> None:
+        """Drop the highlights of removed layers: they would point at nothing, for good."""
+        gone = [i for i in self.highlights if getattr(i, "orogen_layer", None) in layer_ids]
+        for item in gone:
+            self.highlights.remove(item)
+            _remove_item(item)
+
     def stop(self) -> None:
         """Stop the log and remove highlights (plugin unload)."""
+        from qgis.core import QgsProject
+
         self.log.stop()
+        if self._watching_layers:
+            with contextlib.suppress(TypeError, RuntimeError):
+                QgsProject.instance().layersWillBeRemoved.disconnect(self._layers_removed)
+            self._watching_layers = False
         self.clear_highlights()
+
+
+def _remove_item(item: Any) -> int:
+    """Take a highlight off the canvas; 1 if it was still there."""
+    try:
+        item.hide()
+        scene = item.scene()
+        if scene is not None:
+            scene.removeItem(item)
+    except RuntimeError:  # already deleted with the canvas
+        return 0
+    return 1
 
 
 # =========================================================================== data
@@ -611,6 +642,9 @@ class CanvasToolset(Toolset):
             image = canvas.grab().toImage()
             if image.width() != canvas.width():  # HiDPI: back to logical pixels
                 image = _resize(image, canvas.width(), canvas.height())
+            # A capture keeps the screen's pixel ratio, and a painter multiplies by it: on a
+            # 2x screen the grid would be drawn at twice its pixel positions.
+            image.setDevicePixelRatio(1.0)
         else:
             if not shown:
                 result.warn("canvas_hidden", "The map canvas is not shown in QGIS (welcome page "
@@ -677,13 +711,16 @@ class CanvasToolset(Toolset):
             raise ToolError("Nothing to change: give extent, center, scale, selection or "
                             "rotation.", code="invalid_arguments")  # fmt: skip
         result: ToolResult[ViewChange] = ToolResult()
-        if rotation is not None:
-            canvas.setRotation(float(rotation))
+        # Check everything before anything moves: a refused call must leave the view alone.
+        if scale is not None and not (scale > 0 and math.isfinite(scale)):
+            raise ToolError("scale must be positive.", code="invalid_arguments")
+        if rotation is not None and not math.isfinite(rotation):
+            raise ToolError("rotation must be a number of degrees.", code="invalid_arguments")
+        rect = point = layer = None
         if extent is not None:
             from orogen_qgis.toolsets.maps import _extent
 
             rect = _extent(extent, dest, [], project)
-            canvas.setExtent(rect)
         elif center is not None:
             try:
                 point = QgsPointXY(float(center["x"]), float(center["y"]))
@@ -692,16 +729,20 @@ class CanvasToolset(Toolset):
             if center.get("crs"):
                 src = parse_crs(str(center["crs"]))
                 point = QgsCoordinateTransform(src, dest, project).transform(point)
-            canvas.setCenter(point)
         elif selection is not None:
             layer = _vector(selection)
             if not layer.selectedFeatureCount():
                 raise ToolError(f"Nothing is selected in '{layer.name()}'.", code="empty_selection",
                                 hint="Select features first (selection_set).")  # fmt: skip
+        if rotation is not None:
+            canvas.setRotation(float(rotation))
+        if rect is not None:
+            canvas.setExtent(rect)
+        elif point is not None:
+            canvas.setCenter(point)
+        elif layer is not None:
             canvas.zoomToSelected(layer)
         if scale is not None:
-            if not scale > 0:
-                raise ToolError("scale must be positive.", code="invalid_arguments")
             canvas.zoomScale(float(scale))
         canvas.refresh()
         if not _canvas_shown(canvas):
@@ -760,21 +801,27 @@ class CanvasToolset(Toolset):
                     code="invalid_arguments",
                 )
             items, bounds = _highlight_geometry(canvas, geometry, crs, qcolor)
+            self.state.add_highlights(items)
         elif layer is None:
             raise ToolError(
                 "Give layer (with fids, filter or selected) or geometry.", code="invalid_arguments"
             )
         else:
+            target = _vector(layer)
             items, bounds = _highlight_features(
-                canvas, _vector(layer), fids=fids, filter=filter, selected=selected,
+                canvas, target, fids=fids, filter=filter, selected=selected,
                 color=qcolor, result=result,
             )  # fmt: skip
-        self.state.highlights.extend(items)
+            self.state.add_highlights(items, target)
         if seconds and seconds > 0:
             _expire_later(self.state, items, seconds)
         if zoom and bounds is not None and not bounds.isNull():
-            box = bounds.buffered(max(bounds.width(), bounds.height(), 1e-6) * 0.15)
-            canvas.setExtent(box)
+            if bounds.width() == 0 and bounds.height() == 0:
+                # One point has no size to fit: a box around it would be a guess (and a tiny
+                # one is no view at all). Centre on it and keep the user's scale.
+                canvas.setCenter(bounds.center())
+            else:
+                canvas.setExtent(bounds.buffered(max(bounds.width(), bounds.height()) * 0.15))
         canvas.refresh()
         result.data = Highlighted(
             count=len(items),
@@ -1000,6 +1047,9 @@ def _highlight_geometry(
     geom = QgsGeometry.fromWkt(wkt)
     if geom is None or geom.isNull():
         raise ToolError("geometry is not valid WKT.", code="invalid_arguments")
+    if geom.isEmpty():  # nothing to show, and painting it into a rendered view fails
+        raise ToolError("geometry is empty: there is nothing to highlight.",
+                        code="invalid_arguments")  # fmt: skip
     src = parse_crs(crs) if crs else canvas.mapSettings().destinationCrs()
     band = QgsRubberBand(canvas, geom.type())
     band.setToGeometry(geom, src)
@@ -1136,6 +1186,9 @@ def _render_view(settings: Any, width: int, highlights: list[Any]) -> Any:
     rect = settings.visibleExtent()
     ratio = rect.height() / rect.width() if rect.width() > 0 else 0.75
     height = max(64, min(2048, round(width * ratio)))
+    # The canvas settings carry the screen's pixel ratio (2 on HiDPI): the image would come
+    # out twice the size asked, and painters on it would work in half-size units.
+    settings.setDevicePixelRatio(1.0)
     settings.setOutputSize(QSize(width, height))
     settings.setExtent(rect)
     job = QgsMapRendererParallelJob(settings)

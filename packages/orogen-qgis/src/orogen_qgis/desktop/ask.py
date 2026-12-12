@@ -84,6 +84,8 @@ class CaptureTool(QgsMapTool):  # type: ignore[misc]  # PyQt base class
         self.points: list[Any] = []
         self.picked: dict[int, Any] = {}
         self.status = "waiting"  # waiting | done | cancelled
+        #: True if the request ended because ``layer`` was removed from the project.
+        self.layer_removed = False
         self.on_finish: Any = None
         self._press: Any = None
         geometry_type = getattr(Qgis, "GeometryType", None)
@@ -330,6 +332,7 @@ class AskToolset(Toolset):
             target = _vector(layer)
         elif layer is not None:
             raise ToolError("layer is only for kind 'features'.", code="invalid_arguments")
+        target_name = target.name() if target is not None else ""
         timeout = max(10.0, min(float(timeout), 900.0))
         dest = canvas.mapSettings().destinationCrs()
         out_crs = parse_crs(crs) if crs else dest
@@ -346,6 +349,13 @@ class AskToolset(Toolset):
             abandoned=self.state.abandoned,
         )
         seconds = round(time.monotonic() - started, 1)
+        if capture.layer_removed:
+            raise ToolError(
+                f"The layer '{target_name}' was removed from the project while the user was "
+                "asked to pick features from it.",
+                code="layer_removed",
+                hint="Read workspace_context to see the layers there are now.",
+            )
         if capture.status != "done":
             if timed_out:
                 raise ToolError(f"The user did not answer within {timeout:.0f} s.",
@@ -367,8 +377,10 @@ def _wait_for_user(iface: Any, capture: CaptureTool, kind: str, message: str, *,
                    abandoned: Any = None) -> bool:  # fmt: skip
     """Show the request, run a nested event loop until the user answers; True on timeout.
 
-    Restores the user's map tool and removes the request whatever happens.
+    Restores the user's map tool and removes the request whatever happens. Closing the
+    request in the message bar cancels it; so does removing the layer features are picked from.
     """
+    from qgis.core import QgsProject
     from qgis.PyQt.QtCore import QEventLoop, QTimer
 
     canvas = iface.mapCanvas()
@@ -388,6 +400,23 @@ def _wait_for_user(iface: Any, capture: CaptureTool, kind: str, message: str, *,
     capture.on_finish = loop.quit
     bar = iface.messageBar()
     item = _request_bar(iface, kind, message, capture)
+
+    def bar_closed(widget: Any) -> None:
+        # The bar's own close button: the user turned the request down.
+        if widget is item:
+            capture.cancel()
+
+    def layers_removed(layer_ids: list[str]) -> None:
+        # The layer to pick from is going: its features can no longer be read.
+        if layer_id is not None and layer_id in layer_ids:
+            capture.layer_removed = True
+            capture.picked.clear()
+            capture.cancel()
+
+    project = QgsProject.instance()
+    layer_id = capture.layer.id() if capture.layer is not None else None
+    bar.widgetRemoved.connect(bar_closed)
+    project.layersWillBeRemoved.connect(layers_removed)
     previous = canvas.mapTool()
     try:
         canvas.setMapTool(capture)
@@ -408,6 +437,10 @@ def _wait_for_user(iface: Any, capture: CaptureTool, kind: str, message: str, *,
         capture.on_finish = None
         if capture.status == "waiting":
             capture.status = "cancelled"
+        for signal, slot in ((bar.widgetRemoved, bar_closed),
+                             (project.layersWillBeRemoved, layers_removed)):  # fmt: skip
+            with contextlib.suppress(TypeError, RuntimeError):
+                signal.disconnect(slot)
         capture.cleanup()
         if canvas.mapTool() is capture:
             if previous is not None:
