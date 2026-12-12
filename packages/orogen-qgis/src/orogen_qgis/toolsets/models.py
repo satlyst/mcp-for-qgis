@@ -31,6 +31,7 @@ from orogen_qgis.models import (
     summarise_model,
 )
 from orogen_qgis.paths import guard_write, writable_target
+from orogen_qgis.refs import FileOut
 
 
 class ModelsToolset(Toolset):
@@ -99,7 +100,7 @@ model with processing.run (algorithm = its id or its .model3 path)."
     def create(
         self,
         name: str,
-        path: str,
+        path: FileOut,
         steps: list[ModelStep],
         *,
         inputs: list[ModelInput] | None = None,
