@@ -138,3 +138,16 @@ differ in whether they can show an approval dialog (§3).
   other files.
 - **Removing a geometry.** `features.update` accepts `remove_geometry: true`; the change is
   logged and reverts like any geometry change (two missing geometries count as equal).
+- **Reverts put back only what the call changed.** Styles, layer settings, layouts, bookmarks
+  and map themes are compared item by item, three ways: the state before the call, the state
+  the call left, and the state now. An item the call did not change is left alone. An item
+  that changed again since (for example by the user) is a conflict, and `changes.revert`
+  refuses unless `force` is given. Before this a revert restored whole groups and silently
+  overwrote later work.
+- **Feature ids across restores.** Restoring a removed memory layer gives its features new
+  ids. The journal keeps the mapping in order of the restores (`FidMap`), so an older data
+  change still finds its features; a change whose ids can no longer be followed is marked not
+  revertable instead of touching the wrong features.
+- **Also logged and reverted:** field renames, joins (restored in their original order) and
+  the layer styles pinned for a map theme. An entry that only wrote files says so, and
+  reverting it needs `delete_files=true`.
