@@ -32,16 +32,151 @@ degrees came out near 90°, and scaling was applied twice. Orogen is designed ar
 - **Schemas come from the code.** Each tool's schema is generated from its typed signature, so
   the schema and the runtime cannot drift apart. Tool search keeps the agent's context small.
 
-## Quick start (development)
+## Setup
+
+You need **QGIS 3.40 or newer** (3.44 LTR and 4.x are tested), **[uv](https://docs.astral.sh/uv/)**
+and **git**. Orogen runs on QGIS's own Python, so there is no separate Python to install.
+
+> **`orogen` is not a global command.** It lives in the project's virtual environment. Run every
+> command below **from the repository folder** and prefix it with `uv run`
+> (`uv run orogen doctor`, not `orogen doctor`).
+
+### Linux (Ubuntu / Debian)
+
+**1. Install QGIS and uv**
 
 ```bash
-scripts/dev/setup.sh            # venv on QGIS's Python, installs the workspace
-uv run orogen doctor            # checks QGIS and starts the headless host
-uv run orogen install --client claude-code   # or cursor, vscode, codex, gemini
+sudo apt install git curl
+git clone https://github.com/satlyst/qgis_mcp.git
+cd qgis_mcp
+sudo scripts/dev/install-qgis-ubuntu.sh            # LTR; use "latest" for the newest release
+curl -LsSf https://astral.sh/uv/install.sh | sh    # then open a new terminal
 ```
 
-`orogen install` writes the client's own config format (project scope by default, `--scope
-user` for all projects, `--print` to see it first). Other transports:
+Other distributions: install QGIS from your package manager or
+[qgis.org](https://qgis.org/download/); `python3 -c "import qgis.core"` must work.
+
+**2. Create the environment**
+
+```bash
+cd qgis_mcp
+scripts/dev/setup.sh                                # venv on QGIS's Python, installs the workspace
+echo 'export PYTHONNOUSERSITE=1' >> ~/.bashrc       # a pip PyQt in ~/.local breaks qgis.core
+```
+
+If QGIS's Python is not `/usr/bin/python3`, run `QGIS_PYTHON=/path/to/python3 scripts/dev/setup.sh`.
+
+**3. Check it**
+
+```bash
+uv run orogen doctor            # finds QGIS, starts the headless host, checks GDAL/PROJ/GRASS
+```
+
+### Windows 10 / 11
+
+**1. Install QGIS, uv and git**
+
+- QGIS: the **standalone installer** from [qgis.org/download](https://qgis.org/download/) (it
+  installs to `C:\Program Files\QGIS x.y.z`), or the OSGeo4W network installer (`C:\OSGeo4W`).
+- uv, in PowerShell:
+  ```powershell
+  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+  ```
+- git: [git-scm.com](https://git-scm.com/download/win).
+
+Open a **new** PowerShell window afterwards so `uv` is on `PATH`. If `uv` is still not found:
+
+```powershell
+$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+```
+
+**2. Create the environment**
+
+```powershell
+git clone https://github.com/satlyst/qgis_mcp.git
+cd qgis_mcp
+powershell -ExecutionPolicy Bypass -File scripts\dev\setup.ps1
+```
+
+The script finds QGIS (OSGeo4W first, else the newest `C:\Program Files\QGIS x.y.z`), makes the
+venv on QGIS's Python and configures it to start with QGIS's own environment, GRASS included.
+With several QGIS installs, choose one:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\dev\setup.ps1 -QgisRoot "C:\Program Files\QGIS 4.4.0"
+```
+
+Run it again after upgrading or moving QGIS. Details: [ADR-0030](docs/adr/0030-windows-support.md).
+
+**3. Check it**
+
+```powershell
+uv run orogen doctor            # finds QGIS, starts the headless host, checks GDAL/PROJ/GRASS
+```
+
+A healthy result ends with `[OK  ] host started ...` and a list of `[OK  ]` checks.
+
+### Connect an AI client
+
+Orogen runs in one of two ways. Pick one (or install both under different names).
+
+**A. Headless:** Orogen starts its own QGIS in the background. Nothing to open.
+
+```bash
+uv run orogen install --client claude-code --scope user
+```
+
+**B. Live in QGIS Desktop:** the agent works in the QGIS window you have open, sees your map
+and selection, and every action appears in a panel where you can pause or revert it.
+
+1. Install the plugin into your QGIS profile.
+
+   Linux:
+   ```bash
+   uv run python packages/orogen-qgis/qgis_plugin/build_plugin.py --install ~/.local/share/QGIS/QGIS4/profiles/default
+   # QGIS 3.x: ~/.local/share/QGIS/QGIS3/profiles/default
+   ```
+   Windows:
+   ```powershell
+   uv run python packages\orogen-qgis\qgis_plugin\build_plugin.py --install "$env:APPDATA\QGIS\QGIS4\profiles\default"
+   # QGIS 3.x: "$env:APPDATA\QGIS\QGIS3\profiles\default"
+   ```
+2. Restart QGIS. Open **Plugins > Orogen > Orogen AI** and press **Start** in the panel (tick
+   "Start the server when QGIS starts" to skip this next time). If the menu is missing, enable
+   **Orogen AI** under Plugins > Manage and Install Plugins > Installed.
+3. Register the desktop server with the client, and check that it sees QGIS:
+   ```bash
+   uv run orogen install --client claude-code --desktop --scope user
+   uv run orogen desktop list      # should list your QGIS, e.g. "qgis-1234 ... QGIS 4.4.0"
+   ```
+
+**Then, for either mode:** start a **new** Claude Code session (`claude`), type `/mcp` and check
+that `orogen` (or `orogen-desktop`) is connected. Ask in plain language, for example:
+
+- "What layers are in my QGIS project?"
+- "Load `/data/dem.tif` (or `C:\data\dem.tif`), compute slope in degrees and show the map."
+- "Buffer the selected features by 500 m and save them as a GeoPackage."
+
+Other clients: `--client cursor`, `vscode`, `codex` or `gemini`. `orogen install` writes the
+client's own config format: project scope by default (the current folder), `--scope user` for
+all projects, `--print` to see it without writing, `--force` to replace an existing entry.
+
+### Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `orogen` / `orogen.exe` is not recognized | Run it as `uv run orogen ...` from the repository folder. |
+| `uv` is not recognized (Windows) | Open a new PowerShell, or `$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"`. |
+| `setup.ps1` cannot be loaded (execution policy) | Start it with `powershell -ExecutionPolicy Bypass -File scripts\dev\setup.ps1`. |
+| `doctor`: cannot import QGIS | Linux: install QGIS's Python bindings (`python3-qgis`) or set `QGIS_PYTHON`. Windows: rerun `setup.ps1`, with `-QgisRoot` if QGIS is not in the usual place. |
+| `doctor`: GRASS provider missing | Linux: `sudo apt install grass`. Windows: the QGIS installers include GRASS; rerun `setup.ps1`. |
+| `orogen desktop list` finds nothing | In QGIS press **Start** in the Orogen panel; the plugin must be enabled. |
+| "DB Manager is no longer installed" (QGIS 4) | A QGIS 4 notice, unrelated to Orogen. Install "DB Manager (community)" if you use it. |
+| Client shows the server as failed | Run `uv run orogen doctor`; start a new client session after `orogen install`. |
+
+### Other transports
+
+`orogen serve` speaks stdio by default (what `orogen install` configures). For HTTP:
 
 ```bash
 uv run orogen serve --transport http          # Streamable HTTP on 127.0.0.1:8410/mcp
@@ -75,6 +210,7 @@ mode = "ask"
 network = true
 [paths]
 allowed = ["~/gis/outputs"]        # writes elsewhere are refused (the temp folder is always allowed)
+# Windows paths: forward slashes or single quotes, "C:/gis/outputs" or 'C:\gis\outputs'
 [tools]
 blocked = ["db.execute"]
 [layers]
@@ -89,17 +225,15 @@ Other clients get a refusal telling the agent to ask the user. See
 
 The Orogen AI plugin lets the agent work in the QGIS window you are using. It sees your map
 and selection, highlights what it means, asks you to click places when it needs them, and
-shows each action in a panel where you can pause it or revert its changes.
+shows each action in a panel where you can pause it or revert its changes. Setup: see
+[Connect an AI client](#connect-an-ai-client), option B. To share the plugin as a file that
+installs through **Plugins > Manage and Install Plugins > Install from ZIP**:
 
 ```bash
-# install the plugin into a QGIS profile (or build a zip with --zip dist/orogen_desktop.zip)
-python packages/orogen-qgis/qgis_plugin/build_plugin.py --install ~/.local/share/QGIS/QGIS3/profiles/default
-# in QGIS: Plugins > Orogen AI, press Start in the panel; then connect a client:
-uv run orogen install --client claude-code --desktop
-uv run orogen desktop list                      # running QGIS instances
+uv run python packages/orogen-qgis/qgis_plugin/build_plugin.py --zip dist/orogen_desktop.zip
 ```
 
-The client then runs `orogen serve --desktop`, which attaches to the running QGIS:
+The client runs `orogen serve --desktop`, which attaches to the running QGIS:
 
 - The plugin listens on 127.0.0.1 only, with a token that changes each time QGIS starts.
 - Approvals for destructive actions appear in QGIS.
