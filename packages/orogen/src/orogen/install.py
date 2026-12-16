@@ -265,17 +265,47 @@ def _run_cli(command: list[str], dry_run: bool, force: bool, remove: list[str] |
     shown = " ".join(_quote(c) for c in command)
     if dry_run:
         return f"Would run:\n\n{shown}"
-    exe = shutil.which(command[0])
+    env = _user_environment()
+    exe = shutil.which(command[0], path=env.get("PATH"))
     if exe is None:
         raise InstallError(f"`{command[0]}` is not on PATH. Run this yourself:\n{shown}")
+    if exe.lower().endswith((".cmd", ".bat")) and any(c in a for a in command for c in "&|<>^%"):
+        # Windows: the client's command is a batch file (code.cmd, an npm claude.cmd), and
+        # cmd.exe would read these characters in the entry as its own syntax.
+        raise InstallError(
+            f"`{command[0]}` is a batch file here, and the entry holds characters that "
+            f"cmd.exe would change (& | < > ^ %). Run this yourself:\n{shown}"
+        )
     if force and remove:
-        subprocess.run([exe, *remove[1:]], capture_output=True, text=True, check=False)  # noqa: S603 - fixed argv, no shell
-    done = subprocess.run([exe, *command[1:]], capture_output=True, text=True, check=False)  # noqa: S603 - fixed argv, no shell
+        _client_cli([exe, *remove[1:]], env)
+    done = _client_cli([exe, *command[1:]], env)
     if done.returncode != 0:
         detail = (done.stderr or done.stdout).strip()
         hint = " (use --force to replace an existing entry)" if not force else ""
         raise InstallError(f"`{shown}` failed{hint}: {detail}")
     return f"Ran: {shown}\n{(done.stdout or '').strip()}".rstrip()
+
+
+def _client_cli(argv: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 - fixed argv, no shell
+        argv, capture_output=True, text=True, check=False, env=env, stdin=subprocess.DEVNULL
+    )
+
+
+def _user_environment() -> dict[str, str]:
+    """The environment for the client's own CLI: the user's ``PATH``, not QGIS's.
+
+    A Python started with QGIS's environment on Windows has QGIS's short, clean ``PATH`` (see
+    :mod:`orogen.qgis_env`); the user's own is then kept in ``OROGEN_USER_PATH``. ``claude`` and
+    ``code`` (and the ``node`` they may need) are found on the user's.
+    """
+    env = dict(os.environ)
+    user_path = env.get("OROGEN_USER_PATH")
+    if user_path:
+        for key in [k for k in env if k.upper() == "PATH"]:
+            del env[key]
+        env["PATH"] = user_path
+    return env
 
 
 def _quote(text: str) -> str:

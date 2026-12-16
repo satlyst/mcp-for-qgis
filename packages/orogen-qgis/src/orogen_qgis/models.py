@@ -16,6 +16,7 @@ one the caller just described.
 from __future__ import annotations
 
 import difflib
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,17 @@ from orogen_qgis.processing_params import (
 from orogen_qgis.runtime import ensure_processing
 
 MODEL_SUFFIX = ".model3"
+
+
+def source_file(model: Any) -> str:
+    r"""The model's ``.model3`` file as the platform writes paths ("" if it has none).
+
+    QGIS 4 answers ``C:/dir/m.model3`` on Windows, QGIS 3 ``C:\dir\m.model3``.
+    """
+    path = model.sourceFilePath()
+    return os.path.normpath(path) if path else ""
+
+
 #: Providers that hold models: the profile's models folder and the project.
 MODEL_PROVIDERS = {"model": "profile", "project": "project"}
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -285,8 +297,8 @@ def _attach_provider(model: Any, file: Path) -> None:
     def known() -> bool:
         return any(
             a.name() == model.name()
-            and a.sourceFilePath()
-            and Path(a.sourceFilePath()).resolve() == file.resolve()
+            and source_file(a)
+            and Path(source_file(a)).resolve() == file.resolve()
             for a in provider.algorithms()
         )
 
@@ -334,7 +346,7 @@ def fresh(model: Any) -> Any:
     """The model as its file defines it now (the registry's copy if it has no file)."""
     from qgis.core import QgsProcessingModelAlgorithm
 
-    path = model.sourceFilePath()
+    path = source_file(model)
     if not path or not Path(path).is_file():
         return model
     current = QgsProcessingModelAlgorithm()
@@ -383,7 +395,7 @@ def run_reference(model: Any) -> str:
     The file path when there is one (any QGIS process can load it, and it is never stale),
     else the registry id.
     """
-    path = model.sourceFilePath()
+    path = source_file(model)
     if path and Path(path).is_file():
         return str(path)
     return str(model.id())
@@ -598,7 +610,7 @@ def describe_model(model: Any) -> ModelInfo:
     help_content = model.helpContent() or {}
     problems = model_problems(model)
     source = MODEL_PROVIDERS.get(provider_id(model), "file")
-    path = model.sourceFilePath() or None
+    path = source_file(model) or None
     return ModelInfo(
         id=public_id(model),
         name=model.name(),
@@ -626,7 +638,7 @@ def summarise_model(model: Any) -> ModelSummary:
         name=model.name(),
         group=model.group(),
         source=MODEL_PROVIDERS.get(provider_id(model), "file"),
-        path=model.sourceFilePath() or None,
+        path=source_file(model) or None,
         inputs=inputs,
         outputs=[{"name": o.name, "type": o.type} for o in output_infos(model)],
         valid=not model_problems(model),

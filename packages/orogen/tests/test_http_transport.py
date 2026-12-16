@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import socket
 from collections.abc import AsyncIterator
 from typing import Any
@@ -184,7 +185,8 @@ def test_token_and_connection_file(tmp_path: Any, monkeypatch: pytest.MonkeyPatc
     try:
         path = ht.connection_file(listener.port)
         ht.write_connection_file(path, listener, "secret-value")
-        assert path.stat().st_mode & 0o777 == 0o600
+        if os.name == "posix":  # Windows: the per-user folder's ACL keeps it private
+            assert path.stat().st_mode & 0o777 == 0o600
         assert json.loads(path.read_text())["url"] == listener.url
     finally:
         listener.sock.close()

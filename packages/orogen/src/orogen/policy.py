@@ -204,9 +204,19 @@ _KEYS = {
 
 def _read(path: Path) -> Policy:
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
         raise PolicyError(f"Cannot read policy file {path}: {exc}") from exc
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        hint = ""
+        if "\\" in text:  # the usual cause on Windows: "C:\gis\out" in double quotes
+            hint = (
+                " In TOML a backslash inside double quotes starts an escape: write Windows "
+                "paths in single quotes ('C:\\gis\\out') or with forward slashes (\"C:/gis/out\")."
+            )
+        raise PolicyError(f"Cannot read policy file {path}: {exc}.{hint}") from exc
     for table, keys in data.items():
         if table not in _KEYS:
             raise PolicyError(f"{path}: unknown section [{table}]; known: "

@@ -8,12 +8,22 @@ research.md); the numbers (transformed coordinates, rounding) are checked agains
 
 from __future__ import annotations
 
+import os
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+
+def symlink_or_skip(link: Path, target: Any) -> None:
+    """Make a symbolic link; skip the test where the user may not (Windows without the
+    Developer Mode setting or an elevated shell)."""
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"cannot create symbolic links here: {exc}")
 
 
 @pytest.fixture
@@ -434,6 +444,10 @@ def test_malformed_host_policy_fails_closed() -> None:
 # --------------------------------------------------------------------------- python
 
 
+#: A library every process can load: itself on POSIX (dlopen(NULL)), kernel32 on Windows.
+LIBC = "kernel32" if os.name == "nt" else None
+
+
 def test_python_execute(project: Any, registry: Any, tmp_path: Path, host_policy: Any,
                         monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
     from orogen_qgis.toolsets.python import PythonToolset
@@ -466,7 +480,7 @@ def test_python_execute(project: Any, registry: Any, tmp_path: Path, host_policy
     )
     assert (
         "ctypes"
-        in err(registry, "python.execute", code="import ctypes; ctypes.CDLL(None)")["message"]
+        in err(registry, "python.execute", code=f"import ctypes; ctypes.CDLL({LIBC!r})")["message"]
     )
     # audit 2026-12-12: threads, the policy itself and UDP got past the guard
     thread = "import threading; threading.Thread(target=print).start()"
@@ -528,7 +542,7 @@ def test_protected_path_patterns_see_through_links(
     make_sites(registry, tmp_path)
     real = tmp_path / "sites.gpkg"
     link = tmp_path / "link.gpkg"
-    link.symlink_to(real)
+    symlink_or_skip(link, real)
     ok(registry, "layers.add", source=str(link), name="linked")
     host_policy.set_current(host_policy.HostPolicy(protected_layers=(str(real),)))
     add = {"layer": "linked", "features": [{"geometry": "POINT (1 1)"}]}

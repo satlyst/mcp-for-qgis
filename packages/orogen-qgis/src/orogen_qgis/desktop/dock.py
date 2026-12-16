@@ -14,12 +14,11 @@ from __future__ import annotations
 
 import html
 import json
-import shutil
 import time
 from datetime import datetime
 from typing import Any
 
-from qgis.PyQt.QtCore import QProcess, Qt, QTimer
+from qgis.PyQt.QtCore import QProcess, QProcessEnvironment, Qt, QTimer
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -41,6 +40,7 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from orogen_qgis.compat import enum
+from orogen_qgis.desktop import userenv
 from orogen_qgis.desktop.server import CallRecord, DesktopServer
 from orogen_qgis.desktop.settings import Settings
 
@@ -384,7 +384,7 @@ class ConnectDialog(QDialog):  # type: ignore[misc]  # PyQt base class
         self.scope.addItem("One project folder", "project")
         self.folder = QLineEdit()
         self.folder.setPlaceholderText("Project folder (for 'One project folder')")
-        self.command = QLineEdit(shutil.which("orogen") or "")
+        self.command = QLineEdit(userenv.which("orogen") or "")
         self.command.setPlaceholderText("Path to the orogen command")
         form.addRow("Client", self.client)
         form.addRow("Where", self.scope)
@@ -451,7 +451,8 @@ class ConnectDialog(QDialog):  # type: ignore[misc]  # PyQt base class
         if self.running:
             return
         args = self.arguments()
-        if not shutil.which(args[0]):
+        program = userenv.which(args[0])
+        if not program:
             self.output.setPlainText(
                 "The orogen command was not found. Install the Orogen server (pip install "
                 "orogen), then fill in its path above, or run this in a terminal:\n\n"
@@ -459,6 +460,12 @@ class ConnectDialog(QDialog):  # type: ignore[misc]  # PyQt base class
             )
             return
         process = QProcess(self)
+        # The user's environment, not QGIS's: on Windows QGIS has its own PATH and Python
+        # variables, with which orogen (another Python) would not start or not find the client.
+        environment = QProcessEnvironment()
+        for key, value in userenv.environment().items():
+            environment.insert(key, value)
+        process.setProcessEnvironment(environment)
         process.setProcessChannelMode(enum(QProcess, "ProcessChannelMode", "MergedChannels"))
         process.readyReadStandardOutput.connect(self._read)
         process.finished.connect(self._finished)
@@ -470,7 +477,7 @@ class ConnectDialog(QDialog):  # type: ignore[misc]  # PyQt base class
         self.run_button.setEnabled(False)
         self.stop_button.setVisible(True)
         self._timer.start(INSTALL_TIMEOUT_S * 1000)
-        process.start(args[0], args[1:])  # orogen install, argv built from fixed choices
+        process.start(program, args[1:])  # orogen install, argv built from fixed choices
 
     def stop(self) -> None:
         """Stop the running command (Cancel, or the dialog closing)."""

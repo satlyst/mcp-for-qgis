@@ -112,25 +112,47 @@ def read(path: Path) -> Instance | None:
         return None
 
 
+def _windows_pid_alive(pid: int) -> bool:  # pragma: no cover - Windows
+    """``pid_alive`` for Windows, where ``os.kill(pid, 0)`` would terminate the process.
+
+    A process that has exited keeps its id while anyone holds a handle to it (its parent's
+    ``Popen`` object, for one), so opening it is not enough: it must not be signalled yet.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel32.OpenProcess(0x00100000 | 0x1000, False, pid)
+    if not handle:
+        # ERROR_ACCESS_DENIED: it exists but belongs to someone else (a service, another user)
+        return bool(ctypes.get_last_error() == 5)  # type: ignore[attr-defined,unused-ignore]
+    try:
+        return bool(kernel32.WaitForSingleObject(handle, 0) == 0x102)  # WAIT_TIMEOUT: running
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def pid_alive(pid: int) -> bool:
     """Whether a process with this id exists (best effort, no signal is delivered)."""
     if pid <= 0:
         return False
-    if sys.platform == "win32":
-        import ctypes
-
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # type: ignore[attr-defined]
-        if not handle:
-            return False
-        ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
-        return True
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    if sys.platform == "win32":  # pragma: no cover - Windows
+        alive = _windows_pid_alive(pid)
+    else:
+        try:
+            os.kill(pid, 0)
+            alive = True
+        except ProcessLookupError:
+            alive = False
+        except PermissionError:
+            alive = True
+    return alive
 
 
 def reachable(instance: Instance, timeout: float = 0.5) -> bool:

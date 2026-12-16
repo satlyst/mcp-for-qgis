@@ -10,6 +10,8 @@ from typing import Any
 
 import pytest
 
+from orogen_protocol import discovery
+
 pytestmark = pytest.mark.qgis
 
 
@@ -292,10 +294,8 @@ def test_watershed_basins_do_not_claim_truncation(tmp_path: Path) -> None:
         assert ("catchment_truncated" in {w.code for w in result.warnings}) is expected
 
 
-@pytest.mark.skipif(os.name == "nt", reason="a child keeps its parent pid on Windows")
 def test_host_exits_when_its_server_is_gone(tmp_path: Path) -> None:
     """Audit 2026-12-12: a host in a long call outlived a killed server."""
-    import signal
     import subprocess
     import sys
     import time
@@ -311,6 +311,8 @@ def test_host_exits_when_its_server_is_gone(tmp_path: Path) -> None:
     host = int(server.stdout.readline())
 
     def gone() -> bool:
+        if os.name == "nt":  # os.kill(pid, 0) would terminate it there
+            return not discovery.pid_alive(host)
         try:
             os.kill(host, 0)
         except ProcessLookupError:
@@ -326,11 +328,18 @@ def test_host_exits_when_its_server_is_gone(tmp_path: Path) -> None:
             break
         time.sleep(0.1)
     assert ready.exists() and not gone()
-    server.send_signal(signal.SIGKILL)
+    server.kill()
     server.wait()
     for _ in range(100):
         if gone():
             return
         time.sleep(0.1)
-    os.kill(host, signal.SIGKILL)
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(host)], capture_output=True, check=False
+        )
+    else:
+        import signal
+
+        os.kill(host, signal.SIGKILL)
     pytest.fail("the host kept running after its server was killed")

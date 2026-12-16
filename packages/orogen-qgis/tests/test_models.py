@@ -714,7 +714,7 @@ def test_fixed_layers_are_stored_as_sources_never_memory(
     made = ok(create(registry, tmp_path / "m.model3", **spec("wells")))
     assert {"fixed_layer_source", "distance_units_unchecked"} <= codes(made)
     stored = made["data"]["steps"][0]["parameters"]["INPUT"]["value"]
-    assert stored.split("|")[0] == str(data["wells"])
+    assert Path(stored.split("|")[0]) == data["wells"]  # QGIS writes C:/... on Windows
     project.clear()  # the model does not need the project it was made in
     result = run(registry, made["data"]["run_with"], {})
     assert result["data"]["outputs"][0]["feature_count"] == 12

@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from mcp import Client
 
+from orogen import hosts
 from orogen.app import OrogenApp
 from orogen.mcp_server import build_server
 
@@ -156,7 +157,7 @@ async def test_read_only_call_survives_a_host_that_just_died(app: OrogenApp) -> 
     async with Client(build_server(app)) as client:
         await client.call_tool("call_tool", {"name": "demo.info"})
         assert app.host._proc is not None
-        app.host._proc.kill()
+        hosts._kill_tree(app.host._proc)  # on Windows python.exe may be a venv launcher
         again = await client.call_tool("call_tool", {"name": "demo.info"})
         assert again.is_error is False
         assert again.structured_content["warnings"][0]["code"] == "host_restarted"

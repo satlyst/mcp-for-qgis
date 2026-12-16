@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from orogen_protocol import ToolError
+from orogen_qgis.paths import real_key
 
 log = logging.getLogger(__name__)
 
@@ -83,8 +84,8 @@ class HostPolicy:
         elif other.write_roots is None:
             roots = self.write_roots
         else:
-            mine = [os.path.realpath(os.path.expanduser(r)) for r in self.write_roots]
-            theirs = [os.path.realpath(os.path.expanduser(r)) for r in other.write_roots]
+            mine = [_root(r) for r in self.write_roots]
+            theirs = [_root(r) for r in other.write_roots]
             kept = {a for a in mine if any(_inside(a, b) for b in theirs)}
             kept |= {b for b in theirs if any(_inside(b, a) for a in mine)}
             roots = tuple(sorted(kept))
@@ -109,17 +110,20 @@ class HostPolicy:
             return False
         ids, sources = _known.setdefault(self.protected_layers, (set(), set()))
         paths = _source_paths(layer)
-        real = {os.path.realpath(p) for p in paths}
-        names = {layer.name(), layer.id(), *paths, *real}
+        real = {real_key(p) for p in paths}
+        names = {layer.name(), layer.id()}
+        files = {os.path.normcase(p) for p in paths} | real
         matched = layer.id() in ids or bool(real & sources)
         for pattern in self.protected_layers:
             if matched:
                 break
-            wanted = {pattern}
+            # Layer names and ids match as written. Files match as the file system sees
+            # them: on Windows without regard to case or to the kind of slash.
+            as_file = {os.path.normcase(pattern)}
             if os.path.isabs(pattern):
-                wanted.add(os.path.realpath(pattern))
-            matched = any(
-                name == w or fnmatch.fnmatchcase(name, w) for w in wanted for name in names
+                as_file.add(real_key(pattern))
+            matched = any(n == pattern or fnmatch.fnmatchcase(n, pattern) for n in names) or any(
+                f == w or fnmatch.fnmatchcase(f, w) for w in as_file for f in files
             )
         if matched:
             ids.add(layer.id())
@@ -137,7 +141,7 @@ class HostPolicy:
         out: set[str] = set()
         for layer in project.mapLayers().values():
             if self.is_protected(layer):
-                out.update(os.path.realpath(p) for p in _source_paths(layer))
+                out.update(real_key(p) for p in _source_paths(layer))
         return out
 
     # ------------------------------------------------------------------ files
@@ -148,11 +152,11 @@ class HostPolicy:
         Raises:
             ToolError: ``path_not_allowed`` or ``protected_layer``.
         """
-        real = os.path.realpath(path)
+        real = real_key(path)
         if self.write_roots is not None:
-            roots = [os.path.realpath(os.path.expanduser(r)) for r in self.write_roots]
+            roots = [_root(r) for r in self.write_roots]
             roots.append(os.path.realpath(tempfile.gettempdir()))
-            if not any(_inside(real, root) for root in roots):
+            if not any(_inside(real, real_key(root)) for root in roots):
                 raise ToolError(
                     f"Writing '{path}' is not allowed by the policy: files may be written only "
                     f"under {', '.join(roots[:-1]) or '(no folders)'} or the temp folder.",
@@ -171,7 +175,13 @@ class HostPolicy:
                 )
 
 
+def _root(folder: str) -> str:
+    """An allowed folder as a real path (for display; compare through ``_inside``)."""
+    return os.path.realpath(os.path.expanduser(folder))
+
+
 def _inside(path: str, root: str) -> bool:
+    path, root = os.path.normcase(path), os.path.normcase(root)
     try:
         return os.path.commonpath([path, root]) == root
     except ValueError:  # different drives on Windows

@@ -216,7 +216,16 @@ def make_token() -> str:
 def connection_file(port: int) -> Path:
     """Where the URL and token are written for local clients and ``orogen install``."""
     runtime = os.environ.get("XDG_RUNTIME_DIR")
-    base = Path(runtime) if runtime else Path(tempfile.gettempdir()) / f"orogen-{_uid()}"
+    if runtime:
+        base = Path(runtime)
+    elif sys.platform == "win32":  # pragma: no cover - Windows
+        # Windows has no file modes: the file is private because the folder is. The user's
+        # local application data is (by its inherited ACL); %TEMP% can be redirected to a
+        # folder that other users can read.
+        local = os.environ.get("LOCALAPPDATA")
+        base = Path(local) if local else Path.home() / "AppData" / "Local"
+    else:
+        base = Path(tempfile.gettempdir()) / f"orogen-{_uid()}"
     return base / "orogen" / f"http-{port}.json"
 
 
@@ -295,8 +304,11 @@ async def serve(
     # uvicorn shuts down gracefully on SIGINT/SIGTERM, then re-raises the signal. With the
     # default SIGTERM action that kills the process before the cleanup below; make it an
     # exception instead, so the connection file is removed and QGIS is stopped.
+    # Windows has no SIGTERM between processes: Ctrl+Break (CTRL_BREAK_EVENT) is its polite stop.
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _raise_interrupt)
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, _raise_interrupt)
     try:
         await uvicorn.Server(config).serve(sockets=[listener.sock])
     finally:

@@ -504,7 +504,7 @@ def make_path(
 ) -> FlowPath:
     """Measure a path given as cells, upstream first."""
     step = step_to_receiver(fd, grid)
-    arr = np.asarray(cells, dtype=np.int64)
+    arr: Any = np.asarray(cells, dtype=np.int64)
     seg = step[arr[:-1]] if arr.size > 1 else np.zeros(0)
     dist = np.concatenate([[0.0], np.cumsum(seg)])
     x, y = grid.xy(arr)
@@ -532,7 +532,7 @@ def smoothed_length(grid: Grid, cells: list[int] | Array) -> float:
     then measured. D8 paths turn in 45° steps and run about 5 % longer than the channel they
     follow; on the Mandakini this gives 81.0 km against 85.2 km (D8) and ≈ 81 km published.
     """
-    arr = np.asarray(cells, dtype=np.int64)
+    arr: Any = np.asarray(cells, dtype=np.int64)
     if arr.size < 2:
         return 0.0
     x, y = grid.xy(arr)

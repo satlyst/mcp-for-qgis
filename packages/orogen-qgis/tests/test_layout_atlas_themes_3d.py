@@ -11,6 +11,7 @@ import itertools
 import os
 import re
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -347,7 +348,7 @@ def test_atlas_pages_follow_their_features(districts: Any, tmp_path: Path) -> No
     assert "atlas_layout" in codes(single)
 
 
-def test_atlas_refuses_what_would_go_wrong(districts: Any) -> None:
+def test_atlas_refuses_what_would_go_wrong(districts: Any, tmp_path: Path) -> None:
     call = districts.call
     assert (
         err(
@@ -386,9 +387,9 @@ def test_atlas_refuses_what_would_go_wrong(districts: Any) -> None:
             assert centre.distance(QgsPointXY(x, y)) < 1  # centred on its point
     finally:
         atlas.endRender()
-    assert err(call("layout.export_atlas", {"layout": "nope", "path": "/tmp/x.pdf"})) == (
-        "not_found"
-    )
+    assert err(
+        call("layout.export_atlas", {"layout": "nope", "path": str(tmp_path / "x.pdf")})
+    ) == ("not_found")
 
 
 def test_atlas_folder_export_obeys_the_write_policy(
@@ -745,6 +746,8 @@ def is_red(c: Any) -> bool:
 
 
 def have_gl() -> bool:
+    if sys.platform in ("win32", "darwin"):  # Qt's own platform plugin has OpenGL
+        return True
     return bool(shutil.which("xvfb-run") or os.environ.get("DISPLAY"))
 
 

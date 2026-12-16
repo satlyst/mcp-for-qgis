@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import shutil
 import time
 from collections.abc import AsyncIterator
@@ -17,6 +16,7 @@ from mcp import Client
 
 from orogen.app import OrogenApp
 from orogen.mcp_server import build_server
+from orogen_protocol import discovery
 
 from .conftest import fake_host
 
@@ -94,7 +94,7 @@ async def test_long_run_returns_a_handle_then_the_result(
 async def test_cancel_kills_the_worker_and_leaves_nothing(
     jobs_app: OrogenApp, tmp_path: Path
 ) -> None:
-    handle = await jobs_app.call("processing.run", {**run_args(tmp_path, SECONDS=30), "wait": 0.5})
+    handle = await jobs_app.call("processing.run", {**run_args(tmp_path, SECONDS=30), "wait": 2})
     job_id = handle["data"]["job_id"]
     assert handle["data"]["state"] == "running"
     assert list(tmp_path.glob(".orogen-*"))  # staging exists while running
@@ -116,7 +116,8 @@ async def test_cancel_kills_the_worker_and_leaves_nothing(
 async def test_jobs_queue_for_a_free_worker(jobs_app: OrogenApp, tmp_path: Path) -> None:
     first = await jobs_app.call(
         "processing.run",
-        {**run_args(tmp_path, SECONDS=1.5), "wait": 0.3},
+        # long enough for the worker process to start (slow on Windows: about a second)
+        {**run_args(tmp_path, SECONDS=4), "wait": 2},
     )
     second = await jobs_app.call(
         "processing.run",
@@ -228,22 +229,23 @@ async def test_progress_reaches_the_mcp_client(jobs_app: OrogenApp, tmp_path: Pa
     assert updates[-1][2] == "working"
 
 
-@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX")
 async def test_cancel_kills_child_processes_and_scratch_files(
     jobs_app: OrogenApp, tmp_path: Path
 ) -> None:
     """Real-data test 03: r.watershed kept running after its worker was killed."""
     info = tmp_path / "child.txt"
     handle = await jobs_app.call(
-        "processing.run", {**run_args(tmp_path, SECONDS=30, CHILD=str(info)), "wait": 1.0}
+        "processing.run", {**run_args(tmp_path, SECONDS=30, CHILD=str(info)), "wait": 2}
     )
     pid_text, marker = info.read_text().split()
     pid = int(pid_text)
     assert Path(marker).exists()  # scratch file in the worker's private temp folder
     await jobs_app.call("jobs.cancel", {"job_id": handle["data"]["job_id"]})
-    await asyncio.sleep(0.3)
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    for _ in range(50):  # the kill is asynchronous, more so on Windows
+        if not discovery.pid_alive(pid):
+            break
+        await asyncio.sleep(0.1)
+    assert not discovery.pid_alive(pid)
     assert not Path(marker).exists()
 
 

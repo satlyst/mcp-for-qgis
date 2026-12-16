@@ -46,7 +46,7 @@ from orogen_qgis.outputs import (
     check_value_ranges,
     summarise_layer,
 )
-from orogen_qgis.paths import is_remote
+from orogen_qgis.paths import is_remote, real_key
 from orogen_qgis.processing_params import (
     LAYER_TYPES,
     RISKY_DEFAULTS,
@@ -838,7 +838,7 @@ def _refuse_in_place_on_protected(
             candidates += [v for v in values.get(info.name) or [] if isinstance(v, QgsMapLayer)]
     for layer in candidates:
         file = layer_file(layer)
-        if rules.is_protected(layer) or (file and os.path.realpath(file) in sources):
+        if rules.is_protected(layer) or (file and real_key(file) in sources):
             raise ToolError(
                 f"{alg.id()} changes its input in place, and '{layer.name()}' is a protected "
                 "layer.",

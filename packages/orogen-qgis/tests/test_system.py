@@ -88,14 +88,20 @@ def test_remote_read_failure(registry: Any, monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_unwritable_tmpdir(registry: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """Real run: TMPDIR unwritable was reported fine (Python fell back to /tmp; QGIS does not)."""
+
+    def set_temp(folder: Any) -> None:
+        for name in ("TMPDIR", "TMP", "TEMP"):  # Qt reads TMP, then TEMP, on Windows
+            monkeypatch.setenv(name, str(folder))
+
     locked = tmp_path / "ro"
     locked.mkdir()
     locked.chmod(0o555)
-    monkeypatch.setenv("TMPDIR", str(locked))
+    set_temp(locked)
     try:
-        if not os.access(locked, os.W_OK):  # root (CI containers) can write anyway
+        # root (CI containers) can write anyway; so can anyone on Windows (no POSIX modes)
+        if os.name == "posix" and not os.access(locked, os.W_OK):
             assert checks(registry.call("system.diagnose", {}))["temp folder"] == "fail"
-        monkeypatch.setenv("TMPDIR", str(tmp_path / "missing"))
+        set_temp(tmp_path / "missing")
         assert checks(registry.call("system.diagnose", {}))["temp folder"] == "fail"
     finally:
         locked.chmod(0o755)

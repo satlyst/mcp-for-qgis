@@ -16,6 +16,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from orogen import qgis_env
+
 _PROBE = r"""
 import json, sys
 out = {"python": sys.executable, "python_version": sys.version.split()[0]}
@@ -58,13 +60,12 @@ def candidates(explicit: str | None = None) -> list[str]:
         found.append(env)
     found.append(sys.executable)
     if sys.platform == "win32":
-        for pattern in (
-            r"C:\OSGeo4W\bin\python-qgis-ltr.bat",
-            r"C:\OSGeo4W\bin\python-qgis.bat",
-            r"C:\Program Files\QGIS *\bin\python-qgis-ltr.bat",
-            r"C:\Program Files\QGIS *\bin\python-qgis.bat",
-        ):
-            found.extend(sorted(glob.glob(pattern), reverse=True))
+        # The interpreter behind each install's python-qgis*.bat; probe() and HostClient add
+        # the environment the script would have set (qgis_env).
+        for root in qgis_env.install_roots():
+            bat = qgis_env.launcher(root)
+            if bat is not None:
+                found.append(qgis_env.interpreter(str(bat)))
     elif sys.platform == "darwin":
         found.extend(sorted(glob.glob("/Applications/QGIS*.app/Contents/MacOS/bin/python3")))
     else:
@@ -84,10 +85,17 @@ def candidates(explicit: str | None = None) -> list[str]:
 
 def probe(python: str, timeout: float = 60.0) -> Probe:
     """Run the import probe in ``python``."""
-    env = {**os.environ, "PYTHONNOUSERSITE": "1", "QT_QPA_PLATFORM": "offscreen"}
+    python = qgis_env.interpreter(python)  # a .bat cannot carry the multi-line probe
+    env = {
+        **os.environ,
+        **qgis_env.environment_for(python),
+        "PYTHONNOUSERSITE": "1",
+        "QT_QPA_PLATFORM": "offscreen",
+    }
     try:
         proc = subprocess.run(  # noqa: S603 - the interpreter path is user/config supplied
             [python, "-c", _PROBE],
+            stdin=subprocess.DEVNULL,  # not the server's stdin: that is the MCP stream
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -119,7 +127,7 @@ def find_qgis_python(explicit: str | None = None) -> tuple[str | None, list[Prob
         p = probe(c)
         probes.append(p)
         if p.ok:
-            return c, probes
+            return p.python, probes  # the interpreter itself, not a .bat launcher
         if explicit and c == explicit:
             break  # an explicit choice that fails should not be silently replaced
     return None, probes

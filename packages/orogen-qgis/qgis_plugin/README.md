@@ -13,4 +13,6 @@ Install into a QGIS profile for development (symlinks the sources, so edits appl
 
     python packages/orogen-qgis/qgis_plugin/build_plugin.py --install PROFILE_DIR --link
 
-`PROFILE_DIR` is a profile folder such as `~/.local/share/QGIS/QGIS3/profiles/default`.
+`PROFILE_DIR` is a profile folder such as `~/.local/share/QGIS/QGIS3/profiles/default`
+(Windows: `%APPDATA%\QGIS\QGIS3\profiles\default`; `QGIS4` for QGIS 4). On Windows `--link`
+makes directory junctions when symbolic links are not allowed.

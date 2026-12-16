@@ -181,3 +181,34 @@ def test_status_line_escapes_names() -> None:
     stopped = SimpleNamespace(listening=False, paused=False, port=0, instance_name="x",
                               error="port <5000> in use", connections=[])  # fmt: skip
     assert "port &lt;5000&gt; in use" in status_html(stopped)
+
+
+def test_plugin_install_enables_it_for_qgis_3_and_4(tmp_path: Path) -> None:
+    """Real QGIS 4 run: the dev install enabled the plugin in QGIS3.ini, which QGIS 4 ignores."""
+    import importlib.util
+
+    script = Path(__file__).parents[1] / "qgis_plugin" / "build_plugin.py"
+    spec = importlib.util.spec_from_file_location("build_plugin", script)
+    assert spec is not None and spec.loader is not None
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+
+    def names(profile: Path) -> list[str]:
+        return [p.name for p in build.settings_files(profile)]
+
+    assert names(tmp_path / "QGIS" / "QGIS4" / "profiles" / "default") == ["QGIS4.ini"]
+    assert names(tmp_path / "QGIS" / "QGIS3" / "profiles" / "default") == ["QGIS3.ini"]
+    fresh = tmp_path / "anywhere"  # cannot tell the version: both
+    assert names(fresh) == ["QGIS3.ini", "QGIS4.ini"]
+    (fresh / "QGIS").mkdir(parents=True)
+    (fresh / "QGIS" / "QGIS4.ini").write_text("[PythonPlugins]\nother=true\n")
+    assert names(fresh) == ["QGIS4.ini"]  # the file QGIS wrote says which one it is
+
+    folder = build.install(fresh, link=True)  # a junction on Windows without Developer Mode
+    assert (folder / "lib" / "orogen_qgis" / "__init__.py").is_file()
+    assert (folder / "lib" / "orogen_protocol" / "__init__.py").is_file()
+    text = (fresh / "QGIS" / "QGIS4.ini").read_text()
+    assert "orogen_desktop=true" in text and "other=true" in text
+    build.install(fresh, link=True)  # again: replaces the links, never what they point at
+    assert (Path(__file__).parents[1] / "src" / "orogen_qgis" / "__init__.py").is_file()
+    assert (fresh / "QGIS" / "QGIS4.ini").read_text().count("orogen_desktop=true") == 1

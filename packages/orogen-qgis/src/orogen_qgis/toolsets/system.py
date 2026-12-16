@@ -154,7 +154,9 @@ def _pyqt_check() -> Check:
     shadow = ""
     if user_site and os.path.isdir(os.path.join(user_site, "PyQt5")):
         shadow = os.path.join(user_site, "PyQt5")
-    if user_site and path.startswith(os.path.realpath(user_site)):
+    if user_site and os.path.normcase(path).startswith(
+        os.path.normcase(os.path.realpath(user_site))
+    ):
         return Check(
             "PyQt",
             "fail",
@@ -315,35 +317,43 @@ def _driver_check() -> Check:
     return Check("GDAL drivers", "ok", f"{count} drivers, including all common formats.")
 
 
+#: The variable that moves QGIS's temp folder (Qt reads TMP, then TEMP, on Windows).
+TEMP_VARIABLE = "TMP" if os.name == "nt" else "TMPDIR"
+
+
 def _disk_check() -> Check:
-    # QGIS writes temporary outputs under QDir.tempPath() (TMPDIR). Python's tempfile silently
-    # falls back to /tmp when TMPDIR is unusable, so it cannot be used to check this.
+    # QGIS writes temporary outputs under QDir.tempPath() (TMPDIR; TMP or TEMP on Windows).
+    # Python's tempfile silently falls back to another folder when that one is unusable, so
+    # it cannot be used to check this.
     from qgis.PyQt.QtCore import QDir
 
-    folder = QDir.tempPath() or os.environ.get("TMPDIR") or tempfile.gettempdir()
+    var = TEMP_VARIABLE
+    folder = QDir.tempPath() or os.environ.get(var) or tempfile.gettempdir()
     if not os.path.isdir(folder):
         return Check(
             "temp folder",
             "fail",
-            f"QGIS's temp folder {folder} does not exist (TMPDIR).",
-            "Set TMPDIR to an existing, writable folder.",
+            f"QGIS's temp folder {folder} does not exist ({var}).",
+            f"Set {var} to an existing, writable folder.",
         )
     try:
         free = shutil.disk_usage(folder).free
     except OSError as exc:
         return Check("temp folder", "fail", f"{folder} is not usable: {exc}",
-                     "Set TMPDIR to a writable folder.")  # fmt: skip
-    writable = os.access(folder, os.W_OK)
+                     f"Set {var} to a writable folder.")  # fmt: skip
     gib = free / 1024**3
-    if not writable:
+    try:  # a real write: os.access says yes for any folder on Windows
+        with tempfile.TemporaryFile(dir=folder):
+            pass
+    except OSError:
         return Check("temp folder", "fail", f"{folder} is not writable.",
-                     "Set TMPDIR to a writable folder.")  # fmt: skip
+                     f"Set {var} to a writable folder.")  # fmt: skip
     if free < MIN_FREE_BYTES:
         return Check(
             "temp folder",
             "warn",
             f"Only {gib:.1f} GiB free in {folder}; temporary Processing outputs may fail.",
-            "Free space or set TMPDIR to a larger disk.",
+            f"Free space or set {var} to a larger disk.",
         )
     return Check("temp folder", "ok", f"{gib:.0f} GiB free in {folder}.")
 

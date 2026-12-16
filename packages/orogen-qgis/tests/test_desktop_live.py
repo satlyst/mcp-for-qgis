@@ -201,7 +201,8 @@ def client(harness: Harness) -> Iterator[Client]:
 
 def test_connection_needs_the_token(harness: Harness) -> None:
     path = harness.connection_file()
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name == "posix":  # Windows: the per-user folder's ACL keeps it private
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     info = json.loads(path.read_text())
     assert info["port"] == harness.port and info["name"] == harness.name
     raw = Client(harness.port, None, handshake=False)
@@ -515,7 +516,7 @@ def test_unload_cleans_up(tmp_path: Path) -> None:
             time.sleep(0.1)
         assert "UNLOADED" in h.lines
         assert not list(h.desk.glob("*.json"))
-        with pytest.raises(ConnectionRefusedError):
+        with pytest.raises((ConnectionRefusedError, TimeoutError)):  # Windows retries: slow
             socket.create_connection(("127.0.0.1", port), timeout=2).close()
         assert h.proc.poll() is None  # QGIS keeps running
     finally:
@@ -534,7 +535,7 @@ def test_reload_replaces_the_plugin_cleanly(tmp_path: Path) -> None:
         ready = next(x for x in h.lines if x.startswith("READY"))
         h.port = int(ready.split()[1])
         assert len(list(h.desk.glob("*.json"))) == 1 and h.token() != old_token
-        with pytest.raises(ConnectionRefusedError):
+        with pytest.raises((ConnectionRefusedError, TimeoutError)):  # Windows retries: slow
             socket.create_connection(("127.0.0.1", old_port), timeout=2).close()
         client = h.client()
         try:
@@ -1043,9 +1044,14 @@ def test_removing_the_input_layer_during_a_run_is_a_clear_error(
 
 def test_connecting_a_client_does_not_freeze_the_window(busy: Harness, tmp_path: Path) -> None:
     """Audit: the Connect dialog ran ``orogen install`` with subprocess.run on the GUI thread."""
-    fake = tmp_path / "orogen"
-    fake.write_text("#!/bin/sh\necho \"args: $*\"\nsleep 1.5\necho 'Added orogen-desktop'\n")
-    fake.chmod(0o755)
+    if os.name == "nt":  # a batch file; ping is the sleep that needs no console
+        fake = tmp_path / "orogen.cmd"
+        sleep = r'@"%SystemRoot%\System32\ping.exe" -n 3 127.0.0.1 >nul'
+        fake.write_text(f"@echo args: %*\n{sleep}\n@echo Added orogen-desktop\n")
+    else:
+        fake = tmp_path / "orogen"
+        fake.write_text("#!/bin/sh\necho \"args: $*\"\nsleep 1.5\necho 'Added orogen-desktop'\n")
+        fake.chmod(0o755)
     busy.send("ticks reset")
     time.sleep(0.3)
     started = time.monotonic()

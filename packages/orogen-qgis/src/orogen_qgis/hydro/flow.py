@@ -629,7 +629,7 @@ def propagate_up(topo: Topology, rcv: Array, values: Array, keep: Array) -> Arra
 def step_to_receiver(fd: FlowDirections, grid: Grid) -> Array:
     """Length in metres of each cell's D8 step to its receiver (0 where there is none)."""
     steps = grid.step_lengths()  # (8, rows)
-    rows = np.repeat(np.arange(grid.rows), grid.cols)
+    rows: Any = np.repeat(np.arange(grid.rows), grid.cols)
     k = fd.k.ravel().astype(np.int64)
     out = np.zeros(k.size)
     has = fd.rcv >= 0

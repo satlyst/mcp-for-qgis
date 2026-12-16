@@ -19,6 +19,13 @@ uv run pre-commit install --hook-type pre-commit --hook-type commit-msg
 You need QGIS 3.40+ installed (its Python provides PyQGIS). On Ubuntu see
 `scripts/dev/install-qgis-ubuntu.sh`; or use the Docker image in `docker/`.
 
+On Windows install QGIS with the standalone installer or OSGeo4W, then run
+`powershell -ExecutionPolicy Bypass -File scripts\dev\setup.ps1` instead of `setup.sh` (run
+it again after a QGIS upgrade; `-QgisRoot` chooses between installs). The commands below are
+the same: the venv starts every Python with QGIS's environment
+([ADR-0030](docs/adr/0030-windows-support.md)). Tests that need POSIX file modes, or symbolic
+links without Developer Mode, skip those parts.
+
 ## Everyday commands
 
 | Task | Command |

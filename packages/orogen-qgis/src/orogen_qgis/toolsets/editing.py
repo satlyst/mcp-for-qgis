@@ -41,7 +41,7 @@ from orogen_qgis.attributes import (
     to_json,
     vector_layer,
 )
-from orogen_qgis.compat import enum, no_geometry_flag
+from orogen_qgis.compat import enum, geometry_equals, no_geometry_flag
 from orogen_qgis.refs import CrsRef, LayerRef
 from orogen_qgis.toolsets.layers import resolve_layer
 
@@ -1152,7 +1152,7 @@ def _read_back(layer: Any, expected: dict[int, tuple[Any, dict[int, Any], Any]],
         if geom is not None and geom.isNull():
             if not feat.geometry().isNull():
                 geoms_changed.append(f"feature {fid}: the geometry was not removed")
-        elif geom is not None and not feat.geometry().equals(geom):
+        elif geom is not None and not geometry_equals(feat.geometry(), geom):
             distance = feat.geometry().hausdorffDistance(geom)
             if distance > 0:
                 geoms_changed.append(f"feature {fid}: moved up to {distance:.3g} "

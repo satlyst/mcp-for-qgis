@@ -18,11 +18,13 @@ import logging
 import os
 import shutil
 import signal
+import subprocess
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from orogen import __version__
+from orogen import __version__, qgis_env
 from orogen_protocol import PROTOCOL_VERSION, framing, jsonrpc
 from orogen_protocol.errors import ErrorCode, ProtocolError
 
@@ -307,7 +309,14 @@ class HostClient(RpcHost):
                 raise
 
     async def _spawn(self) -> None:
-        env = {**os.environ, "PYTHONNOUSERSITE": "1", **self.env}
+        # Windows: QGIS's DLL paths and data folders (runs QGIS's launcher once, then cached).
+        extra = await asyncio.to_thread(qgis_env.environment_for, self.command[0])
+        env = {
+            **os.environ,
+            **extra,
+            "PYTHONNOUSERSITE": "1",
+            **self.env,
+        }
         if self.temp_dir:
             Path(self.temp_dir).mkdir(parents=True, exist_ok=True)
             env.update(TMPDIR=self.temp_dir, TEMP=self.temp_dir, TMP=self.temp_dir)
@@ -320,7 +329,7 @@ class HostClient(RpcHost):
                 env=env,
                 limit=framing.MAX_FRAME_BYTES,
                 # Own process group, so killing the host also kills GRASS/GDAL child processes.
-                start_new_session=os.name == "posix",
+                start_new_session=sys.platform != "win32",
             )
         except OSError as exc:
             raise HostError(f"Could not start the QGIS host {self.command[0]!r}: {exc}") from exc
@@ -413,11 +422,29 @@ class HostClient(RpcHost):
 
 def _kill_tree(proc: asyncio.subprocess.Process) -> None:
     """Kill a host and every process it started (GRASS modules, GDAL utilities)."""
-    if os.name == "posix":
+    if sys.platform != "win32":
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGKILL)
+    elif proc.returncode is None:  # pragma: no cover - Windows
+        # No process groups: taskkill /T walks the tree (a venv's python.exe is a launcher
+        # whose child is the real interpreter, and GRASS/GDAL tools are its children). Only
+        # while the host runs: afterwards its process id may belong to another program.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(  # noqa: S603 - fixed argv
+                [_taskkill(), "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
     with contextlib.suppress(ProcessLookupError):
         proc.kill()
+
+
+def _taskkill() -> str:  # pragma: no cover - Windows
+    root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+    path = os.path.join(root, "System32", "taskkill.exe")
+    return path if os.path.isfile(path) else "taskkill"
 
 
 def _error_code(value: Any) -> ErrorCode:

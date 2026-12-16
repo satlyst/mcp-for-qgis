@@ -11,7 +11,7 @@ from typing import Annotated, Any
 from orogen_protocol import Param, Severity, ToolError, ToolResult, Toolset, tool
 from orogen_qgis import refs
 from orogen_qgis.describe import CrsInfo, crs_info, crs_warnings
-from orogen_qgis.paths import existing_file, writable_target
+from orogen_qgis.paths import existing_file, real_key, writable_target
 from orogen_qgis.refs import CrsRef, FileIn, FileOut
 
 PROJECT_SUFFIXES = (".qgz", ".qgs")
@@ -47,7 +47,8 @@ def _project() -> Any:
 def _info(project: Any) -> ProjectInfo:
     return ProjectInfo(
         title=project.title(),
-        file=project.fileName() or None,
+        # QGIS writes C:/dir/p.qgz on Windows; give the path as the platform writes it
+        file=os.path.normpath(project.fileName()) if project.fileName() else None,
         crs=crs_info(project.crs()),
         layer_count=len(project.mapLayers()),
         unsaved_changes=bool(project.isDirty()),
@@ -68,7 +69,7 @@ def temporary_layers(project: Any) -> dict[str, str]:
     """Layers whose data lives in Processing's temporary folder or in memory (name -> source)."""
     import tempfile
 
-    tmp = os.path.realpath(tempfile.gettempdir())
+    tmp = real_key(tempfile.gettempdir())
     out: dict[str, str] = {}
     for layer in project.mapLayers().values():
         source = layer.source().split("|", 1)[0]
@@ -76,7 +77,7 @@ def temporary_layers(project: Any) -> dict[str, str]:
             out[layer.name()] = "memory"
             continue
         try:
-            real = os.path.realpath(source)
+            real = real_key(source)
         except (OSError, ValueError):
             continue
         if real.startswith(tmp + os.sep) and f"{os.sep}processing_" in real:
@@ -174,7 +175,7 @@ class ProjectToolset(Toolset):
                 )
             target = project.fileName()
         else:
-            same = project.fileName() and path == project.fileName()
+            same = project.fileName() and real_key(path) == real_key(project.fileName())
             target = str(
                 writable_target(
                     path,

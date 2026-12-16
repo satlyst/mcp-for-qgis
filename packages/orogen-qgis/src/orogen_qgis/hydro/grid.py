@@ -178,7 +178,7 @@ def make_grid(
         dx = n * np.cos(centres) * lon_step
         dy = m * lat_step
         mb, _ = _radii(edges[1:-1], a, f)
-        dy_down = np.append(mb * lat_step, dy[-1])
+        dy_down: Any = np.append(mb * lat_step, dy[-1])
         e = math.sqrt(f * (2 - f))
         q = _authalic_q(edges, e)  # includes the (1 - e²) factor
         area = np.abs(a * a * lon_step / 2 * (q[1:] - q[:-1]))

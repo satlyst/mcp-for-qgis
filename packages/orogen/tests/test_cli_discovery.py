@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Satlyst. All rights reserved.
 from __future__ import annotations
 
+import os
 import sys
 from typing import Any
 
@@ -42,9 +43,13 @@ def test_probe_missing_interpreter() -> None:
 
 
 def test_probe_interpreter_without_qgis(tmp_path: pytest.TempPathFactory) -> None:
-    fake = tmp_path / "python"  # type: ignore[operator]
-    fake.write_text("#!/bin/sh\necho 'boom' >&2\nexit 1\n")
-    fake.chmod(0o755)
+    if os.name == "nt":
+        fake = tmp_path / "python.cmd"  # type: ignore[operator]
+        fake.write_text("@echo boom 1>&2\r\n@exit /b 1\r\n")
+    else:
+        fake = tmp_path / "python"  # type: ignore[operator]
+        fake.write_text("#!/bin/sh\necho 'boom' >&2\nexit 1\n")
+        fake.chmod(0o755)
     result = probe(str(fake))
     assert not result.ok
     assert "probe failed" in result.problems[0]

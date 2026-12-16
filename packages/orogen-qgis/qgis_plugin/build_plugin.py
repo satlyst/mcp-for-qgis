@@ -43,6 +43,8 @@ def assemble(target: Path, *, link: bool = False) -> Path:
     folder = target / NAME
     if folder.is_symlink() or folder.is_file():
         folder.unlink()
+    elif getattr(folder, "is_junction", lambda: False)():  # Windows, Python 3.12+
+        folder.rmdir()
     elif folder.exists():
         shutil.rmtree(folder)
     shutil.copytree(HERE / NAME, folder, ignore=_SKIP)
@@ -50,7 +52,7 @@ def assemble(target: Path, *, link: bool = False) -> Path:
     lib.mkdir()
     for name, source in SOURCES.items():
         if link:
-            (lib / name).symlink_to(source, target_is_directory=True)
+            _link(lib / name, source)
         else:
             shutil.copytree(source, lib / name, ignore=_SKIP)
     for name, source in LICENSES.items():
@@ -63,6 +65,22 @@ def assemble(target: Path, *, link: bool = False) -> Path:
         encoding="utf-8",
     )  # fmt: skip
     return folder
+
+
+def _link(link: Path, source: Path) -> None:
+    """Make ``link`` point at the folder ``source`` (edits to the sources apply on reload).
+
+    A symbolic link; on Windows, where making one needs Developer Mode or an elevated shell, a
+    directory junction if that is refused (any user may make one, on the same machine).
+    """
+    try:
+        link.symlink_to(source, target_is_directory=True)
+    except OSError:
+        if sys.platform != "win32":
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(source), str(link))
 
 
 def build_zip(path: Path) -> Path:
@@ -82,8 +100,7 @@ def install(profile: Path, *, link: bool = False, enable: bool = True) -> Path:
     plugins = profile / "python" / "plugins"
     plugins.mkdir(parents=True, exist_ok=True)
     folder = assemble(plugins, link=link)
-    if enable:
-        ini = profile / "QGIS" / "QGIS3.ini"
+    for ini in settings_files(profile) if enable else []:
         ini.parent.mkdir(parents=True, exist_ok=True)
         text = ini.read_text(encoding="utf-8") if ini.exists() else ""
         if f"{NAME}=true" not in text:
@@ -93,6 +110,19 @@ def install(profile: Path, *, link: bool = False, enable: bool = True) -> Path:
                 text += f"\n[PythonPlugins]\n{NAME}=true\n"
             ini.write_text(text, encoding="utf-8")
     return folder
+
+
+def settings_files(profile: Path) -> list[Path]:
+    """The settings files of a profile in which the plugin is enabled.
+
+    QGIS 3 reads ``QGIS/QGIS3.ini``, QGIS 4 ``QGIS/QGIS4.ini``. The files that exist are used;
+    in a new profile the one its path names (``.../QGIS/QGIS4/profiles/default``), else both.
+    """
+    names = ["QGIS3.ini", "QGIS4.ini"]
+    found = [n for n in names if (profile / "QGIS" / n).exists()]
+    if not found:
+        found = [n for n in names if n.removesuffix(".ini") in profile.parts] or names
+    return [profile / "QGIS" / n for n in found]
 
 
 def main(argv: list[str] | None = None) -> int:

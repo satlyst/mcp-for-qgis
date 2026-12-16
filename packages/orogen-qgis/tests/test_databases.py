@@ -19,6 +19,16 @@ from typing import Any
 
 import pytest
 
+
+def symlink_or_skip(link: Path, target: Any) -> None:
+    """Make a symbolic link; skip the test where the user may not (Windows without the
+    Developer Mode setting or an elevated shell)."""
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"cannot create symbolic links here: {exc}")
+
+
 pytestmark = pytest.mark.qgis
 
 
@@ -187,15 +197,15 @@ def test_host_uses_the_test_profile_not_the_users(qgis_app: Any) -> None:
 
     root = runtime.profile_root()
     assert root and root == os.environ["OROGEN_QGIS_PROFILE"]
-    assert QgsApplication.qgisSettingsDirPath().startswith(root)
-    assert QgsSettings().fileName().startswith(root)
+    assert Path(root) in Path(QgsApplication.qgisSettingsDirPath()).parents
+    assert Path(root) in Path(QgsSettings().fileName()).parents
     am = QgsApplication.authManager()
     auth_db = (
         am.authenticationDatabasePath()
         if hasattr(am, "authenticationDatabasePath")
         else QgsApplication.qgisAuthDatabaseFilePath()
     )
-    assert auth_db.startswith(root)
+    assert Path(root) in Path(auth_db).parents
 
 
 def test_lexical_dialects_say_what_was_refused_and_why(qgis_app: Any) -> None:
@@ -569,7 +579,7 @@ def test_gpkg_writes_obey_the_write_policy(
     )
     ok(registry.call("db.add_layer", {"connection": "work", "table": "basins", "name": "mapped"}))
     link = tmp_path / "link.gpkg"
-    link.symlink_to(path)
+    symlink_or_skip(link, path)
     delete = "delete from basins where pk = 1"
 
     # A protected layer's file cannot be changed through SQL, by any name for the file.

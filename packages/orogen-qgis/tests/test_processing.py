@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Satlyst
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -186,7 +187,10 @@ def test_output_paths_are_protected(
     err(registry.call("processing.run", args), "already_exists")
     # the file is now open as a project layer, so even overwrite=true is refused
     err(registry.call("processing.run", {**args, "overwrite": True}), "output_in_use")
-    missing = {**args, "parameters": {**args["parameters"], "OUTPUT": "/no/such/dir/x.gpkg"}}
+    missing = {
+        **args,
+        "parameters": {**args["parameters"], "OUTPUT": str(tmp_path / "no" / "such" / "x.gpkg")},
+    }
     err(registry.call("processing.run", missing), "not_found")
 
 
@@ -284,9 +288,13 @@ def test_enum_values_index_or_static_label(registry: Any) -> None:
     assert _enum_value(cap, describe_parameter(cap), 1) == 1
     enc = reg.algorithmById("native:dxfexport").parameterDefinition("ENCODING")
     info = describe_parameter(enc)
-    assert info.default == "ISO-8859-1"
+    # QGIS lists the system's own encoding first and makes it the default: ISO-8859-1 on
+    # Linux, the ANSI code page on Windows (cp1252 in Western Europe)
+    first = info.options[0].value
+    assert first == ("ISO-8859-1" if os.name == "posix" else enc.options()[0])
+    assert info.default == first
     assert _enum_value(enc, info, "ISO-8859-2") == "ISO-8859-2"
-    assert _enum_value(enc, info, 0) == "ISO-8859-1"
+    assert _enum_value(enc, info, 0) == first
 
 
 def test_run_refuses_when_no_output_requested(

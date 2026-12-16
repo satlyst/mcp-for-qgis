@@ -24,6 +24,15 @@ def enum_int(value: Any) -> int:
     return int(getattr(value, "value", value))
 
 
+def geometry_equals(a: Any, b: Any) -> bool:
+    """Whether two geometries have the same type and the same vertices in the same order.
+
+    ``QgsGeometry.equals`` until QGIS 4.2, which deprecates it for ``isExactlyEqual``.
+    """
+    exact = getattr(a, "isExactlyEqual", None)
+    return bool(exact(b) if exact is not None else a.equals(b))
+
+
 def no_geometry_flag() -> Any:
     """The feature-request flag that skips geometries."""
     from qgis.core import Qgis, QgsFeatureRequest

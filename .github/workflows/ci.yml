@@ -55,6 +55,27 @@ jobs:
           name: coverage-unit
           path: coverage.xml
 
+  windows:
+    # The server and the protocol on Windows (ADR-0030). No QGIS here: the QGIS suite on
+    # Windows is run by hand with scripts/dev/setup.ps1 until there is a runner image with QGIS.
+    name: Unit tests on Windows (Python ${{ matrix.python }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - run: uv sync
+      - name: mypy (strict), as Windows sees the platform branches
+        run: uv run mypy packages/orogen-protocol/src packages/orogen/src packages/orogen-qgis/src
+      - name: Unit tests (no QGIS)
+        run: uv run pytest -m "not qgis"
+
   qgis:
     name: Integration (QGIS ${{ matrix.qgis }})
     runs-on: ubuntu-latest

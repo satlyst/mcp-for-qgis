@@ -87,7 +87,7 @@ def mean_elevation(dem: Any, extent: Any, crs: Any) -> float:
 
 
 def package_paths() -> list[str]:
-    """The folders holding ``orogen_qgis`` and ``orogen_protocol`` as this process runs them.
+    """The folders a child Python needs on its path: ``orogen_qgis``, ``orogen_protocol``, ``qgis``.
 
     A plugin installed from a zip keeps both in its own ``lib`` folder, which only the
     running QGIS has on ``sys.path``: the child must be told.
@@ -100,6 +100,14 @@ def package_paths() -> list[str]:
         folder = str(Path(package.__file__ or "").resolve().parents[1])
         if folder not in found:
             found.append(folder)
+    # QGIS Desktop for Windows and macOS keeps the ``qgis`` package in a folder of its own,
+    # which it puts on ``sys.path`` itself: a new Python does not know it. (On Linux it is in
+    # the system's site packages, which every Python there has.)
+    import qgis
+
+    home = Path(qgis.__file__ or "").resolve().parents[1]
+    if home.name not in ("site-packages", "dist-packages") and str(home) not in found:
+        found.append(str(home))
     return found
 
 
@@ -115,10 +123,15 @@ def launcher() -> tuple[list[str], dict[str, str]]:
     env = dict(os.environ)
     inherited = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
     env["PYTHONPATH"] = os.pathsep.join([*package_paths(), *inherited])
-    if sys.platform in ("win32", "cygwin", "darwin"):
+    native_gl = sys.platform in ("win32", "cygwin", "darwin")
+    if native_gl:
         # Not the host's own setting: it may run offscreen, where a 3D render never finishes.
         env.pop("QT_QPA_PLATFORM", None)
         return [], env
+    return _x11_launcher(env)
+
+
+def _x11_launcher(env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
     env["QT_QPA_PLATFORM"] = "xcb"
     env.pop("WAYLAND_DISPLAY", None)
     xvfb = shutil.which("xvfb-run")
@@ -139,6 +152,13 @@ def python() -> str:
     name = os.path.basename(sys.executable).lower()
     if name.startswith("python"):
         return sys.executable
+    if sys.platform == "win32":
+        # QGIS Desktop's own python.exe (apps\Python3xx); "python3" on PATH is usually the
+        # Microsoft Store stub or another Python that cannot import qgis.
+        for folder in (sys.exec_prefix, sys.base_exec_prefix):
+            exe = os.path.join(folder, "python.exe")
+            if os.path.isfile(exe):
+                return exe
     return shutil.which("python3") or sys.executable
 
 
@@ -169,6 +189,9 @@ def run(spec: dict[str, Any], folder: Path, timeout: float, layers: Iterable[Any
     # its own process group: on timeout xvfb-run, Xvfb and QGIS all go, none is orphaned
     proc = subprocess.Popen(  # noqa: S603 - our interpreter, module and spec path
         cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        # Never the host's own stdin (the protocol pipe). On Windows a child that inherits a
+        # pipe on which its parent is waiting to read stalls as soon as it looks at it.
+        stdin=subprocess.DEVNULL,
         start_new_session=True,
     )  # fmt: skip
     try:
@@ -215,11 +238,13 @@ def _signal_group(proc: subprocess.Popen[str]) -> None:
     import signal
 
     try:
-        if hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:  # pragma: no cover - Windows
+        if sys.platform == "win32":
+            # No process groups. A venv's python.exe is a launcher whose job object takes
+            # the real interpreter (QGIS) down with it.
             proc.kill()
-    except ProcessLookupError:
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):  # PermissionError: already gone (Windows)
         pass
 
 

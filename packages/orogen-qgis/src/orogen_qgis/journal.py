@@ -41,7 +41,8 @@ from typing import Any
 
 from orogen_protocol import ToolError, ToolSpec
 from orogen_qgis import policy, waiting
-from orogen_qgis.compat import no_geometry_flag
+from orogen_qgis.compat import geometry_equals, no_geometry_flag
+from orogen_qgis.paths import real_key
 
 log = logging.getLogger(__name__)
 
@@ -339,7 +340,7 @@ class Entry:
     @property
     def touches(self) -> frozenset[str]:
         """Everything this entry changed (layers, project parts, files)."""
-        files = {f"file:{os.path.realpath(f.path)}" for f in self.files}
+        files = {f"file:{real_key(f.path)}" for f in self.files}
         return frozenset(files).union(*(c.touches for c in self.changes))
 
     @property
@@ -1142,7 +1143,7 @@ def diff(before: ProjectState, after: ProjectState, recorder: Recorder) -> list[
                           before=data, layer_id=data.layer_id, problem=data.problem))  # fmt: skip
     for path in recorder.deleted:
         out.append(Change("file_deleted", f"deleted {path}",
-                          frozenset({f"file:{os.path.realpath(path)}"}),
+                          frozenset({f"file:{real_key(path)}"}),
                           problem="deleted files cannot be restored"))  # fmt: skip
     return out
 
@@ -1168,7 +1169,7 @@ def _job_outputs(changes: list[Change], project: Any, noted: list[FileWrite]) ->
     """
     from qgis.core import QgsProviderRegistry
 
-    known = {os.path.realpath(f.path) for f in noted}
+    known = {real_key(f.path) for f in noted}
     out: list[FileWrite] = []
     for change in changes:
         layer = project.mapLayer(change.layer_id) if change.kind == "layer_added" else None
@@ -1176,7 +1177,7 @@ def _job_outputs(changes: list[Change], project: Any, noted: list[FileWrite]) ->
             continue
         parts = QgsProviderRegistry.instance().decodeUri(layer.providerType(), layer.source())
         path = str(parts.get("path") or layer.source().split("|")[0])
-        real = os.path.realpath(path)
+        real = real_key(path)
         if not os.path.isfile(path) or real in known:
             continue
         existed = _take_planned_file(real)
@@ -1211,7 +1212,7 @@ def _take_planned_file(real: str) -> bool | None:
     """Whether a planned output file existed before its run; None if no plan names it."""
     for files in _PLANNED.values():
         for item in files:
-            if os.path.realpath(item[0]) == real:
+            if real_key(item[0]) == real:
                 files.remove(item)
                 return item[1]
     return None
@@ -1817,7 +1818,7 @@ def _same_geometry(a: Any, b: Any) -> bool:
     """Geometry equality that counts two missing geometries as equal (QGIS does not)."""
     if a.isNull() or b.isNull():
         return bool(a.isNull() and b.isNull())
-    return bool(a.equals(b))
+    return geometry_equals(a, b)
 
 
 # --------------------------------------------------------------------------- module state

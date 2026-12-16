@@ -311,6 +311,7 @@ async def test_model_runs_on_a_background_worker(qgis_python: str, tmp_path: Pat
 
 async def test_http_session_with_real_qgis(qgis_python: str, tmp_path: Path) -> None:
     """`orogen serve --transport http`: token, real tools with output schemas, resources."""
+    import signal
     import subprocess
 
     from mcp.client.streamable_http import streamable_http_client
@@ -325,7 +326,11 @@ async def test_http_session_with_real_qgis(qgis_python: str, tmp_path: Path) -> 
     }
     command = [sys.executable, "-m", "orogen", "serve", "--transport", "http", "--port", "0",
                "--qgis-python", qgis_python, "--log-level", "WARNING"]  # fmt: skip
-    proc = subprocess.Popen(command, env=env, stderr=subprocess.PIPE, text=True)
+    # Windows has no SIGTERM: its polite stop is Ctrl+Break, sent to a process group.
+    group = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    proc = subprocess.Popen(
+        command, env=env, stderr=subprocess.PIPE, text=True, creationflags=group
+    )
     try:
         assert proc.stderr is not None
         url = ""
@@ -349,9 +354,16 @@ async def test_http_session_with_real_qgis(qgis_python: str, tmp_path: Path) -> 
             prompt = await client.get_prompt("watershed-delineation", {"task": "test"})
             assert "No layers are loaded." in prompt.messages[0].content.text
     finally:
-        proc.terminate()
-        proc.wait(timeout=60)
-    assert proc.returncode == 0  # SIGTERM shuts down cleanly ...
+        if os.name == "nt":
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            proc.terminate()
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise
+    assert proc.returncode == 0  # SIGTERM (Ctrl+Break) shuts down cleanly ...
     assert not list((tmp_path / "orogen").glob("http-*.json"))  # ... and removes the file
 
 
@@ -362,7 +374,7 @@ async def test_safety_end_to_end(qgis_python: str, tmp_path: Path) -> None:
     out = tmp_path / "out"
     out.mkdir()
     policy = tmp_path / "orogen.toml"
-    policy.write_text(f'[permissions]\nmode = "ask"\n[paths]\nallowed = ["{out}"]\n'
+    policy.write_text(f'[permissions]\nmode = "ask"\n[paths]\nallowed = ["{out.as_posix()}"]\n'
                       '[layers]\nprotected = ["keep"]\n')  # fmt: skip
     asked: list[str] = []
 

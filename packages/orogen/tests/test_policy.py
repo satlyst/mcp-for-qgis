@@ -52,7 +52,7 @@ def test_project_can_only_tighten(tmp_path: Path) -> None:
 mode = "allow"
 python = true
 [paths]
-allowed = ["{tmp_path / "gis"}"]
+allowed = ["{(tmp_path / "gis").as_posix()}"]
 [layers]
 protected = ["parcels"]
 """,

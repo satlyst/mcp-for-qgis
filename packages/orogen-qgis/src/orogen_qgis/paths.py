@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from orogen_protocol import ToolError
@@ -14,6 +15,16 @@ _REMOTE_PREFIXES = ("/vsicurl/", "/vsis3/", "/vsigs/", "/vsiaz/", "/vsiadls/", "
 def is_remote(source: str) -> bool:
     """True for URLs and GDAL virtual network paths, which cannot be checked on disk."""
     return "://" in source or source.startswith(_REMOTE_PREFIXES)
+
+
+def real_key(path: str | os.PathLike[str]) -> str:
+    r"""The identity of a file, for comparing two paths (never for display or for opening).
+
+    Symbolic links are resolved. On Windows the case is folded and the separators are made
+    the same as well, because ``C:/Data/A.gpkg`` (as QGIS writes it) and ``c:\data\a.gpkg``
+    are one file there; so are an 8.3 short path and its long form.
+    """
+    return os.path.normcase(os.path.realpath(path))
 
 
 def existing_file(path: str, what: str = "file") -> Path:

@@ -85,6 +85,7 @@ def test_files_with_comments_are_not_rewritten(tmp_path: Path) -> None:
 
 def test_codex_toml_tables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # Path.home() on Windows
     path = tmp_path / ".codex" / "config.toml"
     path.parent.mkdir()
     path.write_text(
@@ -111,27 +112,60 @@ def test_codex_toml_tables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def fake_cli(folder: Path, name: str) -> Path:
+    """A stand-in for a client's CLI that logs its arguments, one call per line."""
     log = folder / f"{name}.log"
+    if os.name == "nt":  # a batch file, as code.cmd and an npm-installed claude.cmd are
+        logger = folder / "log_args.py"
+        logger.write_text(
+            "import sys\nwith open(sys.argv[1], 'a') as f:\n"
+            "    f.write(' '.join(sys.argv[2:]) + '\\n')\n"
+        )
+        script = folder / f"{name}.cmd"
+        script.write_text(f'@"{sys.executable}" "{logger}" "{log}" %*\n')
+        return log
     script = folder / name
     script.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     return log
 
 
-@pytest.mark.skipif(os.name == "nt", reason="shell-script stand-ins for the client CLIs")
 def test_user_scope_uses_the_client_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     claude_log, code_log = fake_cli(tmp_path, "claude"), fake_cli(tmp_path, "code")
     monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("OROGEN_USER_PATH", raising=False)  # never the user's real claude
     inst.install("claude-code", scope="user", project_dir=tmp_path, launch=STDIO, force=True)
     calls = claude_log.read_text().splitlines()
     assert calls[0] == "mcp remove orogen -s user"
     assert calls[1].startswith("mcp add-json orogen {") and calls[1].endswith("--scope user")
+    # the entry arrives whole, also through a batch file's %* on Windows
+    sent = json.loads(calls[1][len("mcp add-json orogen ") : -len(" --scope user")])
+    assert sent == inst.entry("claude-code", STDIO)
     inst.install("vscode", scope="user", project_dir=tmp_path, launch=HTTP)
     assert '"name": "orogen"' in code_log.read_text()
+
+    # the user's PATH wins over the one QGIS's launcher leaves a Windows process with
+    monkeypatch.setenv("OROGEN_USER_PATH", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path / "qgis-only"))
+    inst.install("claude-code", scope="user", project_dir=tmp_path, launch=STDIO, force=True)
+    assert len(claude_log.read_text().splitlines()) == 4
+    monkeypatch.delenv("OROGEN_USER_PATH")
 
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
     with pytest.raises(inst.InstallError, match=r"not on PATH\. Run this yourself"):
         inst.install("claude-code", scope="user", project_dir=tmp_path, launch=STDIO)
+
+
+def test_batch_file_cli_refuses_what_cmd_would_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows: code.cmd and an npm claude.cmd pass arguments through cmd.exe."""
+    monkeypatch.setattr(inst.shutil, "which", lambda name, path=None: f"C:/tools/{name}.CMD")
+    ran: list[list[str]] = []
+    monkeypatch.setattr(inst, "_client_cli", lambda argv, env: ran.append(argv))
+    risky = inst.Launch("stdio", command="C:/R&D/python.exe", args=("-m", "orogen", "serve"))
+    with pytest.raises(inst.InstallError, match=r"batch file.*Run this yourself"):
+        inst.install("claude-code", scope="user", project_dir=tmp_path, launch=risky)
+    assert ran == []  # nothing was run, not even the removal of the old entry
 
 
 def test_cli_print_and_unsupported_scope(

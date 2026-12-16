@@ -2892,7 +2892,7 @@ def update_statistics(conn: Conn) -> None:
 
 def reload_layers(conn: Conn) -> list[str]:
     """Reload project layers that read this database, so maps show the new data."""
-    from qgis.core import QgsDataSourceUri, QgsProject
+    from qgis.core import QgsDataSourceUri, QgsProject, QgsProviderRegistry
 
     target = _db_identity(conn.spec.kind, conn.uri, conn.path)
     names = []
@@ -2908,7 +2908,10 @@ def reload_layers(conn: Conn) -> list[str]:
         }.get(prov)
         path = None
         if prov in ("ogr", "gdal"):
-            path = layer.source().split("|", 1)[0].replace("GPKG:", "").rsplit(":", 1)[0]
+            # decodeUri knows "file|layername=x" and "GPKG:file:table"; splitting on ":" by
+            # hand cut a Windows path at its drive letter.
+            parts = QgsProviderRegistry.instance().decodeUri(prov, layer.source())
+            path = str(parts.get("path") or "") or layer.source().split("|", 1)[0]
             kind = "geopackage"
         if kind is None:
             continue
@@ -2927,9 +2930,9 @@ def _db_identity(kind: str, uri: str, path: str | None) -> tuple[str, ...]:
 
     if path:
         try:
-            return (kind, str(Path(path).resolve()))
+            return (kind, os.path.normcase(Path(path).resolve()))
         except OSError:
-            return (kind, path)
+            return (kind, os.path.normcase(path))
     u = QgsDataSourceUri(uri)
     return (kind, u.service(), u.host(), u.port(), u.database())
 
