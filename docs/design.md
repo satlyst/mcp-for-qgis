@@ -257,7 +257,7 @@ packages/
                                           discovery                     tests/   (proprietary)
 docs/               design doc, ADRs, research (benchmarks)
 scripts/ci/         check_boundaries, check_spdx, check_licenses, check_commit_msg
-scripts/dev/        setup.sh, setup.ps1 (Windows), install-qgis-ubuntu.sh
+scripts/dev/        setup.sh, setup.ps1 (Windows), install-qgis-ubuntu.sh, install-qgis-windows.ps1
 docker/             Dockerfile.dev (qgis/qgis base)
 skills/  examples/  tests/e2e/   (planned content)
 ```

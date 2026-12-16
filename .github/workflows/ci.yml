@@ -56,8 +56,8 @@ jobs:
           path: coverage.xml
 
   windows:
-    # The server and the protocol on Windows (ADR-0030). No QGIS here: the QGIS suite on
-    # Windows is run by hand with scripts/dev/setup.ps1 until there is a runner image with QGIS.
+    # The server and the protocol on Windows (ADR-0030), without QGIS; windows-qgis below runs
+    # the QGIS suite.
     name: Unit tests on Windows (Python ${{ matrix.python }})
     runs-on: windows-latest
     strategy:
@@ -75,6 +75,51 @@ jobs:
         run: uv run mypy packages/orogen-protocol/src packages/orogen/src packages/orogen-qgis/src
       - name: Unit tests (no QGIS)
         run: uv run pytest -m "not qgis"
+
+  windows-qgis:
+    # The QGIS suite on Windows, set up the way the README tells users to (ADR-0030). No PostGIS:
+    # Windows runners cannot run Linux service containers, so the database tests skip here (the
+    # Linux job runs them).
+    name: Integration on Windows (QGIS ${{ matrix.qgis }})
+    runs-on: windows-latest
+    needs: windows
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis: ["3.44", "latest"]   # current LTR and the newest release
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Long-named temp folder (the default is an 8.3 path, C:\Users\RUNNER~1\...)
+        run: |
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Find the QGIS installer
+        id: qgis
+        run: scripts\dev\install-qgis-windows.ps1 -Series ${{ matrix.qgis }} -ResolveOnly
+      - name: Cache the QGIS installer
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\qgis-installer
+          key: qgis-msi-${{ steps.qgis.outputs.msi }}
+      - name: Install QGIS ${{ steps.qgis.outputs.version }}
+        run: >
+          scripts\dev\install-qgis-windows.ps1 -Msi ${{ steps.qgis.outputs.msi }}
+          -Download "${{ runner.temp }}\qgis-installer"
+      - name: Venv on QGIS's Python (scripts\dev\setup.ps1, as in the README)
+        run: >
+          powershell -ExecutionPolicy Bypass -File scripts\dev\setup.ps1
+          -QgisRoot "${{ steps.qgis.outputs.root }}"
+      - name: orogen doctor
+        run: uv run orogen doctor
+      - name: QGIS integration + end-to-end tests
+        run: uv run pytest -m qgis
 
   qgis:
     name: Integration (QGIS ${{ matrix.qgis }})

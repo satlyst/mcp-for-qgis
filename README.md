@@ -78,6 +78,11 @@ uv run orogen doctor            # finds QGIS, starts the headless host, checks G
 
 - QGIS: the **standalone installer** from [qgis.org/download](https://qgis.org/download/) (it
   installs to `C:\Program Files\QGIS x.y.z`), or the OSGeo4W network installer (`C:\OSGeo4W`).
+  Or unattended, from an **elevated** PowerShell in the cloned repository (it checks the
+  installer's SHA-256; `-Series 3.44` for the LTR):
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\dev\install-qgis-windows.ps1
+  ```
 - uv, in PowerShell:
   ```powershell
   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"

@@ -86,7 +86,11 @@ showed where Windows differs:
   Processing, canvas image, 3D view, project save). QGIS 4.4 also needed two changes that are
   not about Windows: `QgsGeometry.equals` is deprecated for `isExactlyEqual`, and a model's
   file path comes with forward slashes.
-- Not covered yet: a Windows job in CI with QGIS installed (unit tests run there; the QGIS
-  suite is run by hand with `setup.ps1`), PostGIS and network tests on Windows, and macOS.
+- CI runs on Windows too: unit tests and mypy (`windows`), and the QGIS suite on the current
+  LTR and the newest release (`windows-qgis`). That job installs QGIS with
+  `scripts/dev/install-qgis-windows.ps1` (newest installer of the series, SHA-256 checked,
+  cached) and sets it up with `setup.ps1`, the way the README tells users.
+- Not covered yet: PostGIS tests on Windows (runners cannot run Linux service containers; the
+  Linux job covers them), network tests, and macOS.
 - Not solved here (true on Linux too): a server installed outside QGIS's Python needs
   `orogen-qgis` installed into QGIS's Python, which on Windows is under `Program Files`.
