@@ -80,6 +80,50 @@ def test_grass_without_binaries(registry: Any, monkeypatch: pytest.MonkeyPatch) 
     assert system._grass_check().status == "fail"
 
 
+def test_grass_gets_a_second_chance(registry: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real CI run (fresh Windows): QGIS's first "grass -v" in a process found nothing and the
+    next ones worked, so QGIS 3 loaded no GRASS algorithm for the session."""
+    from qgis.core import QgsApplication
+
+    from orogen_qgis import runtime
+
+    runtime.ensure_processing()
+    provider = QgsApplication.processingRegistry().providerById("grass")
+    if provider is None:
+        pytest.skip("no GRASS provider in this QGIS")
+    calls: list[bool] = []
+
+    class Flaky:
+        version: str | None = None
+
+        @staticmethod
+        def installedVersion(run: bool = False) -> str | None:
+            calls.append(run)
+            if len(calls) == 1:
+                return None
+            Flaky.version = "8.5.0"
+            return Flaky.version
+
+    reloaded: list[bool] = []
+    monkeypatch.setattr(runtime, "grass_utils", lambda: Flaky)
+    monkeypatch.setattr(provider, "algorithms", lambda: [])  # as QGIS 3 left it
+    monkeypatch.setattr(provider, "refreshAlgorithms", lambda: reloaded.append(True))
+    assert runtime.ready_grass() is True
+    assert calls == [True, True] and reloaded == [True]  # asked again, then reloaded
+    calls.clear()
+    assert runtime.ready_grass() is True and calls == []  # known: GRASS is not run again
+
+    class Never:
+        version: str | None = None
+
+        @staticmethod
+        def installedVersion(run: bool = False) -> None:
+            calls.append(run)
+
+    monkeypatch.setattr(runtime, "grass_utils", lambda: Never)
+    assert runtime.ready_grass() is False and calls == [True] * runtime.GRASS_RETRIES
+
+
 def test_remote_read_failure(registry: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(system, "REMOTE_TEST", "/vsicurl/http://127.0.0.1:9/missing.tif")
     res = registry.call("system.diagnose", {"network": True})

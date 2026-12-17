@@ -238,16 +238,7 @@ def _provider_fix(pid: str) -> str:
 
 
 def _grass_check() -> Check:
-    utils: Any = None
-    for module, name in (
-        ("grassprovider.grass_utils", "GrassUtils"),
-        ("grassprovider.Grass7Utils", "Grass7Utils"),
-    ):
-        try:
-            utils = getattr(__import__(module, fromlist=[name]), name)
-            break
-        except (ImportError, AttributeError):
-            continue
+    utils: Any = runtime.grass_utils()
     if utils is None:
         return Check("GRASS", "skip", "Could not inspect the GRASS provider.")
     binary = None

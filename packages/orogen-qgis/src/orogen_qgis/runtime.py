@@ -126,8 +126,60 @@ def ensure_processing() -> Any:
         from orogen_qgis.hydro.provider import register
 
         register()
+        ready_grass()
         _PROCESSING_READY = True
     return QgsApplication.processingRegistry()
+
+
+#: Times GRASS is asked again when QGIS's first check of it found nothing.
+GRASS_RETRIES = 2
+
+
+def grass_utils() -> Any:
+    """QGIS's GRASS helper class (``GrassUtils``, ``Grass7Utils`` before QGIS 3.36), or None."""
+    import importlib
+
+    for module, name in (
+        ("grassprovider.grass_utils", "GrassUtils"),
+        ("grassprovider.Grass7Utils", "Grass7Utils"),
+    ):
+        try:
+            return getattr(importlib.import_module(module), name)
+        except (ImportError, AttributeError):
+            continue
+    return None
+
+
+def ready_grass() -> bool:
+    """Make sure QGIS knows GRASS works when it does; True if GRASS answered.
+
+    QGIS checks GRASS by running ``grass -v``. On a fresh Windows machine (CI) the first such
+    run in a QGIS process gave nothing usable and the next ones worked. QGIS 3 checks once,
+    while Processing starts, and then has no GRASS algorithm for the whole session; QGIS 4
+    checks when a GRASS algorithm first runs, which then fails. So when QGIS has no GRASS
+    version yet, GRASS is asked again (``GRASS_RETRIES`` times), and a GRASS provider that
+    came up empty is reloaded. Costs nothing when QGIS already found GRASS, and nothing
+    without a GRASS provider.
+    """
+    from qgis.core import QgsApplication
+
+    provider = QgsApplication.processingRegistry().providerById("grass")
+    utils = grass_utils()
+    if provider is None or utils is None or not hasattr(utils, "installedVersion"):
+        return False
+    if getattr(utils, "version", None):
+        return True
+    for _ in range(GRASS_RETRIES):
+        try:
+            if utils.installedVersion(True):
+                break
+        except Exception:  # QGIS's own check failing is reported by system.diagnose
+            return False
+    else:
+        return False
+    if not provider.algorithms():
+        provider.refreshAlgorithms()
+    return True
 
 
 def stop_qgis() -> None:
