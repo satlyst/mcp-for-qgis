@@ -266,14 +266,42 @@ def _grass_check() -> Check:
         except Exception:
             version = None
     if not binary or not version:
+        detail = (
+            "The GRASS provider lists algorithms but no working GRASS installation was found, "
+            "so every grass: algorithm will fail."
+        )
+        if binary:  # QGIS only says it failed: show what GRASS itself said
+            detail += f" Running '{binary} -v': {_run_tail([str(binary), '-v'])}"
+        else:
+            detail += f" GISBASE is {os.environ.get('GISBASE') or 'not set'}."
         return Check(
             "GRASS",
             "fail",
-            "The GRASS provider lists algorithms but no working GRASS installation was found, "
-            "so every grass: algorithm will fail.",
-            "Install GRASS GIS (e.g. apt install grass) matching this QGIS.",
+            detail,
+            "Install GRASS GIS (e.g. apt install grass) matching this QGIS; on Windows, GRASS "
+            "comes with the QGIS installer.",
         )
     return Check("GRASS", "ok", f"GRASS {version} at {binary}.")
+
+
+def _run_tail(command: list[str], lines: int = 6) -> str:
+    """Exit code and the last lines a diagnostic command printed (never raises)."""
+    import subprocess
+
+    try:
+        done = subprocess.run(  # noqa: S603 - GRASS's own launcher, found by QGIS
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"could not run it ({exc})"
+    out = [ln.strip() for ln in f"{done.stdout}\n{done.stderr}".splitlines() if ln.strip()]
+    return f"exit {done.returncode}, output: {' | '.join(out[-lines:]) or '(none)'}"
 
 
 def _proj_check() -> Check:

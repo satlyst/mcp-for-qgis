@@ -66,18 +66,56 @@ def blank_reason(path: str, background: str) -> str | None:
     return None
 
 
-def opengl_version() -> str:
-    """The OpenGL version Qt gets on this computer, for the error message."""
-    try:
-        from qgis.PyQt.QtGui import QOpenGLContext
+#: Qt 3D, which draws QGIS 3D views, needs this OpenGL (core profile) version.
+GL_NEEDED = (3, 3)
 
+
+def opengl_version() -> tuple[int, int] | None:
+    """The OpenGL version this computer gives for a 3.3 core profile request.
+
+    ``(0, 0)`` when no context can be made at all; None when it could not be found out (then
+    nothing is refused on its account). A computer without a graphics driver answers below
+    3.3 (CI's Windows runner: 2.0), and Qt 3D then draws nothing.
+    """
+    try:
+        from qgis.PyQt.QtGui import QOpenGLContext, QSurfaceFormat
+
+        from orogen_qgis.compat import enum
+
+        fmt = QSurfaceFormat()
+        fmt.setVersion(*GL_NEEDED)
+        fmt.setProfile(enum(QSurfaceFormat, "OpenGLContextProfile", "CoreProfile"))
         context = QOpenGLContext()
+        context.setFormat(fmt)
         if not context.create():
-            return "no OpenGL context could be created"
-        fmt = context.format()
-        return f"OpenGL {fmt.majorVersion()}.{fmt.minorVersion()}"
-    except Exception as exc:  # diagnostics only: never hide the real error
-        return f"OpenGL version unknown ({type(exc).__name__})"
+            return (0, 0)
+        got = context.format()
+        return (int(got.majorVersion()), int(got.minorVersion()))
+    except Exception:  # diagnostics only: never stop a render on our own failure
+        return None
+
+
+def describe_gl(version: tuple[int, int] | None) -> str:
+    """``OpenGL 2.0``, or what is known when there is no version."""
+    if version is None:
+        return "OpenGL version unknown"
+    if version == (0, 0):
+        return "no OpenGL context could be created"
+    return f"OpenGL {version[0]}.{version[1]}"
+
+
+def check_opengl() -> None:
+    """Refuse before rendering when this computer's OpenGL is known to be too old.
+
+    Raises:
+        GLUnavailableError: The OpenGL version is below ``GL_NEEDED``.
+    """
+    version = opengl_version()
+    if version is not None and version < GL_NEEDED:
+        raise GLUnavailableError(
+            f"this computer's OpenGL ({describe_gl(version)}) cannot draw QGIS 3D scenes, "
+            f"which need OpenGL {GL_NEEDED[0]}.{GL_NEEDED[1]}"
+        )
 
 
 def heading_for(azimuth: float) -> float:
@@ -245,7 +283,8 @@ def render(spec: dict[str, Any]) -> float:
         Path(spec["out"]).unlink(missing_ok=True)  # never leave an empty view to be used
         raise GLUnavailableError(
             f"the 3D view came out empty ({empty}): this computer's OpenGL "
-            f"({opengl_version()}) cannot draw QGIS 3D scenes, which need OpenGL 3.3"
+            f"({describe_gl(opengl_version())}) cannot draw QGIS 3D scenes, which need "
+            f"OpenGL {GL_NEEDED[0]}.{GL_NEEDED[1]}"
         )
     return seconds
 
@@ -266,6 +305,7 @@ def main() -> int:
     app = QgsApplication([], True)
     app.initQgis()
     try:
+        check_opengl()  # before any work: a too-old OpenGL draws nothing, or garbage
         seconds = render(spec)
         print(json.dumps({"ok": True, "seconds": round(seconds, 2)}), flush=True)
         return 0

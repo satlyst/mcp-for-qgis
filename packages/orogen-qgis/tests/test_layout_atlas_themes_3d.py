@@ -751,6 +751,15 @@ def have_gl() -> bool:
     return bool(shutil.which("xvfb-run") or os.environ.get("DISPLAY"))
 
 
+def render_3d(call: Any, args: dict[str, Any]) -> dict[str, Any]:
+    """map.render_3d; the test is skipped where this computer cannot draw 3D (no OpenGL 3.3),
+    as it is skipped on Linux without a display."""
+    res = call("map.render_3d", args)
+    if res["is_error"] and res["error"]["code"] == "gl_unavailable":
+        pytest.skip(f"no usable OpenGL here: {res['error']['message']}")
+    return ok(res)
+
+
 def test_an_empty_3d_render_is_caught(tmp_path: Path) -> None:
     """Real CI run (Windows, no graphics driver): the 3D view came back as a blank image,
     reported as a success. The child now checks what it drew."""
@@ -778,7 +787,11 @@ def test_an_empty_3d_render_is_caught(tmp_path: Path) -> None:
     # terrain filling the whole frame is one colour, but not an empty view
     assert scene3d.blank_reason(image("terrain", "#8a7f6e"), "#ffffff") is None
     assert scene3d.blank_reason(str(tmp_path / "none.png"), "#ffffff")
-    assert "OpenGL" in scene3d.opengl_version()
+    version = scene3d.opengl_version()
+    assert version is None or (isinstance(version, tuple) and len(version) == 2)
+    assert scene3d.describe_gl((2, 0)) == "OpenGL 2.0"
+    assert scene3d.describe_gl((0, 0)) == "no OpenGL context could be created"
+    assert scene3d.describe_gl(None) == "OpenGL version unknown"
 
 
 @pytest.mark.skipif(not have_gl(), reason="needs xvfb-run or a display")
@@ -807,24 +820,19 @@ def test_3d_view_looks_where_asked(registry: Any, project: Any, tmp_path: Path) 
         QgsMarkerSymbol.createSimple({"color": "255,0,0", "size": "10", "outline_style": "no"})
     )
     before = set(Path(tempfile.gettempdir()).glob("orogen-3d-*"))
-    probe = call("map.render_3d", {"dem": "hill", "width": 64, "height": 48, "timeout": 240})
-    if probe["is_error"] and probe["error"]["code"] == "gl_unavailable":
-        pytest.skip(f"no usable OpenGL here: {probe['error']['message']}")
 
     def red_centre(azimuth: float) -> tuple[float, float]:
-        res = ok(
-            call(
-                "map.render_3d",
-                {
-                    "dem": "hill",
-                    "layers": ["sw", "hill"],
-                    "azimuth": azimuth,
-                    "pitch": 50,
-                    "width": 480,
-                    "height": 320,
-                    "timeout": 240,
-                },
-            )
+        res = render_3d(
+            call,
+            {
+                "dem": "hill",
+                "layers": ["sw", "hill"],
+                "azimuth": azimuth,
+                "pitch": 50,
+                "width": 480,
+                "height": 320,
+                "timeout": 240,
+            },
         )
         assert res["data"]["center_elevation"] > 1000 and res["data"]["seconds"] >= 0
         img = decode(res)
@@ -844,14 +852,14 @@ def test_3d_view_looks_where_asked(registry: Any, project: Any, tmp_path: Path) 
     x, y = red_centre(90)  # looking east: it is near and to the right
     assert x > 0.5 and y > 0.5
     saved = tmp_path / "view.png"
-    ok(call("map.render_3d", {"dem": "hill", "width": 200, "height": 150, "path": str(saved)}))
+    render_3d(call, {"dem": "hill", "width": 200, "height": 150, "path": str(saved)})
     from qgis.PyQt.QtGui import QImage
 
     image = QImage(str(saved))
     assert (image.width(), image.height()) == (200, 150)
     assert len({image.pixel(x, y) for x in range(0, 200, 5) for y in range(0, 150, 5)}) > 5
     assert set(Path(tempfile.gettempdir()).glob("orogen-3d-*")) == before  # cleaned up
-    bare = ok(call("map.render_3d", {"dem": "hill", "layers": ["sw"], "width": 200, "height": 150}))
+    bare = render_3d(call, {"dem": "hill", "layers": ["sw"], "width": 200, "height": 150})
     assert "terrain_transparent" in codes(bare)
     assert err(call("map.render_3d", {"dem": "hill", "pitch": 95})) == "invalid_arguments"
     assert err(call("map.render_3d", {"dem": "hill", "crs": "EPSG:4326"})) == "invalid_crs"

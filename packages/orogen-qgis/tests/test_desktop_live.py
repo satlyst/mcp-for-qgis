@@ -373,7 +373,9 @@ def test_calls_from_two_clients_never_interleave(harness: Harness, client: Clien
     times["context"] = time.monotonic()
     thread.join(30)
     other.close()
-    assert times["context"] >= times["ask"]
+    # Interleaved, the context call would return about 1.1 s before the ask. Not interleaved,
+    # both answers arrive together and the two threads may note them in either order (CI).
+    assert times["context"] >= times["ask"] - 0.25
 
 
 # --------------------------------------------------------------------------- safety
@@ -895,10 +897,15 @@ def test_a_3d_view_does_not_freeze_the_window(busy: Harness, worker: Client) -> 
     worker.ok("layers.add", {"source": str(path), "name": "hill"})
     args = {"dem": "hill", "layers": ["big", "hill"], "width": 320, "height": 240,
             "timeout": 240}  # fmt: skip
-    probe = worker.call("map.render_3d", {"dem": "hill", "width": 64, "height": 48})
-    if probe["is_error"] and _code(probe) == "gl_unavailable":
-        pytest.skip(f"no usable OpenGL here: {probe['error']['message']}")
-    blocking, blocked_ms, waited, _ = _both_ways(busy, lambda: worker.ok("map.render_3d", args))
+
+    def render() -> dict[str, Any]:
+        res = worker.call("map.render_3d", args)
+        if res["is_error"] and _code(res) == "gl_unavailable":  # no OpenGL 3.3 on this computer
+            pytest.skip(f"no usable OpenGL here: {res['error']['message']}")
+        assert not res["is_error"], res
+        return res
+
+    blocking, blocked_ms, waited, _ = _both_ways(busy, render)
     assert blocked_ms > 1000  # the render is long enough to have frozen a blocking window
     for key in ("center_elevation", "distance", "width", "height", "extent"):
         if key in blocking["data"]:
