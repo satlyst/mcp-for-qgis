@@ -260,18 +260,22 @@ def _grass_check() -> Check:
             if binary:
                 break
     version = None
+    problem = ""
     if hasattr(utils, "installedVersion"):
         try:
             version = utils.installedVersion()
-        except Exception:
-            version = None
+        except Exception as exc:  # shown below: QGIS's own message says only "not found"
+            problem = f"{type(exc).__name__}: {exc}"
     if not binary or not version:
         detail = (
             "The GRASS provider lists algorithms but no working GRASS installation was found, "
             "so every grass: algorithm will fail."
         )
+        if problem:
+            detail += f" QGIS's GRASS check raised {problem}."
         if binary:  # QGIS only says it failed: show what GRASS itself said
             detail += f" Running '{binary} -v': {_run_tail([str(binary), '-v'])}"
+            detail += f" QGIS's GRASS check run again: {_again(utils)}."
         else:
             detail += f" GISBASE is {os.environ.get('GISBASE') or 'not set'}."
         return Check(
@@ -282,6 +286,17 @@ def _grass_check() -> Check:
             "comes with the QGIS installer.",
         )
     return Check("GRASS", "ok", f"GRASS {version} at {binary}.")
+
+
+def _again(utils: Any) -> str:
+    """QGIS's GRASS version check once more, forced to run GRASS (for the diagnosis)."""
+    import traceback
+
+    try:
+        return repr(utils.installedVersion(True))
+    except Exception as exc:
+        where = traceback.extract_tb(exc.__traceback__)[-1]
+        return f"{type(exc).__name__}: {exc} (at {where.filename}:{where.lineno})"
 
 
 def _run_tail(command: list[str], lines: int = 4) -> str:
