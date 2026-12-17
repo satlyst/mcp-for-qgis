@@ -111,6 +111,17 @@ def package_paths() -> list[str]:
     return found
 
 
+#: What to do when the computer's OpenGL cannot draw 3D scenes, per platform.
+GL_HINT = {
+    "win32": "3D views need a graphics driver with OpenGL 3.3. Servers and virtual machines "
+    "often have none: run QGIS on a computer with a graphics card driver, or install a "
+    "software OpenGL (Mesa for Windows). 2D maps (map.render, layouts) are not affected.",
+    "darwin": "3D views need OpenGL 3.3; check the graphics driver. 2D maps are not affected.",
+    "linux": "3D views need OpenGL 3.3: install Mesa (apt install libgl1-mesa-dri) and Xvfb, "
+    "or run with a display. 2D maps (map.render, layouts) are not affected.",
+}
+
+
 def launcher() -> tuple[list[str], dict[str, str]]:
     """The command prefix and environment for a child that can use OpenGL.
 
@@ -176,7 +187,8 @@ def run(spec: dict[str, Any], folder: Path, timeout: float, layers: Iterable[Any
 
     Raises:
         ToolError: ``invalid_arguments`` for a timeout that is not positive,
-            ``render_timeout``, or ``render_failed`` with the child's message; in QGIS
+            ``render_timeout``, ``gl_unavailable`` when the render drew nothing (no usable
+            OpenGL), or ``render_failed`` with the child's message; in QGIS
             Desktop also ``cancelled``, ``layer_removed`` or ``project_closed``.
     """
     if not timeout > 0:  # also refuses NaN
@@ -218,6 +230,12 @@ def run(spec: dict[str, Any], folder: Path, timeout: float, layers: Iterable[Any
             except ValueError:
                 continue
             break
+    if report is not None and report.get("code") == "gl_unavailable":
+        raise ToolError(
+            f"The 3D render failed: {report.get('error')}.",
+            code="gl_unavailable",
+            hint=GL_HINT.get(sys.platform, GL_HINT["linux"]),
+        )
     if report is None or not report.get("ok"):
         # xvfb-run sends the program's stderr to stdout: look in both
         output = f"{stdout}\n{stderr}"

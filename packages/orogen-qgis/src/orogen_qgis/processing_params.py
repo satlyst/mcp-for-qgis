@@ -46,6 +46,7 @@ STRING_TYPES = {
     "layoutitem",
     "maptheme",
     "providerconnection",
+    "providerconnectiontype",  # a provider key such as "postgres" (QGIS 4.6+)
     "databaseschema",
     "databasetable",
     "coordinateoperation",

@@ -273,6 +273,7 @@ def test_every_algorithm_has_a_consistent_schema(registry: Any) -> None:
         "aggregates", "alignrasterlayers", "dxflayers", "tininputlayers", "execute_sql",
         "raster_calc_expression", "relief_colors", "fields_mapping",
         "tileextentmaxzoomlist", "heatmappixelsize",  # QGIS 4
+        "symbol",  # QGIS 4.6+
     }, untyped  # fmt: skip
 
 

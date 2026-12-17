@@ -751,6 +751,36 @@ def have_gl() -> bool:
     return bool(shutil.which("xvfb-run") or os.environ.get("DISPLAY"))
 
 
+def test_an_empty_3d_render_is_caught(tmp_path: Path) -> None:
+    """Real CI run (Windows, no graphics driver): the 3D view came back as a blank image,
+    reported as a success. The child now checks what it drew."""
+    from qgis.PyQt.QtGui import QColor, QImage, QPainter
+
+    from orogen_qgis import scene3d
+
+    def image(name: str, *colours: str, alpha: int = 255) -> str:
+        img = QImage(200, 120, QImage.Format.Format_ARGB32)
+        first = QColor(colours[0])
+        first.setAlpha(alpha)
+        img.fill(first)
+        if len(colours) > 1:  # a terrain band across the middle
+            painter = QPainter(img)
+            painter.fillRect(0, 40, 200, 40, QColor(colours[1]))
+            painter.end()
+        path = str(tmp_path / f"{name}.png")
+        assert img.save(path)
+        return path
+
+    assert scene3d.blank_reason(image("bg", "#ffffff"), "#ffffff") == "every pixel is #ffffff"
+    assert scene3d.blank_reason(image("black", "#000000"), "#ffffff") == "every pixel is #000000"
+    assert scene3d.blank_reason(image("clear", "#336699", alpha=0), "#ffffff")
+    assert scene3d.blank_reason(image("view", "#ffffff", "#8a7f6e"), "#ffffff") is None
+    # terrain filling the whole frame is one colour, but not an empty view
+    assert scene3d.blank_reason(image("terrain", "#8a7f6e"), "#ffffff") is None
+    assert scene3d.blank_reason(str(tmp_path / "none.png"), "#ffffff")
+    assert "OpenGL" in scene3d.opengl_version()
+
+
 @pytest.mark.skipif(not have_gl(), reason="needs xvfb-run or a display")
 def test_3d_view_looks_where_asked(registry: Any, project: Any, tmp_path: Path) -> None:
     import numpy as np
@@ -777,6 +807,9 @@ def test_3d_view_looks_where_asked(registry: Any, project: Any, tmp_path: Path) 
         QgsMarkerSymbol.createSimple({"color": "255,0,0", "size": "10", "outline_style": "no"})
     )
     before = set(Path(tempfile.gettempdir()).glob("orogen-3d-*"))
+    probe = call("map.render_3d", {"dem": "hill", "width": 64, "height": 48, "timeout": 240})
+    if probe["is_error"] and probe["error"]["code"] == "gl_unavailable":
+        pytest.skip(f"no usable OpenGL here: {probe['error']['message']}")
 
     def red_centre(azimuth: float) -> tuple[float, float]:
         res = ok(

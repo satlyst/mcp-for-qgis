@@ -23,10 +23,61 @@ from __future__ import annotations
 import json
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 #: The QGIS 3D camera's vertical field of view in degrees.
 FOV_DEG = 45.0
+
+#: Samples per side when checking that a render drew something.
+BLANK_GRID = 40
+
+
+class GLUnavailableError(RuntimeError):
+    """The render finished but drew nothing: this OpenGL cannot draw QGIS 3D scenes."""
+
+
+def blank_reason(path: str, background: str) -> str | None:
+    """Why the image at ``path`` holds no scene, or None if something was drawn.
+
+    Without an OpenGL that Qt 3D can use (a server or virtual machine with no graphics driver:
+    on Windows only the GDI software OpenGL 1.1), QGIS still writes an image: the background
+    alone. A scene always has terrain, so an image of one colour that is the background, black
+    or transparent is empty. One colour that is none of these is a legitimate view (the
+    terrain filling the frame) and passes.
+    """
+    from qgis.PyQt.QtGui import QColor, QImage
+
+    image = QImage(path)
+    if image.isNull():
+        return "the image could not be read"
+    w, h = image.width(), image.height()
+    seen = {
+        image.pixel(x, y)
+        for x in range(0, w, max(1, w // BLANK_GRID))
+        for y in range(0, h, max(1, h // BLANK_GRID))
+    }
+    if len(seen) != 1:
+        return None
+    only = QColor.fromRgba(seen.pop())
+    empty = {QColor(background).rgb(), QColor(0, 0, 0).rgb()}
+    if only.alpha() == 0 or only.rgb() in empty:
+        return f"every pixel is {only.name()}"
+    return None
+
+
+def opengl_version() -> str:
+    """The OpenGL version Qt gets on this computer, for the error message."""
+    try:
+        from qgis.PyQt.QtGui import QOpenGLContext
+
+        context = QOpenGLContext()
+        if not context.create():
+            return "no OpenGL context could be created"
+        fmt = context.format()
+        return f"OpenGL {fmt.majorVersion()}.{fmt.minorVersion()}"
+    except Exception as exc:  # diagnostics only: never hide the real error
+        return f"OpenGL version unknown ({type(exc).__name__})"
 
 
 def heading_for(azimuth: float) -> float:
@@ -188,7 +239,15 @@ def render(spec: dict[str, Any]) -> float:
     status = exporter.exportToImage(spec["out"], image_settings)
     if status != QgsLayoutExporter.ExportResult.Success:
         raise RuntimeError(f"export failed ({status}): {exporter.errorMessage()}")
-    return time.monotonic() - started
+    seconds = time.monotonic() - started
+    empty = blank_reason(spec["out"], spec["background"])
+    if empty:
+        Path(spec["out"]).unlink(missing_ok=True)  # never leave an empty view to be used
+        raise GLUnavailableError(
+            f"the 3D view came out empty ({empty}): this computer's OpenGL "
+            f"({opengl_version()}) cannot draw QGIS 3D scenes, which need OpenGL 3.3"
+        )
+    return seconds
 
 
 def main() -> int:
@@ -210,6 +269,9 @@ def main() -> int:
         seconds = render(spec)
         print(json.dumps({"ok": True, "seconds": round(seconds, 2)}), flush=True)
         return 0
+    except GLUnavailableError as exc:
+        print(json.dumps({"ok": False, "code": "gl_unavailable", "error": str(exc)}), flush=True)
+        return 1
     except Exception as exc:  # report every failure to the host as one line
         print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), flush=True)
         return 1
