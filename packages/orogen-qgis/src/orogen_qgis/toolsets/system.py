@@ -284,24 +284,40 @@ def _grass_check() -> Check:
     return Check("GRASS", "ok", f"GRASS {version} at {binary}.")
 
 
-def _run_tail(command: list[str], lines: int = 6) -> str:
-    """Exit code and the last lines a diagnostic command printed (never raises)."""
+def _run_tail(command: list[str], lines: int = 4) -> str:
+    """How a diagnostic command answers: exit code, first lines, and how its output decodes.
+
+    QGIS's GRASS check reads the output in Python's text mode and treats any error as "no
+    GRASS", so whether it decodes that way is shown too. Never raises.
+    """
+    import locale
     import subprocess
 
     try:
         done = subprocess.run(  # noqa: S603 - GRASS's own launcher, found by QGIS
             command,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             timeout=60,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return f"could not run it ({exc})"
-    out = [ln.strip() for ln in f"{done.stdout}\n{done.stderr}".splitlines() if ln.strip()]
-    return f"exit {done.returncode}, output: {' | '.join(out[-lines:]) or '(none)'}"
+    raw = done.stdout or b""
+    encoding = locale.getpreferredencoding(False)
+    try:
+        raw.decode(encoding)
+        decoding = f"decodes as {encoding}"
+    except UnicodeDecodeError as exc:
+        bad = raw[max(0, exc.start - 20) : exc.end + 20]
+        decoding = f"does NOT decode as {encoding} ({exc.reason} near {bad!r})"
+    text = raw.decode(encoding, errors="replace")
+    out = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return (
+        f"exit {done.returncode}, {len(raw)} bytes that {decoding}, "
+        f"first lines: {' | '.join(out[:lines]) or '(none)'}"
+    )
 
 
 def _proj_check() -> Check:
