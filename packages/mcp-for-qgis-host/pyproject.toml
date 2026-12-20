@@ -1,6 +1,6 @@
 [project]
 name = "mcp-for-qgis-host"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "MCP for QGIS host: tool implementations on PyQGIS, the headless worker and the QGIS Desktop plugin."
 readme = "README.md"
 license = "GPL-2.0-or-later"

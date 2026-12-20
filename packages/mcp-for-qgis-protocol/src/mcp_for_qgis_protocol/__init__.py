@@ -31,7 +31,7 @@ from mcp_for_qgis_protocol.tooling import (
     tool,
 )
 
-__version__ = "0.1.0.dev0"  # x-release-please-version
+__version__ = "0.1.0"  # x-release-please-version
 
 #: Wire protocol version spoken by this package. Bumped on breaking changes only.
 PROTOCOL_VERSION = 1

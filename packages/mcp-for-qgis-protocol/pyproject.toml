@@ -1,6 +1,6 @@
 [project]
 name = "mcp-for-qgis-protocol"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "MCP for QGIS Host Protocol and tool-definition SDK (stdlib only)."
 readme = "README.md"
 license = "MIT"
