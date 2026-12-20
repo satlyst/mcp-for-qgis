@@ -6,6 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyPI](https://img.shields.io/pypi/v/mcp-for-qgis)](https://pypi.org/project/mcp-for-qgis/)
 [![MCP Registry](https://img.shields.io/badge/MCP%20Registry-published-green)](https://registry.modelcontextprotocol.io/v0.1/servers?search=mcp-for-qgis)
+[![Watch the setup video](https://img.shields.io/badge/YouTube-setup%20video-red?logo=youtube&logoColor=white)](https://youtu.be/a8p_dSFdRV4)
 
 **Let AI agents do real GIS work in QGIS, and get it right.**
 
@@ -40,6 +41,11 @@ degrees came out near 90°, and scaling was applied twice. MCP for QGIS is desig
   the schema and the runtime cannot drift apart. Tool search keeps the agent's context small.
 
 ## Setup
+
+**Video walkthrough (3 minutes, Ubuntu):** the whole setup from an empty machine to Claude
+working in QGIS.
+
+[![Watch: set up MCP for QGIS with Claude](https://img.youtube.com/vi/a8p_dSFdRV4/maxresdefault.jpg)](https://youtu.be/a8p_dSFdRV4)
 
 You need **QGIS 3.40 or newer** (3.44 LTR and 4.x are tested), **[uv](https://docs.astral.sh/uv/)**
 and **git**. MCP for QGIS runs on QGIS's own Python, so there is no separate Python to install.
