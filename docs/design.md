@@ -1,6 +1,6 @@
-# Orogen: design document
+# MCP for QGIS: design document
 
-> **Orogen** is a commercial [Model Context Protocol](https://modelcontextprotocol.io/) (MCP)
+> **MCP for QGIS** is a commercial [Model Context Protocol](https://modelcontextprotocol.io/) (MCP)
 > server with open-source QGIS parts that lets AI agents drive [QGIS](https://qgis.org/): load data, run analysis, style
 > layers, produce maps, and carry out whole GIS workflows, in a headless (batch/server) runtime
 > or live inside QGIS Desktop.
@@ -50,10 +50,10 @@ interface. MCP is the standard way to give an agent that interface.
 
 ## 3. Non-goals (for now)
 
-- Building our own chat UI or LLM integration. Orogen is the tool layer; the agent is any
+- Building our own chat UI or LLM integration. MCP for QGIS is the tool layer; the agent is any
   MCP client (Claude Code, Claude Desktop, Cursor, VS Code, Codex, Gemini CLI, …). An in-QGIS
   chat dock is in the backlog.
-- Replacing GIS judgement. Orogen surfaces warnings and evidence; the user stays responsible
+- Replacing GIS judgement. MCP for QGIS surfaces warnings and evidence; the user stays responsible
   for scientific validity.
 - Hosting data or offering a cloud service.
 - QGIS < 3.40 ([ADR-0002](adr/0002-supported-qgis-and-python-versions.md)).
@@ -67,9 +67,9 @@ Copilot", …). The most complete open-source MCP is
 [nkarasiak/qgis-mcp](https://github.com/nkarasiak/qgis-mcp) (126 hand-written tools, GPL-2.0,
 QGIS ≥ 3.28, live mode only).
 
-What Orogen does differently:
+What MCP for QGIS does differently:
 
-| Area | Typical existing plugin | Orogen |
+| Area | Typical existing plugin | MCP for QGIS |
 |---|---|---|
 | Runtime | Live QGIS only (socket inside the GUI) | **Headless and live**, one tool layer |
 | Processing | One generic `execute_processing` tool, or none | **Generated from the Processing registry**: searchable, typed schemas for every algorithm |
@@ -90,39 +90,40 @@ study notes are kept out of this repository.
 
 ### 5.1 Overview
 
-The server never imports QGIS. QGIS always runs in **host processes** that speak the Orogen
+The server never imports QGIS. QGIS always runs in **host processes** that speak the MCP for QGIS
 Host Protocol ([ADR-0012](adr/0012-process-architecture-v2.md)):
 
 ```
  MCP client (Claude Code, …)
       │ stdio (default)  |  Streamable HTTP + bearer token (M2)
       ▼
-┌──────────────── orogen server process (proprietary, no QGIS) ─────────────────┐
+┌───────────── mcp-for-qgis server process (proprietary, no QGIS) ───────────────┐
 │  mcp_server   MCP adapter (official `mcp` SDK, low-level API): meta-tools,     │
 │               progressive/eager listing, results with warnings first           │
 │  app/catalog  catalogue, name resolution, tool search                          │
 │  hosts        HostClient: spawn/handshake/multiplex/restart host processes     │
 │  (planned)    validation post-conditions · job engine + worker pool ·          │
-│               data access (STAC, signed URLs) · skills · provenance · licensing │
+│               data access (STAC, signed URLs) · skills · provenance · licensing│
 └───────────────┬────────────────────────────────────────────────────────────────┘
-                │ Orogen Host Protocol: JSON-RPC 2.0, one JSON message per line (MIT spec)
+                │ MCP for QGIS Host Protocol: JSON-RPC 2.0, one JSON message per line (MIT spec)
       ┌─────────┴───────────────────────────┬──────────────────────────────────┐
       ▼                                     ▼                                  ▼
  headless host (stdio)               worker hosts (planned)           QGIS Desktop plugin
- python -m orogen_qgis.headless      long jobs, batches, in           (Phase 9; local socket
- ToolRegistry ► toolsets ► PyQGIS    parallel, killable               + token, approvals UI)
+ python -m                           long jobs, batches, in           (Phase 9; local socket
+   mcp_for_qgis_host.headless        parallel, killable               + token, approvals UI)
+ ToolRegistry ► toolsets ► PyQGIS
 ```
 
 ### 5.2 Packages and dependency rules
 
 | Package | Licence | Role | Allowed imports |
 |---|---|---|---|
-| `orogen-protocol` (`orogen_protocol`) | MIT | Host protocol (JSON-RPC, framing, dispatcher) and tool SDK (`@tool`, `Toolset`, schema generation, validation, `ToolRegistry`, `ToolResult`) | **stdlib only** |
-| `orogen-qgis` (`orogen_qgis`) | GPL-2.0-or-later | Toolsets on PyQGIS, headless host, Desktop plugin | stdlib + `qgis`/`processing`/`osgeo` + `orogen_protocol` |
-| `orogen` | Proprietary | MCP server, catalogue, host management, validation, jobs, data access, skills, CLI (`orogen serve`, `orogen doctor`) | anything permissive; **never** `qgis`, Qt, `osgeo` or `orogen_qgis` |
+| `mcp-for-qgis-protocol` (`mcp_for_qgis_protocol`) | MIT | Host protocol (JSON-RPC, framing, dispatcher) and tool SDK (`@tool`, `Toolset`, schema generation, validation, `ToolRegistry`, `ToolResult`) | **stdlib only** |
+| `mcp-for-qgis-host` (`mcp_for_qgis_host`) | GPL-2.0-or-later | Toolsets on PyQGIS, headless host, Desktop plugin | stdlib + `qgis`/`processing`/`osgeo` + `mcp_for_qgis_protocol` |
+| `mcp-for-qgis` | Proprietary | MCP server, catalogue, host management, validation, jobs, data access, skills, CLI (`mcp-for-qgis serve`, `mcp-for-qgis doctor`) | anything permissive; **never** `qgis`, Qt, `osgeo` or `mcp_for_qgis_host` |
 
 The rules are enforced in CI by `scripts/ci/check_boundaries.py`, and the server's dependency
-licences by `scripts/ci/check_licenses.py`. The QGIS plugin will vendor `orogen_protocol`, so it
+licences by `scripts/ci/check_licenses.py`. The QGIS plugin will vendor `mcp_for_qgis_protocol`, so it
 installs from plugins.qgis.org with no pip step.
 
 ### 5.3 Tool model
@@ -226,7 +227,7 @@ See [ADR-0008](adr/0008-safety-model.md). In short:
 
 After analysis tools run, cheap checks attach **warnings** to the result: geographic CRS used for
 distance/area, mismatched layer CRSs, empty or tiny outputs, invalid geometries, DEM nodata/sinks,
-implausible value ranges, unit mismatches. This is where Orogen helps with the judgement gap
+implausible value ranges, unit mismatches. This is where MCP for QGIS helps with the judgement gap
 instead of hiding it.
 
 Already in the first slice: CRS units, raster scale/offset and no-data are reported on every
@@ -248,13 +249,13 @@ can add their own skills directory.
 
 ```
 packages/
-  orogen-protocol/  src/orogen_protocol/  jsonrpc, framing, dispatcher, schema, validation,
-                                          tooling, registry            tests/   (MIT)
-  orogen-qgis/      src/orogen_qgis/      runtime, headless, describe, paths,
-                                          toolsets/{project,layers}    tests/   (GPL)
-                    qgis_plugin/          Desktop plugin (Phase 9)
-  orogen/           src/orogen/           cli, app, catalog, hosts, mcp_server, results,
-                                          discovery                     tests/   (proprietary)
+  mcp-for-qgis-protocol/  src/mcp_for_qgis_protocol/  jsonrpc, framing, dispatcher, schema, validation,
+                                                      tooling, registry            tests/   (MIT)
+  mcp-for-qgis-host/      src/mcp_for_qgis_host/      runtime, headless, describe, paths,
+                                                      toolsets/{project,layers}    tests/   (GPL)
+                          qgis_plugin/                Desktop plugin (Phase 9)
+  mcp-for-qgis/           src/mcp_for_qgis/           cli, app, catalog, hosts, mcp_server, results,
+                                                      discovery                    tests/   (proprietary)
 docs/               design doc, ADRs, research (benchmarks)
 scripts/ci/         check_boundaries, check_spdx, check_licenses, check_commit_msg
 scripts/dev/        setup.sh, setup.ps1 (Windows), install-qgis-ubuntu.sh, install-qgis-windows.ps1

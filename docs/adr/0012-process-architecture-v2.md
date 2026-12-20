@@ -19,15 +19,15 @@ ADR-0005 ran QGIS **inside** the server process in headless mode. Three things c
 ## Decision
 
 ```
-MCP client ──stdio / HTTP──► orogen server (proprietary, no QGIS)
+MCP client ──stdio / HTTP──► mcp-for-qgis server (proprietary, no QGIS)
                                ├─ catalogue, tool search, validation, jobs, data access
-                               └─ HostClient ──Orogen Host Protocol (JSON-RPC/NDJSON)──┐
-                                                                                        ▼
-                         ┌─────────────── one or more QGIS hosts (GPL) ────────────────┐
-                         │ headless worker: python -m orogen_qgis.headless (stdio)     │
-                         │ desktop plugin:  QGIS Desktop, local socket + token         │
-                         │ registry ─► toolsets ─► PyQGIS (main thread)                │
-                         └─────────────────────────────────────────────────────────────┘
+                               └─ HostClient ──MCP for QGIS Host Protocol (JSON-RPC/NDJSON)──┐
+                                                                                             ▼
+                         ┌─────────────── one or more QGIS hosts (GPL) ──────────────────────┐
+                         │ headless worker: python -m mcp_for_qgis_host.headless (stdio)     │
+                         │ desktop plugin:  QGIS Desktop, local socket + token               │
+                         │ registry ─► toolsets ─► PyQGIS (main thread)                      │
+                         └───────────────────────────────────────────────────────────────────┘
 ```
 
 - **Hosts own QGIS.** Each host process holds its own `ToolRegistry` (Epic-style: toolsets

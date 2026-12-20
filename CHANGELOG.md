@@ -9,17 +9,17 @@ Conventional Commits.
 
 ### Added
 
-- Workspace with three packages: `orogen` (server, proprietary), `orogen-qgis` (QGIS host,
-  GPL-2.0-or-later) and `orogen-protocol` (host protocol and tool SDK, MIT).
+- Workspace with three packages: `mcp-for-qgis` (server, proprietary), `mcp-for-qgis-host` (QGIS host,
+  GPL-2.0-or-later) and `mcp-for-qgis-protocol` (host protocol and tool SDK, MIT).
 - Tool SDK: `@tool` decorator, JSON Schema generation from type hints and docstrings,
   argument validation that reports every problem, error-as-data results, warnings with
   severities, registry with name resolution and block/allow filters.
-- Orogen Host Protocol v1 (JSON-RPC 2.0 over newline-delimited JSON).
+- MCP for QGIS Host Protocol v1 (JSON-RPC 2.0 over newline-delimited JSON).
 - Headless QGIS host with `project` (info, new, open, save, set_crs) and `layers` (list, info,
   add, remove) toolsets; results state CRS units, raster scale/offset and no-data, and warn
   about geographic CRSs, scaled rasters, missing no-data and unknown feature counts.
 - MCP server (stdio) with progressive disclosure (`list_toolsets`, `search_tools`,
   `describe_tools`, `call_tool`) and an eager mode; host crash detection and restart.
-- `orogen serve`, `orogen doctor`, `orogen version`.
+- `mcp-for-qgis serve`, `mcp-for-qgis doctor`, `mcp-for-qgis version`.
 - CI: lint, strict types, licence boundary, SPDX headers, dependency licences, unit tests with
   a coverage gate, QGIS integration matrix (3.40, 3.44, latest).

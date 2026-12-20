@@ -14,7 +14,7 @@ import os
 import shutil
 import tempfile
 
-_PROFILE = tempfile.mkdtemp(prefix="orogen-test-qgis-profile-")
-os.environ["OROGEN_QGIS_PROFILE"] = _PROFILE
+_PROFILE = tempfile.mkdtemp(prefix="mcp-for-qgis-test-qgis-profile-")
+os.environ["MCP_FOR_QGIS_QGIS_PROFILE"] = _PROFILE
 os.environ.pop("QGIS_CUSTOM_CONFIG_PATH", None)
 atexit.register(shutil.rmtree, _PROFILE, True)

@@ -13,7 +13,7 @@
 
 ## Decision
 
-- Orogen is **written from scratch**. No code, schemas, prompts or test fixtures are copied from
+- MCP for QGIS is **written from scratch**. No code, schemas, prompts or test fixtures are copied from
   other MCP servers or from Unreal Engine sources.
 - **Allowed:** reading public documentation; using our own benchmark findings (behaviour
   observed from the outside); implementing well-known patterns (JSON-RPC, tool search, registry

@@ -44,16 +44,16 @@ analyst would expect from a colleague who edits the data for them:
 - **A failed commit** emits `beforeCommitChanges` but not `afterCommitChanges`, and the layer
   stays editable with its buffer intact. The journal treats a "before" without an "after" as a
   partial save and marks the entry as not revertable, with the reason given.
-- `setReadOnly(True)` makes `startEditing()` return False. Orogen uses this for protected
+- `setReadOnly(True)` makes `startEditing()` return False. MCP for QGIS uses this for protected
   layers, so QGIS itself refuses the edit.
 
 ### Values and geometries
 
 - `QgsField.convertCompatible` **rounds** 2.7 to 3 for an integer field. It raises `ValueError`
-  for text that is too long, a non-number, or an integer too large for the field. Orogen calls
+  for text that is too long, a non-number, or an integer too large for the field. MCP for QGIS calls
   it, then compares the result with the input and refuses any change of value.
 - `QgsVectorLayerUtils.makeFeatureCompatible` silently **splits** a multipart geometry into
-  several features for a single-part layer. Orogen does not use it. A multipart geometry with
+  several features for a single-part layer. MCP for QGIS does not use it. A multipart geometry with
   more than one part is refused for a single-part layer, and one part is converted with a note.
 - GeoJSON is WGS 84 by definition (RFC 7946). Coordinates outside ±180/±90 given as GeoJSON are
   refused as `crs_mismatch` instead of being treated as degrees.
@@ -127,9 +127,9 @@ stack cannot meet requirement 3. Measured points that shaped the journal:
 
 ## 5. Validation
 
-Every behaviour below has a test on real QGIS (`packages/orogen-qgis/tests/test_editing_safety.py`)
-or through the real MCP server (`packages/orogen/tests/test_gate.py`, `test_policy.py`, and
-`test_e2e_qgis.py::test_safety_end_to_end`, which launches `orogen serve` over stdio).
+Every behaviour below has a test on real QGIS (`packages/mcp-for-qgis-host/tests/test_editing_safety.py`)
+or through the real MCP server (`packages/mcp-for-qgis/tests/test_gate.py`, `test_policy.py`, and
+`test_e2e_qgis.py::test_safety_end_to_end`, which launches `mcp-for-qgis serve` over stdio).
 
 | Requirement | Checked by |
 | --- | --- |

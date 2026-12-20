@@ -5,7 +5,7 @@
 
 ## Context
 
-- Orogen will expose well over 1,000 operations: 729 Processing algorithms on a stock QGIS 3.44
+- MCP for QGIS will expose well over 1,000 operations: 729 Processing algorithms on a stock QGIS 3.44
   install, plus 100+ native tools, growing with third-party providers.
 - Listing every tool up front costs a lot of the agent's context and lowers tool-selection
   accuracy. In the Unreal 5.8 live probe, listing 280 tools took 321 KB; tool search

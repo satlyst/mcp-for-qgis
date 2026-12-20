@@ -2,7 +2,7 @@
 
 QGIS 3.44.16, 2026-12-10. Probes on memory layers, GeoPackage, Shapefile, GeoJSON and CSV
 copies, and the real Mandakini catchment (EPSG:32644, 1 polygon). Tests:
-`packages/orogen-qgis/tests/test_attributes_expressions.py`. They check areas against the closed-form area
+`packages/mcp-for-qgis-host/tests/test_attributes_expressions.py`. They check areas against the closed-form area
 of a lon/lat cell on WGS 84 (within 0.01 %) and pin QGIS's value, which matches GeographicLib
 (checked with pyproj during the research).
 
@@ -13,7 +13,7 @@ of a lon/lat cell on WGS 84 (within 0.01 %) and pin QGIS's value, which matches 
 | Case | Measured | Consequence |
 | --- | --- | --- |
 | `$area` on EPSG:4326, project with **no ellipsoid** | 1 x 1 degree cell at 30 N: **12,392 km²**; true 10,642 km² (+16 %); at 60 N 12,392 vs 6,123 (+102 %) | Square degrees times the equator's scale, labelled m² |
-| A new Orogen project | Ellipsoid NONE, CRS invalid; **adding an EPSG:4326 layer sets neither** | Every `$area` is wrong as above until the project CRS is set |
+| A new MCP for QGIS project | Ellipsoid NONE, CRS invalid; **adding an EPSG:4326 layer sets neither** | Every `$area` is wrong as above until the project CRS is set |
 | `QgsProject.setEllipsoid()` without a project CRS | `ellipsoid()` still returns NONE | Virtual `$area` fields stay wrong |
 | `area($geometry)` on EPSG:4326 | 1.0 (square degrees) | — |
 | `area(transform($geometry, 'EPSG:32644', 'EPSG:4326'))` on Mandakini | **0.154** | Square degrees, with no warning (found in the real-data run) |

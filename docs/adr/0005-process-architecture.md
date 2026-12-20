@@ -24,18 +24,18 @@ Constraints specific to QGIS:
 
 ## Decision
 
-- **One server process, two backends.** `orogen serve` is always the process the MCP client
+- **One server process, two backends.** `mcp-for-qgis serve` is always the process the MCP client
   talks to (stdio by default, Streamable HTTP optional).
   - `--backend headless` (default when no live QGIS is found): the server starts QGIS in-process
     (`QgsApplication`, offscreen) and runs the toolsets directly.
-  - `--backend live`: the server connects to a running QGIS Desktop through the **Orogen
+  - `--backend live`: the server connects to a running QGIS Desktop through the **MCP for QGIS
     plugin's local bridge** and forwards calls; schemas come from the plugin.
 - **The bridge** is newline-delimited JSON-RPC 2.0 over a local socket (`QLocalServer` named
   pipe / Unix socket, TCP loopback fallback), implemented with QtNetwork on the Qt event loop.
   It is authenticated by a per-launch random token written to a user-only file in the QGIS
   profile directory. Operations: `hello`, `catalog`, `call`, `cancel`, `progress` / `log` events,
   `catalog_changed`.
-- **Dependency rule:** everything that runs inside QGIS (`orogen.core`, `toolsets`, `skills`,
+- **Dependency rule:** everything that runs inside QGIS (`mcp_for_qgis.core`, `toolsets`, `skills`,
   `bridge`, `runtime`) imports **only the stdlib and `qgis`**. Third-party packages are used
   only in the server-side packages (`server`, `catalog`, `cli`). This is enforced with an
   import-linter contract in CI. The plugin zip bundles the in-QGIS packages and installs with

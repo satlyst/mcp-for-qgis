@@ -26,7 +26,7 @@ Each step has a known way of going silently wrong:
 
 Research found three facts that shape the design:
 
-- Headless Orogen could not see any connection saved in QGIS Desktop. Without the QGIS
+- Headless MCP for QGIS could not see any connection saved in QGIS Desktop. Without the QGIS
   application names, settings went to `~/.local/share/profiles/default/Unknown Organization.ini`.
 - `QgsAbstractProviderConnection.store()` writes a URI's password to the settings file in plain
   text, even when the connection's `savePassword` option is off.
@@ -44,7 +44,7 @@ Research found three facts that shape the design:
    Saved connections are the user's QGIS connections. Processing algorithms and QGIS Desktop
    use the same list.
 2. **The host uses the user's QGIS profile by default,** like `qgis_process`.
-   `OROGEN_QGIS_PROFILE` selects `default`, `isolated` or a folder, through
+   `MCP_FOR_QGIS_QGIS_PROFILE` selects `default`, `isolated` or a folder, through
    `QGIS_CUSTOM_CONFIG_PATH`. Tests always use a throw-away profile.
 3. **Guards are enforced by the database where it can, and lexically only where it cannot:**
    - **reads on PostgreSQL:** `SET TRANSACTION READ ONLY` plus `statement_timeout` in the same
@@ -75,7 +75,7 @@ Research found three facts that shape the design:
 
 ## How user SQL reaches PostgreSQL
 
-User SQL is never spliced into the script Orogen sends. It travels as a dollar-quoted string
+User SQL is never spliced into the script MCP for QGIS sends. It travels as a dollar-quoted string
 whose tag is random and does not occur in the text, so nothing in it can close the quote.
 
 - **Reads** (`db.query`, query layers, layer filters). One `PQexec` holds `SET TRANSACTION
@@ -234,8 +234,8 @@ Oracle function with `PRAGMA AUTONOMOUS_TRANSACTION` can write and commit from i
 ## Consequences
 
 - Agents can use the user's existing connections and logins, and their saved connections
-  appear in QGIS Desktop. Running Orogen now reads, and may update, the user's QGIS profile.
-  `OROGEN_QGIS_PROFILE=isolated` opts out.
+  appear in QGIS Desktop. Running MCP for QGIS now reads, and may update, the user's QGIS profile.
+  `MCP_FOR_QGIS_QGIS_PROFILE=isolated` opts out.
 - PostgreSQL, GeoPackage and SpatiaLite are tested against real databases; PostGIS runs as a
   CI service on QGIS 3.40, 3.44 and 4. SQL Server, Oracle and HANA are not tested: results
   carry `untested_database`, `read_only_lexical` and `protection_lexical`.

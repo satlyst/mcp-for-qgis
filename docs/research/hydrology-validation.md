@@ -2,26 +2,26 @@
 
 - **Date:** 2026-12-10
 - **Design:** [hydrology-toolset-research.md](hydrology-toolset-research.md), [ADR-0018](../adr/0018-hydrology-provider.md)
-- **Code:** `orogen_qgis.hydro` (Processing provider `orogen`, 13 algorithms)
-- **Tests:** `packages/orogen-qgis/tests/test_hydrology.py` (20 tests)
+- **Code:** `mcp_for_qgis_host.hydro` (Processing provider `mcp_for_qgis`, 13 algorithms)
+- **Tests:** `packages/mcp-for-qgis-host/tests/test_hydrology.py` (20 tests)
 
 ## Algorithms
 
 | Algorithm | Does |
 | --- | --- |
-| `orogen:hydro_condition` | Breach (Lindsay 2016 hybrid) or fill (priority-flood) depressions |
-| `orogen:hydro_flow` | Conditioning, D8 directions (flats resolved), accumulation by D8 / D∞ / MFD in km², m² or cells |
-| `orogen:hydro_snap_outlets` | Snaps outlets by `max_area`, `nearest_stream` or `expected_area`, with confluence and other-river warnings |
-| `orogen:hydro_watershed` | Catchments of outlets: exclusive or full nesting, area (raster and ellipsoidal), perimeter, edge-fed check |
-| `orogen:hydro_streams` | Stream links with Strahler / Shreve / Hack order, area, D8 and smoothed length, drop, slope, plus Horton statistics |
-| `orogen:hydro_flow_paths` | Longest flow path and main stem with lengths, sinuosity, slope and a 101-point profile |
-| `orogen:hydro_hand` | HAND, plus optional flood depth at a stage and distance to the stream |
-| `orogen:hydro_terrain_indices` | TWI, SPI, STI and specific catchment area (MFD, D∞ or D8) |
-| `orogen:hydro_morphometry` | 29 morphometric parameters per catchment, hypsometric curve and per-order Horton table |
-| `orogen:hydro_stream_threshold` | Drop analysis (Tarboton et al. 1991) with a recommended threshold |
-| `orogen:hydro_flow_length` | Downstream, to-stream or upstream flow length |
-| `orogen:hydro_basin_analysis` | DEM to catchments, streams, flow paths and morphometry in one run |
-| `orogen:hydro_areal_precipitation` | Thiessen, arithmetic, IDW or raster mean depth per catchment |
+| `mcp_for_qgis:hydro_condition` | Breach (Lindsay 2016 hybrid) or fill (priority-flood) depressions |
+| `mcp_for_qgis:hydro_flow` | Conditioning, D8 directions (flats resolved), accumulation by D8 / D∞ / MFD in km², m² or cells |
+| `mcp_for_qgis:hydro_snap_outlets` | Snaps outlets by `max_area`, `nearest_stream` or `expected_area`, with confluence and other-river warnings |
+| `mcp_for_qgis:hydro_watershed` | Catchments of outlets: exclusive or full nesting, area (raster and ellipsoidal), perimeter, edge-fed check |
+| `mcp_for_qgis:hydro_streams` | Stream links with Strahler / Shreve / Hack order, area, D8 and smoothed length, drop, slope, plus Horton statistics |
+| `mcp_for_qgis:hydro_flow_paths` | Longest flow path and main stem with lengths, sinuosity, slope and a 101-point profile |
+| `mcp_for_qgis:hydro_hand` | HAND, plus optional flood depth at a stage and distance to the stream |
+| `mcp_for_qgis:hydro_terrain_indices` | TWI, SPI, STI and specific catchment area (MFD, D∞ or D8) |
+| `mcp_for_qgis:hydro_morphometry` | 29 morphometric parameters per catchment, hypsometric curve and per-order Horton table |
+| `mcp_for_qgis:hydro_stream_threshold` | Drop analysis (Tarboton et al. 1991) with a recommended threshold |
+| `mcp_for_qgis:hydro_flow_length` | Downstream, to-stream or upstream flow length |
+| `mcp_for_qgis:hydro_basin_analysis` | DEM to catchments, streams, flow paths and morphometry in one run |
+| `mcp_for_qgis:hydro_areal_precipitation` | Thiessen, arithmetic, IDW or raster mean depth per catchment |
 
 ## Analytic tests (exact answers)
 
@@ -57,12 +57,12 @@ of a², which put cell areas on geographic DEMs 0.67 % low.
 - warped to EPSG:32644 at 30 m, bilinear, over 78.80–79.45 E, 30.15–30.95 N;
 - 2,128 × 2,921 = 6.2 M cells.
 
-**Pipeline:** `orogen:hydro_flow` (breach), then the other algorithms on its D8. The outlet is
+**Pipeline:** `mcp_for_qgis:hydro_flow` (breach), then the other algorithms on its D8. The outlet is
 (305614.555, 3352406.197); the stream threshold is 0.9 km² (the baseline's 1,000 cells).
 
-| Quantity | Orogen | Baseline (benchmark 01) | Other reference |
+| Quantity | MCP for QGIS | Baseline (benchmark 01) | Other reference |
 | --- | --- | --- | --- |
-| Catchment area | **1,642.17 km²** | 1,642.13 km² (`r.water.outlet`) | 1,642.15 km² (Orogen on GRASS's own directions) |
+| Catchment area | **1,642.17 km²** | 1,642.13 km² (`r.water.outlet`) | 1,642.15 km² (MCP for QGIS on GRASS's own directions) |
 | Max Strahler order | **6** | 6 | — |
 | Stream length (0.9 km²) | 1,100 km (D8), 1,052 km (smoothed) | 1,089 km | — |
 | Links | 1,016 | 994 segments | — |
@@ -79,7 +79,7 @@ The minimum elevation differs because the baseline's outlet cell sat slightly fu
 
 - D8 directions agree on **99.79 %** of 6.2 M cells;
 - accumulation agrees within 1 % on **99.2 %** of stream cells;
-- Orogen's watershed on GRASS's own drainage raster (`D8_ENCODING = grass`) gives 1,642.15 km².
+- MCP for QGIS's watershed on GRASS's own drainage raster (`D8_ENCODING = grass`) gives 1,642.15 km².
 
 **Snapping at the Mandakini–Alaknanda confluence** (300 m radius):
 

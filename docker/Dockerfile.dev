@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
 # Reproducible development / CI image: official QGIS image + uv + the workspace.
-#   docker build -f docker/Dockerfile.dev --build-arg QGIS_TAG=3.44 -t orogen-dev .
-#   docker run --rm -it -v "$PWD":/work orogen-dev uv run pytest
+#   docker build -f docker/Dockerfile.dev --build-arg QGIS_TAG=3.44 -t mcp-for-qgis-dev .
+#   docker run --rm -it -v "$PWD":/work mcp-for-qgis-dev uv run pytest
 ARG QGIS_TAG=3.44
 FROM qgis/qgis:${QGIS_TAG}
 
@@ -22,4 +22,4 @@ RUN uv venv --python /usr/bin/python3 --system-site-packages /opt/venv \
     && UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --frozen
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH
 
-CMD ["orogen", "doctor"]
+CMD ["mcp-for-qgis", "doctor"]

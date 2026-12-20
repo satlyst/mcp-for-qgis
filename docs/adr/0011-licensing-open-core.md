@@ -6,7 +6,7 @@
 
 ## Context
 
-- Satlyst intends to **sell Orogen commercially**. ADR-0003 licensed everything GPL-2.0-or-later,
+- Satlyst intends to **sell MCP for QGIS commercially**. ADR-0003 licensed everything GPL-2.0-or-later,
   which allows selling copies but lets any customer redistribute the whole product for free.
   That rules out licence revenue.
 - QGIS and PyQGIS are GPL-2.0-or-later. Code that imports PyQGIS and runs in the QGIS process
@@ -30,18 +30,18 @@ Split the product along the process boundary into three packages:
 
 | Package | Runs in | Licence | Contents |
 |---|---|---|---|
-| `orogen` | its own process | **Proprietary** (`LicenseRef-Satlyst-Proprietary`) | MCP server, catalogue and tool search, result rendering, host management, validation, job engine, data access, skills, CLI, licensing |
-| `orogen-qgis` | QGIS's Python (headless worker or Desktop plugin) | **GPL-2.0-or-later** | Tool implementations on PyQGIS, headless host, QGIS plugin |
-| `orogen-protocol` | both sides | **MIT** | Orogen Host Protocol (JSON-RPC 2.0 over NDJSON), tool SDK (schema generation, validation, registry), stdlib only |
+| `mcp-for-qgis` | its own process | **Proprietary** (`LicenseRef-Satlyst-Proprietary`) | MCP server, catalogue and tool search, result rendering, host management, validation, job engine, data access, skills, CLI, licensing |
+| `mcp-for-qgis-host` | QGIS's Python (headless worker or Desktop plugin) | **GPL-2.0-or-later** | Tool implementations on PyQGIS, headless host, QGIS plugin |
+| `mcp-for-qgis-protocol` | both sides | **MIT** | MCP for QGIS Host Protocol (JSON-RPC 2.0 over NDJSON), tool SDK (schema generation, validation, registry), stdlib only |
 
 Rules that keep the boundary clean (enforced in CI by `scripts/ci/check_boundaries.py` and
 `scripts/ci/check_licenses.py`):
 
-1. `orogen` **never imports** `qgis`, `processing`, Qt, `osgeo` or `orogen_qgis`, not even in
+1. `mcp-for-qgis` **never imports** `qgis`, `processing`, Qt, `osgeo` or `mcp_for_qgis_host`, not even in
    tests. It talks to QGIS only through the documented host protocol, in another process.
 2. The host protocol is **generic and documented**: tool names, JSON arguments, JSON results.
-   It is independently useful (any client can drive an `orogen-qgis` host), and its spec is MIT.
-3. `orogen` has **no copyleft dependencies** (GPL, AGPL, LGPL, SSPL, EUPL). MPL-2.0 is allowed
+   It is independently useful (any client can drive an `mcp-for-qgis-host` host), and its spec is MIT.
+3. `mcp-for-qgis` has **no copyleft dependencies** (GPL, AGPL, LGPL, SSPL, EUPL). MPL-2.0 is allowed
    unmodified.
 4. Every source file carries an SPDX header for its package's licence.
 5. Contributions: Satlyst staff and contractors under IP-assignment agreements. External
@@ -72,5 +72,5 @@ Rules that keep the boundary clean (enforced in CI by `scripts/ci/check_boundari
 - A competitor could write their own server against our GPL host and MIT protocol. Accepted: the
   host alone has little value without the server's validation, jobs, data access and skills.
 - **Legal review required** before any external distribution: the EULA, the CLA, trademark
-  clearance for "Orogen", and confirmation of the arm's-length analysis. The licence file of the
+  clearance for "MCP for QGIS", and confirmation of the arm's-length analysis. The licence file of the
   proprietary package is a placeholder until then.

@@ -37,7 +37,7 @@ jobs:
           uv run ruff format --check .
           uv run ruff check .
       - name: mypy (strict)
-        run: uv run mypy packages/orogen-protocol/src packages/orogen/src packages/orogen-qgis/src
+        run: uv run mypy packages/mcp-for-qgis-protocol/src packages/mcp-for-qgis/src packages/mcp-for-qgis-host/src
       - name: Licence boundary (imports)
         run: uv run python scripts/ci/check_boundaries.py
       - name: SPDX headers
@@ -47,7 +47,7 @@ jobs:
       - name: Unit tests (no QGIS) with coverage gate
         run: >
           uv run pytest -m "not qgis"
-          --cov=orogen_protocol --cov=orogen --cov-report=xml --cov-report=term
+          --cov=mcp_for_qgis_protocol --cov=mcp_for_qgis --cov-report=xml --cov-report=term
           --cov-fail-under=85
       - uses: actions/upload-artifact@v7
         if: matrix.python == '3.12'
@@ -72,7 +72,7 @@ jobs:
           enable-cache: true
       - run: uv sync
       - name: mypy (strict), as Windows sees the platform branches
-        run: uv run mypy packages/orogen-protocol/src packages/orogen/src packages/orogen-qgis/src
+        run: uv run mypy packages/mcp-for-qgis-protocol/src packages/mcp-for-qgis/src packages/mcp-for-qgis-host/src
       - name: Unit tests (no QGIS)
         run: uv run pytest -m "not qgis"
 
@@ -116,8 +116,8 @@ jobs:
         run: >
           powershell -ExecutionPolicy Bypass -File scripts\dev\setup.ps1
           -QgisRoot "${{ steps.qgis.outputs.root }}"
-      - name: orogen doctor
-        run: uv run orogen doctor
+      - name: mcp-for-qgis doctor
+        run: uv run mcp-for-qgis doctor
       - name: QGIS integration + end-to-end tests
         run: uv run pytest -m qgis
 
@@ -137,14 +137,14 @@ jobs:
       postgis:
         image: postgis/postgis:16-3.4
         env:
-          POSTGRES_PASSWORD: orogen-ci
+          POSTGRES_PASSWORD: mcp-for-qgis-ci
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s
           --health-retries 20
     env:
       QT_QPA_PLATFORM: offscreen
       XDG_RUNTIME_DIR: /tmp/runtime-root
-      OROGEN_TEST_PG: "host=postgis port=5432 dbname=postgres user=postgres password=orogen-ci"
+      MCP_FOR_QGIS_TEST_PG: "host=postgis port=5432 dbname=postgres user=postgres password=mcp-for-qgis-ci"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7

@@ -21,22 +21,22 @@ ADR-0012 fixed the boundary: the GPL host code may run in QGIS, the proprietary 
 
 ## Decision
 
-1. **Process model.** The `orogen_desktop` QGIS plugin (GPL, code in `orogen_qgis.desktop`)
-   serves the Orogen Host Protocol from QGIS's GUI thread:
+1. **Process model.** The `mcp_for_qgis_desktop` QGIS plugin (GPL, code in `mcp_for_qgis_host.desktop`)
+   serves the MCP for QGIS Host Protocol from QGIS's GUI thread:
    - A `QTcpServer` listens on 127.0.0.1, on port 0 or a chosen port.
    - Each QGIS launch has a 256-bit token, and non-loopback peers are refused.
    - At most four clients connect at once.
 
-   The server attaches with `orogen serve --desktop [--instance NAME]` (`DesktopHostClient`).
+   The server attaches with `mcp-for-qgis serve --desktop [--instance NAME]` (`DesktopHostClient`).
    Stopping the server only disconnects; `host.shutdown` from a client never closes QGIS.
-2. **Discovery.** The plugin writes a connection file (`orogen_protocol.discovery`, MIT) with
+2. **Discovery.** The plugin writes a connection file (`mcp_for_qgis_protocol.discovery`, MIT) with
    the port, token, instance name, pid and QGIS version:
-   - Linux: `$XDG_STATE_HOME/orogen/desktop/<pid>.json`. Windows and macOS use their own state
+   - Linux: `$XDG_STATE_HOME/mcp-for-qgis/desktop/<pid>.json`. Windows and macOS use their own state
      folders.
    - The file is mode 0600 in a 0700 folder.
 
    The server attaches to the only live instance, or to the one named. Files of dead processes
-   are removed, and unreachable ones are skipped. `orogen desktop list` shows the instances.
+   are removed, and unreachable ones are skipped. `mcp-for-qgis desktop list` shows the instances.
 3. **One call at a time.** Incoming frames are queued and handled one by one on the GUI thread.
    A tool that waits in a nested event loop (an approval dialog, `ask.on_map`, a long run)
    therefore never lets another call run underneath it. `tools.cancel` alone is handled at
@@ -84,14 +84,14 @@ ADR-0012 fixed the boundary: the GPL host code may run in QGIS, the proprietary 
 
    Protected layers are refused per call. They are not locked read-only, because that would
    stop the user editing them too.
-8. **Panel.** The Orogen AI dock has:
+8. **Panel.** The MCP for QGIS dock has:
    - status (instance, port, connected clients);
    - Start/Stop and Pause;
    - the live activity of each call, and while a call waits for long work what it is
      running, with **Cancel**;
    - the changes log with Revert;
    - settings;
-   - "Connect an AI client", which runs `orogen install --client X --desktop` as a
+   - "Connect an AI client", which runs `mcp-for-qgis install --client X --desktop` as a
      `QProcess`: the dialog shows its output and a Cancel button, and QGIS stays usable.
 9. **Processing jobs.** Jobs still run in headless workers when a QGIS Python is available, so
    the UI stays responsive.
@@ -102,7 +102,7 @@ ADR-0012 fixed the boundary: the GPL host code may run in QGIS, the proprietary 
      temp folder (the plugin reports it in the handshake), which QGIS deletes when it exits,
      as it does its own temporary outputs.
 10. **Packaging.** `build_plugin.py` builds a zip (or a symlinked development install). It
-    vendors `orogen_qgis` and `orogen_protocol` with their licences. The proprietary server is
+    vendors `mcp_for_qgis_host` and `mcp_for_qgis_protocol` with their licences. The proprietary server is
     never inside the plugin.
 11. **No generic UI automation.** Domain tools only.
 
@@ -119,6 +119,6 @@ ADR-0012 fixed the boundary: the GPL host code may run in QGIS, the proprietary 
 - Unload removes everything the plugin added: server, connection file, signal connections,
   highlights, panel, menu entry and Processing provider. Plugin Reloader works.
 - Not covered yet: screen-to-map for rotated maps, and showing the AI client's own name in
-  the panel (it shows the Orogen server's). A client can cancel a waiting desktop call
+  the panel (it shows the MCP for QGIS server's). A client can cancel a waiting desktop call
   (`tools.cancel`, sent when the MCP request is cancelled or times out); a call that is
   computing on the GUI thread (a layout export) cannot be interrupted.

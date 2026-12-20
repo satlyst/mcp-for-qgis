@@ -9,7 +9,7 @@ Companion to [database-toolset-research.md](database-toolset-research.md) and
 - GDAL GeoPackage and SpatiaLite drivers.
 - CI runs the same tests against `postgis/postgis:16-3.4` on QGIS 3.40, 3.44 and 4.
 
-**Tests:** `packages/orogen-qgis/tests/test_databases.py` (37 cases).
+**Tests:** `packages/mcp-for-qgis-host/tests/test_databases.py` (37 cases).
 
 ## Guards: expected vs observed
 

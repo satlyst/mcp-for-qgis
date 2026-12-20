@@ -26,7 +26,7 @@ provides `stdio`, `streamable_http`, `lowlevel` and `transport_security` modules
 - Use the **official `mcp` SDK**, pinned to a compatible major version (`mcp>=2.3,<3`).
 - Build on its **low-level server API** (`mcp.server.lowlevel`), not the high-level decorator API.
   Our tools come from our own registry, not from functions decorated for the SDK.
-- Keep all SDK use inside `orogen.server`, so an SDK change affects one package.
+- Keep all SDK use inside `mcp_for_qgis.server`, so an SDK change affects one package.
 
 ## Alternatives considered
 

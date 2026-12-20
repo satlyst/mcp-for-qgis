@@ -1,13 +1,13 @@
-# Orogen
+# MCP for QGIS
 
 **Let AI agents do real GIS work in QGIS, and get it right.**
 
-Orogen is a [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server for
+MCP for QGIS is a [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server for
 [QGIS](https://qgis.org/). Agents such as Claude Code use it to load data, run analysis, check
 their results and produce maps, either headless (servers, batch jobs, CI) or live inside QGIS
 Desktop.
 
-> **Status: pre-alpha, feature-broad.** `orogen serve` speaks MCP over stdio or HTTP and drives
+> **Status: pre-alpha, feature-broad.** `mcp-for-qgis serve` speaks MCP over stdio or HTTP and drives
 > QGIS either as a separate headless process or inside the user's open QGIS Desktop (plugin).
 > About 90 tools in 24 toolsets: project and layers, Processing with background jobs and batch
 > runs, Processing models for the Model Designer, expressions and fields, editing with a revertable changes log, styling, maps, layouts
@@ -21,7 +21,7 @@ We ran nine real GIS tasks with the leading open-source QGIS MCP and logged 79 l
 (12 in the [pilot](docs/research/benchmark-01-nkarasiak-qgis-mcp.md), 67 in the
 [stress benchmark](docs/research/qgis-mcp-limitations-log.md)). The dominant failure was **silent
 wrong answers**: the WFS reported 100 % of features while returning 11.5 %, slope computed in
-degrees came out near 90°, and scaling was applied twice. Orogen is designed around that finding:
+degrees came out near 90°, and scaling was applied twice. MCP for QGIS is designed around that finding:
 
 - **Results carry units and warnings.** CRS units, raster scale/offset and no-data are stated in
   every description; known traps are flagged with a severity the agent cannot miss.
@@ -35,11 +35,11 @@ degrees came out near 90°, and scaling was applied twice. Orogen is designed ar
 ## Setup
 
 You need **QGIS 3.40 or newer** (3.44 LTR and 4.x are tested), **[uv](https://docs.astral.sh/uv/)**
-and **git**. Orogen runs on QGIS's own Python, so there is no separate Python to install.
+and **git**. MCP for QGIS runs on QGIS's own Python, so there is no separate Python to install.
 
-> **`orogen` is not a global command.** It lives in the project's virtual environment. Run every
+> **`mcp-for-qgis` is not a global command.** It lives in the project's virtual environment. Run every
 > command below **from the repository folder** and prefix it with `uv run`
-> (`uv run orogen doctor`, not `orogen doctor`).
+> (`uv run mcp-for-qgis doctor`, not `mcp-for-qgis doctor`).
 
 ### Linux (Ubuntu / Debian)
 
@@ -69,7 +69,7 @@ If QGIS's Python is not `/usr/bin/python3`, run `QGIS_PYTHON=/path/to/python3 sc
 **3. Check it**
 
 ```bash
-uv run orogen doctor            # finds QGIS, starts the headless host, checks GDAL/PROJ/GRASS
+uv run mcp-for-qgis doctor            # finds QGIS, starts the headless host, checks GDAL/PROJ/GRASS
 ```
 
 ### Windows 10 / 11
@@ -116,19 +116,19 @@ Run it again after upgrading or moving QGIS. Details: [ADR-0030](docs/adr/0030-w
 **3. Check it**
 
 ```powershell
-uv run orogen doctor            # finds QGIS, starts the headless host, checks GDAL/PROJ/GRASS
+uv run mcp-for-qgis doctor            # finds QGIS, starts the headless host, checks GDAL/PROJ/GRASS
 ```
 
 A healthy result ends with `[OK  ] host started ...` and a list of `[OK  ]` checks.
 
 ### Connect an AI client
 
-Orogen runs in one of two ways. Pick one (or install both under different names).
+MCP for QGIS runs in one of two ways. Pick one (or install both under different names).
 
-**A. Headless:** Orogen starts its own QGIS in the background. Nothing to open.
+**A. Headless:** MCP for QGIS starts its own QGIS in the background. Nothing to open.
 
 ```bash
-uv run orogen install --client claude-code --scope user
+uv run mcp-for-qgis install --client claude-code --scope user
 ```
 
 **B. Live in QGIS Desktop:** the agent works in the QGIS window you have open, sees your map
@@ -138,31 +138,31 @@ and selection, and every action appears in a panel where you can pause or revert
 
    Linux:
    ```bash
-   uv run python packages/orogen-qgis/qgis_plugin/build_plugin.py --install ~/.local/share/QGIS/QGIS4/profiles/default
+   uv run python packages/mcp-for-qgis-host/qgis_plugin/build_plugin.py --install ~/.local/share/QGIS/QGIS4/profiles/default
    # QGIS 3.x: ~/.local/share/QGIS/QGIS3/profiles/default
    ```
    Windows:
    ```powershell
-   uv run python packages\orogen-qgis\qgis_plugin\build_plugin.py --install "$env:APPDATA\QGIS\QGIS4\profiles\default"
+   uv run python packages\mcp-for-qgis-host\qgis_plugin\build_plugin.py --install "$env:APPDATA\QGIS\QGIS4\profiles\default"
    # QGIS 3.x: "$env:APPDATA\QGIS\QGIS3\profiles\default"
    ```
-2. Restart QGIS. Open **Plugins > Orogen > Orogen AI** and press **Start** in the panel (tick
+2. Restart QGIS. Open **Plugins > MCP for QGIS > MCP for QGIS** and press **Start** in the panel (tick
    "Start the server when QGIS starts" to skip this next time). If the menu is missing, enable
-   **Orogen AI** under Plugins > Manage and Install Plugins > Installed.
+   **MCP for QGIS** under Plugins > Manage and Install Plugins > Installed.
 3. Register the desktop server with the client, and check that it sees QGIS:
    ```bash
-   uv run orogen install --client claude-code --desktop --scope user
-   uv run orogen desktop list      # should list your QGIS, e.g. "qgis-1234 ... QGIS 4.4.0"
+   uv run mcp-for-qgis install --client claude-code --desktop --scope user
+   uv run mcp-for-qgis desktop list      # should list your QGIS, e.g. "qgis-1234 ... QGIS 4.4.0"
    ```
 
 **Then, for either mode:** start a **new** Claude Code session (`claude`), type `/mcp` and check
-that `orogen` (or `orogen-desktop`) is connected. Ask in plain language, for example:
+that `mcp-for-qgis` (or `mcp-for-qgis-desktop`) is connected. Ask in plain language, for example:
 
 - "What layers are in my QGIS project?"
 - "Load `/data/dem.tif` (or `C:\data\dem.tif`), compute slope in degrees and show the map."
 - "Buffer the selected features by 500 m and save them as a GeoPackage."
 
-Other clients: `--client cursor`, `vscode`, `codex` or `gemini`. `orogen install` writes the
+Other clients: `--client cursor`, `vscode`, `codex` or `gemini`. `mcp-for-qgis install` writes the
 client's own config format: project scope by default (the current folder), `--scope user` for
 all projects, `--print` to see it without writing, `--force` to replace an existing entry.
 
@@ -170,29 +170,29 @@ all projects, `--print` to see it without writing, `--force` to replace an exist
 
 | Problem | Fix |
 |---|---|
-| `orogen` / `orogen.exe` is not recognized | Run it as `uv run orogen ...` from the repository folder. |
+| `mcp-for-qgis` / `mcp_for_qgis.exe` is not recognized | Run it as `uv run mcp-for-qgis ...` from the repository folder. |
 | `uv` is not recognized (Windows) | Open a new PowerShell, or `$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"`. |
 | `setup.ps1` cannot be loaded (execution policy) | Start it with `powershell -ExecutionPolicy Bypass -File scripts\dev\setup.ps1`. |
 | `doctor`: cannot import QGIS | Linux: install QGIS's Python bindings (`python3-qgis`) or set `QGIS_PYTHON`. Windows: rerun `setup.ps1`, with `-QgisRoot` if QGIS is not in the usual place. |
 | `doctor`: GRASS provider missing | Linux: `sudo apt install grass`. Windows: the QGIS installers include GRASS; rerun `setup.ps1`. |
-| `orogen desktop list` finds nothing | In QGIS press **Start** in the Orogen panel; the plugin must be enabled. |
-| "DB Manager is no longer installed" (QGIS 4) | A QGIS 4 notice, unrelated to Orogen. Install "DB Manager (community)" if you use it. |
-| Client shows the server as failed | Run `uv run orogen doctor`; start a new client session after `orogen install`. |
+| `mcp-for-qgis desktop list` finds nothing | In QGIS press **Start** in the MCP for QGIS panel; the plugin must be enabled. |
+| "DB Manager is no longer installed" (QGIS 4) | A QGIS 4 notice, unrelated to MCP for QGIS. Install "DB Manager (community)" if you use it. |
+| Client shows the server as failed | Run `uv run mcp-for-qgis doctor`; start a new client session after `mcp-for-qgis install`. |
 
 ### Other transports
 
-`orogen serve` speaks stdio by default (what `orogen install` configures). For HTTP:
+`mcp-for-qgis serve` speaks stdio by default (what `mcp-for-qgis install` configures). For HTTP:
 
 ```bash
-uv run orogen serve --transport http          # Streamable HTTP on 127.0.0.1:8410/mcp
-# prints the bearer token; set OROGEN_HTTP_BEARER to fix it for client configs:
-uv run orogen install --client cursor --transport http
+uv run mcp-for-qgis serve --transport http          # Streamable HTTP on 127.0.0.1:8410/mcp
+# prints the bearer token; set MCP_FOR_QGIS_HTTP_BEARER to fix it for client configs:
+uv run mcp-for-qgis install --client cursor --transport http
 ```
 
 The HTTP server listens on loopback only and needs the bearer token on every request. Besides
-tools, Orogen offers workflow guides (`list_skills`, or as MCP prompts), and resources for the
-project, layers and Processing algorithms (`orogen://project`, `orogen://layers/{layer}`,
-`orogen://algorithms/{id}`).
+tools, MCP for QGIS offers workflow guides (`list_skills`, or as MCP prompts), and resources for the
+project, layers and Processing algorithms (`mcp-for-qgis://project`, `mcp-for-qgis://layers/{layer}`,
+`mcp-for-qgis://algorithms/{id}`).
 
 ## Editing, undo and permissions
 
@@ -204,12 +204,12 @@ call that fails part-way is rolled back. Feature edits (`features_add`, `feature
 The user decides what the agent may do, with flags or a TOML policy file:
 
 ```bash
-uv run orogen serve --permission ask        # read-only | ask (approve destructive calls) | allow
-uv run orogen serve --allow-python          # enables python_execute (off by default)
+uv run mcp-for-qgis serve --permission ask        # read-only | ask (approve destructive calls) | allow
+uv run mcp-for-qgis serve --allow-python          # enables python_execute (off by default)
 ```
 
 ```toml
-# ~/.config/orogen/policy.toml (user) or ./orogen.toml (project; it can only tighten)
+# ~/.config/mcp-for-qgis/policy.toml (user) or ./mcp-for-qgis.toml (project; it can only tighten)
 [permissions]
 mode = "ask"
 network = true
@@ -228,17 +228,17 @@ Other clients get a refusal telling the agent to ask the user. See
 
 ## Live in QGIS Desktop
 
-The Orogen AI plugin lets the agent work in the QGIS window you are using. It sees your map
+The MCP for QGIS plugin lets the agent work in the QGIS window you are using. It sees your map
 and selection, highlights what it means, asks you to click places when it needs them, and
 shows each action in a panel where you can pause it or revert its changes. Setup: see
 [Connect an AI client](#connect-an-ai-client), option B. To share the plugin as a file that
 installs through **Plugins > Manage and Install Plugins > Install from ZIP**:
 
 ```bash
-uv run python packages/orogen-qgis/qgis_plugin/build_plugin.py --zip dist/orogen_desktop.zip
+uv run python packages/mcp-for-qgis-host/qgis_plugin/build_plugin.py --zip dist/mcp_for_qgis_desktop.zip
 ```
 
-The client runs `orogen serve --desktop`, which attaches to the running QGIS:
+The client runs `mcp-for-qgis serve --desktop`, which attaches to the running QGIS:
 
 - The plugin listens on 127.0.0.1 only, with a token that changes each time QGIS starts.
 - Approvals for destructive actions appear in QGIS.
@@ -258,9 +258,9 @@ See [ADR-0027](docs/adr/0027-desktop-live-mode.md).
 
 | Path | What | Licence |
 |---|---|---|
-| `packages/orogen/` | MCP server: catalogue, tool search, results, host management, CLI | Proprietary |
-| `packages/orogen-qgis/` | QGIS host: tools on PyQGIS, headless worker, QGIS Desktop plugin (`qgis_plugin/`) | GPL-2.0-or-later |
-| `packages/orogen-protocol/` | Host protocol + tool SDK (schemas, validation, registry); stdlib only | MIT |
+| `packages/mcp-for-qgis/` | MCP server: catalogue, tool search, results, host management, CLI | Proprietary |
+| `packages/mcp-for-qgis-host/` | QGIS host: tools on PyQGIS, headless worker, QGIS Desktop plugin (`qgis_plugin/`) | GPL-2.0-or-later |
+| `packages/mcp-for-qgis-protocol/` | Host protocol + tool SDK (schemas, validation, registry); stdlib only | MIT |
 | `docs/` | Design, ADRs, research | Proprietary |
 
 Why three licences: [ADR-0011](docs/adr/0011-licensing-open-core.md). Architecture:

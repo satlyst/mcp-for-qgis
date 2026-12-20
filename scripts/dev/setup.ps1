@@ -85,4 +85,4 @@ if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 Write-Host ''
-Write-Host 'Done. Try:  uv run orogen doctor'
+Write-Host 'Done. Try:  uv run mcp-for-qgis doctor'

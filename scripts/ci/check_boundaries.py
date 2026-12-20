@@ -4,13 +4,14 @@
 
 Rules (ADR-0011, ADR-0012):
 
-* orogen_protocol (MIT): standard library only. It is vendored into the QGIS plugin.
-* orogen_qgis (GPL): standard library, QGIS (qgis, processing, osgeo), numpy (BSD; ships with
-  every QGIS install and backs GDAL's array API), orogen_protocol and orogen_desktop (its own
-  QGIS plugin shell, GPL, in qgis_plugin/). No third-party packages: it runs inside QGIS's
-  own Python.
-* orogen (proprietary): anything permissively licensed, but never QGIS, Qt or orogen_qgis.
-  It must not even import them in tests: talking to QGIS happens over the host protocol only.
+* mcp_for_qgis_protocol (MIT): standard library only. It is vendored into the QGIS plugin.
+* mcp_for_qgis_host (GPL): standard library, QGIS (qgis, processing, osgeo), numpy (BSD; ships with
+  every QGIS install and backs GDAL's array API), mcp_for_qgis_protocol and mcp_for_qgis_desktop
+  (its own QGIS plugin shell, GPL, in qgis_plugin/). No third-party packages: it runs inside
+  QGIS's own Python.
+* mcp-for-qgis (proprietary): anything permissively licensed, but never QGIS, Qt or
+  mcp_for_qgis_host. It must not even import them in tests: talking to QGIS happens over the
+  host protocol only.
 
 Exit code 1 lists every violation with file and line.
 """
@@ -27,12 +28,12 @@ QGIS_SIDE = {"qgis", "processing", "osgeo", "PyQt5", "PyQt6", "sip", "numpy"}
 
 RULES: dict[str, tuple[set[str] | None, set[str]]] = {
     # package dir: (allowed top-level modules besides stdlib, or None = any; forbidden modules)
-    "packages/orogen-protocol": ({"orogen_protocol"}, set()),
-    "packages/orogen-qgis": (
-        {"orogen_qgis", "orogen_protocol", "orogen_desktop", *QGIS_SIDE},
+    "packages/mcp-for-qgis-protocol": ({"mcp_for_qgis_protocol"}, set()),
+    "packages/mcp-for-qgis-host": (
+        {"mcp_for_qgis_host", "mcp_for_qgis_protocol", "mcp_for_qgis_desktop", *QGIS_SIDE},
         set(),
     ),
-    "packages/orogen": (None, {"orogen_qgis", "orogen_desktop", *QGIS_SIDE}),
+    "packages/mcp-for-qgis": (None, {"mcp_for_qgis_host", "mcp_for_qgis_desktop", *QGIS_SIDE}),
 }
 TEST_ONLY = {"pytest", "mcp", "anyio"}  # allowed in tests of any package
 
@@ -58,7 +59,7 @@ def main() -> int:
                 if mod in forbidden:
                     violations.append(f"{rel}:{line}: '{mod}' must never be imported here")
                 elif allowed is not None and mod not in STDLIB and mod not in allowed:
-                    if is_test and (mod in TEST_ONLY or mod == "orogen_protocol"):
+                    if is_test and (mod in TEST_ONLY or mod == "mcp_for_qgis_protocol"):
                         continue
                     violations.append(
                         f"{rel}:{line}: '{mod}' is not allowed (stdlib + {sorted(allowed)})"

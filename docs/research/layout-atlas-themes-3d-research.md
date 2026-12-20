@@ -7,7 +7,7 @@ These probes ran on QGIS 3.44.16 with GDAL 3.4.1 on 2026-12-10. They used synthe
 - district polygons, one of them with no geometry;
 - point sites.
 
-The benchmark rerun (`orogen-benchmark-01-rerun.md`) left three layout findings open: M1, M3 and M4. Tests are in `packages/orogen-qgis/tests/test_layout_atlas_themes_3d.py`. They compare each result with an independent number:
+The benchmark rerun (`mcp-for-qgis-benchmark-01-rerun.md`) left three layout findings open: M1, M3 and M4. Tests are in `packages/mcp-for-qgis-host/tests/test_layout_atlas_themes_3d.py`. They compare each result with an independent number:
 
 - the extent's shape;
 - the outlet's page position;
@@ -18,7 +18,7 @@ The benchmark rerun (`orogen-benchmark-01-rerun.md`) left three layout findings 
 
 ## Layout polish
 
-| Finding | Measured | What Orogen does now |
+| Finding | Measured | What MCP for QGIS does now |
 | --- | --- | --- |
 | M1: blank data edges | `zoomToExtent` keeps the frame's shape. A tall basin on landscape A4 showed more than 1.5x the requested width. | The frame takes the extent's shape inside the space available. The map and legend are centred as a group. `fit_frame=false` restores the old behaviour. The test checks the frame aspect equals the extent aspect within 0.1 %. |
 | M4: scale bar on the data | The bar sat at a fixed bottom-left spot inside the frame and covered the outlet. | Places are tried in this order: under the map, under the legend, beside the map (level with its foot, north arrow above), then the corner with the least data. The least-data corner is found by drawing the data layers (no basemaps) at 2 px/mm on a transparent page and counting drawn pixels. A covered share above 2 % gives a warning. |
@@ -33,7 +33,7 @@ The benchmark rerun (`orogen-benchmark-01-rerun.md`) left three layout findings 
 
 These probes used `QgsLayoutAtlas` with a polygon coverage of four districts. One had no geometry and one was named "Gamma/Delta".
 
-| Case | Measured | What Orogen does now |
+| Case | Measured | What MCP for QGIS does now |
 | --- | --- | --- |
 | Feature without geometry | It got a page drawn at the **previous page's extent** (65,817 m wide, same as Gamma) under its own title. | Filtered out (`$geometry IS NOT NULL AND NOT is_empty(...)`), with a warning giving the count. |
 | `/` in the filename expression | "page_Gamma": the slash made a sub-path and the file has no suffix. | Files are named `001_<name>.<ext>` with unsafe characters replaced. |
@@ -46,7 +46,7 @@ These probes used `QgsLayoutAtlas` with a polygon coverage of four districts. On
 
 ## Bookmarks and map themes
 
-| Case | Measured | What Orogen does now |
+| Case | Measured | What MCP for QGIS does now |
 | --- | --- | --- |
 | Theme styles | `createThemeFromCurrentState` records only the style **name** ("default"). After a restyle, the theme shows the new colours: a red theme rendered blue. | `themes.create` pins a copy of each style ("theme: <name>"), so the theme keeps its look. The render was red in the test. `pin_styles=false` gives QGIS's behaviour. Removing the theme removes its pinned styles. |
 | Creating a theme | Needs a `QgsLayerTreeModel`. It reads the current visibility. | Visibility is set to the requested layers (and their groups), then restored. The project view does not change. |
@@ -71,7 +71,7 @@ These probes used `QgsLayoutAtlas` with a polygon coverage of four districts. On
 Design:
 
 - The host never renders 3D in-process. It writes a spec (layers by source with their QML style; memory layers copied to GeoPackage) to a private temp folder.
-- It runs `python -m orogen_qgis.scene3d` under `xvfb-run`, or under the existing display, in its own process group. On timeout the whole group is killed, so Xvfb and QGIS are not orphaned.
+- It runs `python -m mcp_for_qgis_host.scene3d` under `xvfb-run`, or under the existing display, in its own process group. On timeout the whole group is killed, so Xvfb and QGIS are not orphaned.
 - It reads back one PNG and deletes the folder.
 - The child uses the host's QGIS profile.
 - With neither Xvfb nor a display, the tool fails with `gl_unavailable` and the install hint.

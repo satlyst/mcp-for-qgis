@@ -24,4 +24,4 @@ if [ ! -x .venv/bin/python ]; then
 fi
 uv sync
 echo
-echo "Done. Add 'export PYTHONNOUSERSITE=1' to your shell profile, then try: uv run orogen doctor"
+echo "Done. Add 'export PYTHONNOUSERSITE=1' to your shell profile, then try: uv run mcp-for-qgis doctor"

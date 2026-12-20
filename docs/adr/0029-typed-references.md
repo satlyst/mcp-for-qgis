@@ -14,8 +14,8 @@ was reported as "not a raster layer".
 ## Decision
 
 - A parameter says what it refers to by its type: `LayerRef`, `CrsRef`, `FieldRef`, `FileIn`,
-  `FileOut` (`orogen_qgis.refs`). Each is `Annotated[str, Ref(kind)]`. The marker (`Ref`, in
-  `orogen-protocol`) does not change the JSON Schema: clients still see a string.
+  `FileOut` (`mcp_for_qgis_host.refs`). Each is `Annotated[str, Ref(kind)]`. The marker (`Ref`, in
+  `mcp-for-qgis-protocol`) does not change the JSON Schema: clients still see a string.
 - One reader per kind: `refs.layer`, `refs.crs`, `refs.read_box` for extents,
   `attributes.canonical_fields` for fields, `paths.existing_file` / `paths.writable_target`
   for files. `refs.transform_box` moves a box between CRSs and turns QGIS's exception for a

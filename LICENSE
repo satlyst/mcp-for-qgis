@@ -1,13 +1,13 @@
-Orogen is distributed under more than one licence. Each package states its own
+MCP for QGIS is distributed under more than one licence. Each package states its own
 licence in its pyproject.toml and in an SPDX header at the top of every source file.
 
-  packages/orogen-protocol/   MIT                               LICENSES/MIT.txt
-  packages/orogen-qgis/       GPL-2.0-or-later                  LICENSES/GPL-2.0-or-later.txt
-  packages/orogen/            LicenseRef-Satlyst-Proprietary    LICENSES/LicenseRef-Satlyst-Proprietary.txt
+  packages/mcp-for-qgis-protocol/   MIT                               LICENSES/MIT.txt
+  packages/mcp-for-qgis-host/       GPL-2.0-or-later                  LICENSES/GPL-2.0-or-later.txt
+  packages/mcp-for-qgis/            LicenseRef-Satlyst-Proprietary    LICENSES/LicenseRef-Satlyst-Proprietary.txt
   docs/, scripts/, CI config  LicenseRef-Satlyst-Proprietary unless a file says otherwise
 
-Why: everything that imports QGIS (PyQGIS) is GPL, like QGIS itself. The Orogen server never
-imports QGIS and talks to it only over the documented Orogen Host Protocol, across a process
+Why: everything that imports QGIS (PyQGIS) is GPL, like QGIS itself. The MCP for QGIS server never
+imports QGIS and talks to it only over the documented MCP for QGIS Host Protocol, across a process
 boundary. See docs/adr/0011-licensing-open-core.md.
 
 Copyright (c) 2026 Satlyst.

@@ -5,11 +5,11 @@ Companion to [web-services-research.md](web-services-research.md) and
 
 **Setup:** QGIS 3.44 / GDAL 3.4, 2026-12-10.
 
-**Tests:** `packages/orogen-qgis/tests/test_web_services.py`.
+**Tests:** `packages/mcp-for-qgis-host/tests/test_web_services.py`.
 - **Local fake servers** (always run, in CI too): WCS 2.0.1 and 1.0.0, an ArcGIS ImageServer
   and an OGC API Features service. On demand they reproduce each failure measured on live
   services.
-- **Live tests:** need `OROGEN_NETWORK_TESTS=1`.
+- **Live tests:** need `MCP_FOR_QGIS_NETWORK_TESTS=1`.
 
 ## Guards against fake servers that misbehave on purpose
 
@@ -41,7 +41,7 @@ Companion to [web-services-research.md](web-services-research.md) and
 | Landsat/MS ImageServer; sampleserver6 USA MapServer layer 2 | `layers.add_web` arcgis_map | Valid; `display_only` (rendered RGBA) |
 | MapLibre demo tiles with style; Esri World Basemap v2 VectorTileServer | `layers.add_web` vector_tiles | Valid vector-tile layers; style applied; `display_only` |
 
-## STAC (`packages/orogen-qgis/tests/test_stac.py`)
+## STAC (`packages/mcp-for-qgis-host/tests/test_stac.py`)
 
 **Local fake STAC API** (range-request file serving), run in CI:
 

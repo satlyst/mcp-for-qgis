@@ -5,7 +5,7 @@
 
 ## Context
 
-Orogen was built and tested on Linux. Most QGIS users work on Windows, so the server, the
+MCP for QGIS was built and tested on Linux. Most QGIS users work on Windows, so the server, the
 headless host and the Desktop plugin must work there the same way. A first run on Windows 11
 with the QGIS 3.44.16 and 4.4.0 installers (OSGeo4W layout, `C:\Program Files\QGIS x.y.z`)
 showed where Windows differs:
@@ -28,30 +28,30 @@ showed where Windows differs:
 
 ## Decision
 
-1. **The environment comes from QGIS's own launcher** (`orogen.qgis_env`). The server runs
+1. **The environment comes from QGIS's own launcher** (`mcp_for_qgis.qgis_env`). The server runs
    `python-qgis[-ltr].bat` once, from the system's basic variables only, and reads back what it
    set; then GRASS's `env.bat` in the same way, with GRASS's `lib` and `bin` first on `PATH`
    as `qgis.bat` does. Nothing of the scripts is copied. `HostClient` and the discovery probe
    start the real `python.exe` (`sys.base_prefix`, long path) with these variables; a
    virtualenv does not get `PYTHONHOME` and `PYTHONEXECUTABLE`. Installs are found in
-   `OROGEN_QGIS_ROOT`, `OSGEO4W_ROOT`, `C:\OSGeo4W` and `C:\Program Files\QGIS *`, newest first.
+   `MCP_FOR_QGIS_QGIS_ROOT`, `OSGEO4W_ROOT`, `C:\OSGeo4W` and `C:\Program Files\QGIS *`, newest first.
 2. **The development venv starts with that environment.** `scripts/dev/setup.ps1` (the twin of
    `setup.sh`) makes the venv on QGIS's Python and writes a `sitecustomize.py` into it
    (`scripts/dev/windows_venv_env.py`): clean `PATH`, the launcher's variables, DLL folders,
-   `sys.path`. So `uv run pytest` and `uv run orogen ...` work as on Linux. The user's `PATH`
-   is kept in `OROGEN_USER_PATH`; `orogen install` uses it to find `claude` and `code`.
+   `sys.path`. So `uv run pytest` and `uv run mcp-for-qgis ...` work as on Linux. The user's `PATH`
+   is kept in `MCP_FOR_QGIS_USER_PATH`; `mcp-for-qgis install` uses it to find `claude` and `code`.
 3. **Processes.** A host and its children are killed with `taskkill /T` (only while the host
    runs: afterwards the process id may be reused). The host's parent watch holds process
    handles, and watches the launcher's parent when it runs in a virtualenv. `pid_alive` waits
    on a handle. The HTTP server also stops cleanly on Ctrl+Break (`SIGBREAK`). No child ever
    inherits the stdin of the server (the MCP stream) or of a host (the protocol pipe).
-4. **Paths.** Two paths are compared through `orogen_qgis.paths.real_key` (real path, case
+4. **Paths.** Two paths are compared through `mcp_for_qgis_host.paths.real_key` (real path, case
    folded and separators unified on Windows): protected layers, allowed folders, the changes
    log, database identity. Sources are split with QGIS's `decodeUri`, never on `:`. Results
    give the project file as the platform writes it. Secrets that rely on file modes on POSIX
-   (the HTTP connection file, the Desktop connection file) live under `%LOCALAPPDATA%\orogen`,
+   (the HTTP connection file, the Desktop connection file) live under `%LOCALAPPDATA%\mcp-for-qgis`,
    which only the user can read.
-5. **The Desktop plugin's "Connect an AI client"** runs `orogen` with the user's environment
+5. **The Desktop plugin's "Connect an AI client"** runs `mcp-for-qgis` with the user's environment
    (`PATH` from the registry, no QGIS Python variables), because QGIS Desktop itself runs with
    the launcher's. The 3D render's child Python is told where the `qgis` package is: QGIS
    Desktop puts that folder on `sys.path` itself, not in the environment. The plugin's
@@ -72,7 +72,7 @@ showed where Windows differs:
 - **Run the virtualenv's base interpreter directly (`__PYVENV_LAUNCHER__`):** one process less,
   but an undocumented CPython detail. The launcher is handled instead (tree kill, handles).
 - **A wrapper script around every command (`qgis-env.cmd uv run ...`):** client configs written
-  by `orogen install` would not use it.
+  by `mcp-for-qgis install` would not use it.
 
 ## Consequences
 
@@ -82,7 +82,7 @@ showed where Windows differs:
 - Reading the launcher costs about one second, once per server start.
 - After QGIS is upgraded or moved, run `setup.ps1` again (it rebuilds the venv on the new one).
 - Checked on Windows 11 with QGIS 3.44.16 (Qt 5) and 4.4.0 (Qt 6): the whole test suite, and a
-  real QGIS Desktop 4.4 driven through `orogen serve --desktop` (layers, native and GRASS
+  real QGIS Desktop 4.4 driven through `mcp-for-qgis serve --desktop` (layers, native and GRASS
   Processing, canvas image, 3D view, project save). QGIS 4.4 also needed two changes that are
   not about Windows: `QgsGeometry.equals` is deprecated for `isExactlyEqual`, and a model's
   file path comes with forward slashes.
@@ -93,4 +93,4 @@ showed where Windows differs:
 - Not covered yet: PostGIS tests on Windows (runners cannot run Linux service containers; the
   Linux job covers them), network tests, and macOS.
 - Not solved here (true on Linux too): a server installed outside QGIS's Python needs
-  `orogen-qgis` installed into QGIS's Python, which on Windows is under `Program Files`.
+  `mcp-for-qgis-host` installed into QGIS's Python, which on Windows is under `Program Files`.

@@ -8,7 +8,7 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
 | [0002](0002-supported-qgis-and-python-versions.md) | Supported QGIS and Python versions | Accepted |
 | [0003](0003-licence-gpl-2.0-or-later.md) | Licence: GPL-2.0-or-later | Superseded by 0011 |
-| [0004](0004-project-name.md) | Project name: Orogen | Accepted |
+| [0004](0004-project-name.md) | Project name: MCP for QGIS | Accepted |
 | [0005](0005-process-architecture.md) | Process architecture: one server, headless and live backends | Superseded by 0012 |
 | [0006](0006-mcp-sdk.md) | MCP SDK: official `mcp` Python SDK | Accepted |
 | [0007](0007-progressive-disclosure.md) | Progressive disclosure (tool search) as the default MCP surface | Accepted |
@@ -22,7 +22,7 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0015](0015-repository-and-tooling.md) | Repository layout and engineering tooling | Accepted |
 | [0016](0016-build-order-v2.md) | Build order v2: correctness and robustness before breadth | Accepted |
 | [0017](0017-job-engine.md) | Job engine: plan on the interactive host, run on killable workers | Accepted |
-| [0018](0018-hydrology-provider.md) | Hydrology as an Orogen Processing provider built on one D8 flow model | Accepted |
+| [0018](0018-hydrology-provider.md) | Hydrology as an MCP for QGIS Processing provider built on one D8 flow model | Accepted |
 | [0019](0019-database-toolset.md) | A database toolset on QGIS's connection API, with guards enforced by the database | Accepted |
 | [0020](0020-web-services-display-vs-measurement.md) | Web services: display layers vs native-grid downloads | Accepted |
 | [0021](0021-stac-physical-values.md) | STAC search and load with per-catalogue physical values | Accepted |

@@ -16,7 +16,7 @@ A result is only useful if a hydrologist can defend it. That sets requirements b
 
 1. **One flow model for everything.** Streams, catchments, flow paths, HAND and morphometry must
    all come from the *same* flow-direction grid. Mixing a GRASS accumulation with a separately
-   computed direction grid gives catchments that do not contain their own streams. Every Orogen
+   computed direction grid gives catchments that do not contain their own streams. Every MCP for QGIS
    hydrology algorithm therefore takes the D8 flow-direction raster (plus the conditioned DEM
    where elevations are needed) and derives everything else from it.
 2. **Stated definitions.** "Upstream area", "stream length", "basin length", "main stem" and
@@ -34,7 +34,7 @@ A result is only useful if a hydrologist can defend it. That sets requirements b
 
 ## 2. Survey of existing implementations (conventions adopted)
 
-| Topic | TauDEM | WhiteboxTools | GRASS | ArcGIS | Orogen |
+| Topic | TauDEM | WhiteboxTools | GRASS | ArcGIS | MCP for QGIS |
 | --- | --- | --- | --- | --- | --- |
 | Depression removal | pit fill | breach (Lindsay 2016) / fill | `r.fill.dir`, A* in `r.watershed` | Fill | **breach-then-fill hybrid (Lindsay 2016)**, or fill (priority-flood, Barnes et al. 2014) |
 | Flats | Garbrecht & Martz | flat fix | — | — | **Barnes, Lehman & Mulla (2014)**: towards lower + away from higher |
@@ -57,7 +57,7 @@ A result is only useful if a hydrologist can defend it. That sets requirements b
   Check: a global 1° grid must sum to 510,065,622 km² (WGS 84).
 - **Boundary cells:** cells on the grid edge or next to no-data. Water may leave the DEM there.
 
-### 3.2 DEM conditioning (`orogen:hydro_condition`)
+### 3.2 DEM conditioning (`mcp_for_qgis:hydro_condition`)
 
 - **Fill** (priority-flood, Barnes et al. 2014; equivalent to Wang & Liu 2006): seeds are the
   boundary cells. Cells are processed from the lowest up, and every depression is raised to its
@@ -76,7 +76,7 @@ A result is only useful if a hydrologist can defend it. That sets requirements b
   depressions breached vs filled. A warning when a change exceeds a plausibility limit (a 50 m
   fill is usually a real lake, a reservoir or a DEM void).
 
-### 3.3 Flow direction (`orogen:hydro_flow`)
+### 3.3 Flow direction (`mcp_for_qgis:hydro_flow`)
 
 - **D8** (O'Callaghan & Mark 1984): steepest descent drop/distance among the 8 neighbours. Ties go
   to the first in the order E, SE, S, SW, W, NW, N, NE (deterministic). A boundary cell with no
@@ -88,9 +88,9 @@ A result is only useful if a hydrologist can defend it. That sets requirements b
   drain (a pit-flat on an unconditioned DEM). It is left as a sink and reported.
 - **Pits:** remaining sinks are counted and warned about (the DEM is not conditioned).
 - Output: D8 raster, ESRI encoding (1 E, 2 SE, 4 S, 8 SW, 16 W, 32 NW, 64 N, 128 NE; 0 = drains out
-  or sink), with metadata `OROGEN_D8=esri`.
+  or sink), with metadata `MCP_FOR_QGIS_D8=esri`.
 
-### 3.4 Flow accumulation (`orogen:hydro_flow`)
+### 3.4 Flow accumulation (`mcp_for_qgis:hydro_flow`)
 
 - Cells are ordered topologically (Kahn's algorithm on the flow graph: a cell is processed only after
   every cell draining into it). The same order serves every upstream/downstream computation, in
@@ -108,7 +108,7 @@ A result is only useful if a hydrologist can defend it. That sets requirements b
 - **Edge contamination:** a boundary cell that drains *into* the DEM could also receive water from
   outside it. Every cell downstream of such a cell is marked.
 
-### 3.5 Stream network and stream order (`orogen:hydro_streams`)
+### 3.5 Stream network and stream order (`mcp_for_qgis:hydro_streams`)
 
 - **Channel initiation:** a constant contributing-area threshold (km²), the standard for DEM
   networks. The threshold controls drainage density, so `hydro_stream_threshold` helps choose it.
@@ -129,7 +129,7 @@ A result is only useful if a hydrologist can defend it. That sets requirements b
 - **D8 length bias:** D8 paths zig-zag in steps of 45°, so they run longer than the smooth channel.
   This is reported as information. Compare against a mapped river where one exists.
 
-### 3.6 Outlets (`orogen:hydro_snap_outlets`)
+### 3.6 Outlets (`mcp_for_qgis:hydro_snap_outlets`)
 
 The most consequential manual step: benchmark 01 showed that snapping to the highest accumulation
 near a confluence silently picks the bigger river. Modes:
@@ -145,7 +145,7 @@ Every snap reports distance moved and area, and **warns when a different river l
 radius** (another stream cell with ≥ 1.5× the area that is not downstream of the chosen cell) or
 when the chosen cell is just above a confluence. Each warning lists the alternatives.
 
-### 3.7 Catchments (`orogen:hydro_watershed`)
+### 3.7 Catchments (`mcp_for_qgis:hydro_watershed`)
 
 - Labels propagate upstream through the topological order. Each cell gets the label of the first
   outlet downstream of it.
@@ -156,7 +156,7 @@ when the chosen cell is just above a confluence. Each warning lists the alternat
 - **Critical warning** when the catchment contains edge-contaminated cells, a far tighter test
   than "touches the DEM edge".
 
-### 3.8 Flow paths (`orogen:hydro_flow_paths`, `orogen:hydro_flow_length`)
+### 3.8 Flow paths (`mcp_for_qgis:hydro_flow_paths`, `mcp_for_qgis:hydro_flow_length`)
 
 - **Longest flow path:** the longest D8 path from the divide to the outlet. Upstream flow length
   is computed in topological order (max over donors of length + step), then traced back from the
@@ -168,7 +168,7 @@ when the chosen cell is just above a confluence. Each warning lists the alternat
 - **Flow length raster:** downstream distance to the outlet or to the nearest stream, or upstream
   maximum length.
 
-### 3.9 HAND and flood-prone areas (`orogen:hydro_hand`)
+### 3.9 HAND and flood-prone areas (`mcp_for_qgis:hydro_hand`)
 
 - **HAND** (Rennó et al. 2008; Nobre et al. 2011): the elevation of a cell minus the elevation of
   the stream cell its D8 path first reaches, on the conditioned DEM, so HAND ≥ 0. Cells whose path
@@ -177,7 +177,7 @@ when the chosen cell is just above a confluence. Each warning lists the alternat
   terrain-only estimate: no hydraulics, no backwater, uniform stage along the reach. Every result
   says so. Class thresholds from the literature are not hard-coded: they are site-calibrated.
 
-### 3.10 Terrain wetness and erosion indices (`orogen:hydro_terrain_indices`)
+### 3.10 Terrain wetness and erosion indices (`mcp_for_qgis:hydro_terrain_indices`)
 
 - Specific catchment area a = contributing area / effective contour width (√cell area).
 - Slope β: Horn (1981) 3×3 finite difference in metric units (as QGIS's slope).
@@ -186,7 +186,7 @@ when the chosen cell is just above a confluence. Each warning lists the alternat
   (a/22.13)^0.6·(sin β/0.0896)^1.3 (Moore & Burch 1986). D∞ or MFD is recommended for these,
   because D8 makes hillslope TWI streaky.
 
-### 3.11 Basin morphometry (`orogen:hydro_morphometry`)
+### 3.11 Basin morphometry (`mcp_for_qgis:hydro_morphometry`)
 
 All in km and km², definitions as below. Ratios that depend on the stream threshold say so.
 
@@ -210,7 +210,7 @@ All in km and km², definitions as below. Ratios that depend on the stream thres
 | Mean slope | mean of Horn slope (degrees) | — |
 | Time of concentration | Kirpich (1940): tc [min] = 0.0195·L^0.77·S^−0.385, L in m along the longest flow path, S = drop/L. Developed for small agricultural watersheds, so larger basins get a warning | Kirpich 1940 |
 
-### 3.12 Choosing the stream threshold (`orogen:hydro_stream_threshold`)
+### 3.12 Choosing the stream threshold (`mcp_for_qgis:hydro_stream_threshold`)
 
 Drop analysis (Tarboton, Bras & Rodriguez-Iturbe 1991; TauDEM). For each candidate threshold,
 build the network, take Strahler streams, and compare the mean drop of first-order streams with
@@ -218,7 +218,7 @@ the mean drop of higher-order streams (Welch t-test). The smallest threshold wit
 finest network obeying the constant-drop law. The table also lists drainage density per threshold,
 so the user sees the trade-off.
 
-### 3.13 Areal rainfall (`orogen:hydro_areal_precipitation`)
+### 3.13 Areal rainfall (`mcp_for_qgis:hydro_areal_precipitation`)
 
 Per catchment, from gauges (points + value field) or a rainfall raster:
 
@@ -232,8 +232,8 @@ Output: mean depth (mm), volume (m³; 1 mm over 1 km² = 1,000 m³), gauges used
 
 ## 4. Engineering decisions
 
-- **Implemented in Orogen** (GPL host, NumPy only: always present with GDAL's Python bindings;
-  SciPy is not assumed). Registered as a QGIS Processing provider `orogen`. The algorithms therefore
+- **Implemented in MCP for QGIS** (GPL host, NumPy only: always present with GDAL's Python bindings;
+  SciPy is not assumed). Registered as a QGIS Processing provider `mcp_for_qgis`. The algorithms therefore
   run through `processing.run` with schema validation, background jobs with progress and
   cancellation, staged outputs, overwrite protection and measured outputs. They also show up in
   QGIS Desktop's toolbox.
@@ -241,7 +241,7 @@ Output: mean depth (mm), volume (m³; 1 mm over 1 km² = 1,000 m³), gauges used
   passes are vectorised. Memory is about 40 bytes per cell. DEMs over 100 M cells are refused,
   with a hint to clip.
 - **Results:** each algorithm returns a `REPORT` (warnings + numbers) that `processing.run` turns
-  into Orogen warnings and data.
+  into MCP for QGIS warnings and data.
 
 ## 5. Validation plan
 

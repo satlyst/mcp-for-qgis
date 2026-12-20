@@ -12,7 +12,7 @@
 
 ## Licence boundary
 
-- [ ] No QGIS / Qt / `orogen_qgis` import in `packages/orogen` (CI enforces)
+- [ ] No QGIS / Qt / `mcp_for_qgis_host` import in `packages/mcp-for-qgis` (CI enforces)
 - [ ] No new copyleft dependency in the server (CI enforces)
 - [ ] No code copied from other MCP projects or from Epic's Unreal sources
 

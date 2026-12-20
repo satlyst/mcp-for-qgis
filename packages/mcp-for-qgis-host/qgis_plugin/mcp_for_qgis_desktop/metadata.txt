@@ -1,0 +1,14 @@
+[general]
+name=MCP for QGIS
+qgisMinimumVersion=3.40
+qgisMaximumVersion=4.99
+supportsQt6=True
+version=0.1.0
+author=Satlyst
+description=Let an AI assistant (Claude, Cursor, VS Code, Codex, Gemini) work in this QGIS with you, through the Model Context Protocol.
+about=MCP for QGIS connects AI assistants to the QGIS window you are working in. The assistant sees your map, layers and selection, runs Processing, edits and styles layers, builds layouts, highlights what it means on the map and asks you to click places when it needs them. Every change it makes is listed in the MCP for QGIS panel and can be reverted; destructive actions ask you first; Pause stops it at once. The server listens only on this computer (127.0.0.1) and every connection needs a token that changes each time QGIS starts. Requires the MCP for QGIS server (mcp-for-qgis serve --desktop) on the AI side.
+tags=ai,mcp,llm,assistant,automation,claude,agent
+category=Plugins
+icon=icon.svg
+experimental=True
+hasProcessingProvider=no

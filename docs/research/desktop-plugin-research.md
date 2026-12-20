@@ -111,11 +111,11 @@ signals and the canvas `extentsChanged` describe what the user does between agen
 
 ## 4. Decisions in brief
 
-- **Boundary unchanged (ADR-0011/0012).** The GPL plugin serves the Orogen Host Protocol on
+- **Boundary unchanged (ADR-0011/0012).** The GPL plugin serves the MCP for QGIS Host Protocol on
   loopback TCP with a per-launch token. The proprietary server attaches with
-  `orogen serve --desktop`. It never runs inside QGIS.
+  `mcp-for-qgis serve --desktop`. It never runs inside QGIS.
 - **Discovery by connection file.** The plugin writes
-  `$XDG_STATE_HOME/orogen/desktop/<pid>.json` (mode 0600) with port, token, instance name and
+  `$XDG_STATE_HOME/mcp-for-qgis/desktop/<pid>.json` (mode 0600) with port, token, instance name and
   QGIS version, and removes it on unload. The server picks the only running instance, or the
   one named with `--instance`. Stale files (dead process, refused connection) are ignored. The
   shared code lives in the MIT protocol package, so both sides read and write the same format.
@@ -150,12 +150,12 @@ signals and the canvas `extentsChanged` describe what the user does between agen
 | Live toolsets on real widgets | GUI `QgsApplication` tests in a subprocess (QGIS allows one application per process) |
 | Ask tools | simulated clicks and drags, Cancel and timeout |
 | Approval dialog, pause, activity notes, busy queue | GUI tests with the dialog answered by a timer |
-| Real QGIS Desktop | end-to-end: `qgis` under Xvfb with the plugin in a throwaway profile, an MCP client running `orogen serve --desktop` |
+| Real QGIS Desktop | end-to-end: `qgis` under Xvfb with the plugin in a throwaway profile, an MCP client running `mcp-for-qgis serve --desktop` |
 
 ## 6. What the validation found
 
 Every row of §5 ran. The real Desktop run (QGIS 3.44.16 under Xvfb, plugin installed by
-`build_plugin.py` into a throwaway profile, Orogen attached over stdio) found three defects that
+`build_plugin.py` into a throwaway profile, MCP for QGIS attached over stdio) found three defects that
 the in-process tests could not:
 
 1. **A `memory:` output of a background Processing job was lost.** The worker ran the algorithm
