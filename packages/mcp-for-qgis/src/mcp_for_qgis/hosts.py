@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from mcp_for_qgis import __version__, qgis_env
+from mcp_for_qgis import __version__, hostlib, qgis_env
 from mcp_for_qgis_protocol import PROTOCOL_VERSION, framing, jsonrpc
 from mcp_for_qgis_protocol.errors import ErrorCode, ProtocolError
 
@@ -317,6 +317,7 @@ class HostClient(RpcHost):
             "PYTHONNOUSERSITE": "1",
             **self.env,
         }
+        env = hostlib.with_host_path(env)
         if self.temp_dir:
             Path(self.temp_dir).mkdir(parents=True, exist_ok=True)
             env.update(TMPDIR=self.temp_dir, TEMP=self.temp_dir, TMP=self.temp_dir)

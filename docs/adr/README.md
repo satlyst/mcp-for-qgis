@@ -36,5 +36,6 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0029](0029-typed-references.md) | Typed references | Accepted |
 | [0030](0030-windows-support.md) | Windows support | Accepted |
 | [0031](0031-open-source-gpl.md) | Open source: GPL-2.0-or-later server and host, MIT protocol | Accepted |
+| [0032](0032-pypi-release-bundled-host.md) | PyPI release with the host bundled in the server wheel | Accepted |
 
 Template: copy [`template.md`](template.md).

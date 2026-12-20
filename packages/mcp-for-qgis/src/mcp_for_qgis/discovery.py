@@ -16,7 +16,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from mcp_for_qgis import qgis_env
+from mcp_for_qgis import hostlib, qgis_env
 
 _PROBE = r"""
 import json, sys
@@ -86,12 +86,12 @@ def candidates(explicit: str | None = None) -> list[str]:
 def probe(python: str, timeout: float = 60.0) -> Probe:
     """Run the import probe in ``python``."""
     python = qgis_env.interpreter(python)  # a .bat cannot carry the multi-line probe
-    env = {
+    env = hostlib.with_host_path({
         **os.environ,
         **qgis_env.environment_for(python),
         "PYTHONNOUSERSITE": "1",
         "QT_QPA_PLATFORM": "offscreen",
-    }
+    })  # fmt: skip
     try:
         proc = subprocess.run(  # noqa: S603 - the interpreter path is user/config supplied
             [python, "-c", _PROBE],

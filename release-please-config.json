@@ -4,8 +4,33 @@
   "bump-minor-pre-major": true,
   "include-component-in-tag": true,
   "packages": {
-    "packages/mcp-for-qgis-protocol": { "component": "mcp-for-qgis-protocol" },
-    "packages/mcp-for-qgis-host": { "component": "mcp-for-qgis-host" },
-    "packages/mcp-for-qgis": { "component": "mcp-for-qgis" }
+    "packages/mcp-for-qgis-protocol": {
+      "component": "mcp-for-qgis-protocol",
+      "extra-files": [
+        "src/mcp_for_qgis_protocol/__init__.py"
+      ]
+    },
+    "packages/mcp-for-qgis-host": {
+      "component": "mcp-for-qgis-host",
+      "extra-files": [
+        "src/mcp_for_qgis_host/__init__.py"
+      ]
+    },
+    "packages/mcp-for-qgis": {
+      "component": "mcp-for-qgis",
+      "extra-files": [
+        "src/mcp_for_qgis/__init__.py",
+        {
+          "type": "json",
+          "path": "/server.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "/server.json",
+          "jsonpath": "$.packages[0].version"
+        }
+      ]
+    }
   }
 }

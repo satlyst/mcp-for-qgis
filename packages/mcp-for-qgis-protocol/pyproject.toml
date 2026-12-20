@@ -15,6 +15,11 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.urls]
+Homepage = "https://github.com/satlyst/mcp-for-qgis"
+Repository = "https://github.com/satlyst/mcp-for-qgis"
+Issues = "https://github.com/satlyst/mcp-for-qgis/issues"
+
 [build-system]
 requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"

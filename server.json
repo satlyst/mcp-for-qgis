@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.satlyst/mcp-for-qgis",
+  "title": "MCP for QGIS",
+  "description": "AI agents do real GIS work in QGIS: data, analysis, checked results, maps. Needs QGIS 3.40+.",
+  "repository": {
+    "url": "https://github.com/satlyst/mcp-for-qgis",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "mcp-for-qgis",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ]
+    }
+  ]
+}

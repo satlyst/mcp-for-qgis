@@ -20,10 +20,14 @@ dependencies = [
 ]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
-    "Private :: Do Not Upload",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: GIS",
 ]
+
+[project.urls]
+Homepage = "https://github.com/satlyst/mcp-for-qgis"
+Repository = "https://github.com/satlyst/mcp-for-qgis"
+Issues = "https://github.com/satlyst/mcp-for-qgis/issues"
 
 [project.scripts]
 mcp-for-qgis = "mcp_for_qgis.cli:main"
@@ -34,3 +38,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcp_for_qgis"]
+
+# A PyPI install lives in its own environment, where QGIS's Python cannot see the host code.
+# So the wheel carries a copy of the host and the protocol, and the server puts that folder
+# on the host process's PYTHONPATH (mcp_for_qgis.hostlib, ADR-0032).
+[tool.hatch.build.targets.wheel.force-include]
+"../mcp-for-qgis-host/src/mcp_for_qgis_host" = "mcp_for_qgis/_hostlib/mcp_for_qgis_host"
+"../mcp-for-qgis-protocol/src/mcp_for_qgis_protocol" = "mcp_for_qgis/_hostlib/mcp_for_qgis_protocol"
