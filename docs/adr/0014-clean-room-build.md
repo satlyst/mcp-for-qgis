@@ -19,7 +19,7 @@
   observed from the outside); implementing well-known patterns (JSON-RPC, tool search, registry
   vs transport split) in our own code.
 - The Unreal study notes stay in a private folder outside the repository
-  (`~/dev/qgis_mcp_private/`). A pre-commit hook blocks the study files by name.
+  (`~/dev/mcp-for-qgis-private/`). A pre-commit hook blocks the study files by name.
 - Reviews ask: "was any of this copied?" (PR template checkbox).
 
 ## Consequences

@@ -47,8 +47,8 @@ and **git**. MCP for QGIS runs on QGIS's own Python, so there is no separate Pyt
 
 ```bash
 sudo apt install git curl
-git clone https://github.com/satlyst/qgis_mcp.git
-cd qgis_mcp
+git clone https://github.com/satlyst/mcp-for-qgis.git
+cd mcp-for-qgis
 sudo scripts/dev/install-qgis-ubuntu.sh            # LTR; use "latest" for the newest release
 curl -LsSf https://astral.sh/uv/install.sh | sh    # then open a new terminal
 ```
@@ -59,7 +59,7 @@ Other distributions: install QGIS from your package manager or
 **2. Create the environment**
 
 ```bash
-cd qgis_mcp
+cd mcp-for-qgis
 scripts/dev/setup.sh                                # venv on QGIS's Python, installs the workspace
 echo 'export PYTHONNOUSERSITE=1' >> ~/.bashrc       # a pip PyQt in ~/.local breaks qgis.core
 ```
@@ -98,8 +98,8 @@ $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
 **2. Create the environment**
 
 ```powershell
-git clone https://github.com/satlyst/qgis_mcp.git
-cd qgis_mcp
+git clone https://github.com/satlyst/mcp-for-qgis.git
+cd mcp-for-qgis
 powershell -ExecutionPolicy Bypass -File scripts\dev\setup.ps1
 ```
 

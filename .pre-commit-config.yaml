@@ -46,7 +46,7 @@ repos:
         pass_filenames: false
       - id: no-private-study
         name: keep Epic EULA material out of the repo
-        entry: Unreal study material must stay in ~/dev/qgis_mcp_private
+        entry: Unreal study material must stay in ~/dev/mcp-for-qgis-private
         language: fail
         files: (UNREAL_MCP_ARCHITECTURE\.md|unreal_mcp_live/)
       - id: commit-msg
