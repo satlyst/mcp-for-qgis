@@ -4,7 +4,8 @@
 [![QGIS 3.40+](https://img.shields.io/badge/QGIS-3.40%2B%20%7C%204.x-589632?logo=qgis&logoColor=white)](https://qgis.org/)
 [![Platforms: Linux and Windows](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-lightgrey)](#setup)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Model Context Protocol](https://img.shields.io/badge/MCP-server-8A2BE2)](https://modelcontextprotocol.io/)
+[![PyPI](https://img.shields.io/pypi/v/mcp-for-qgis)](https://pypi.org/project/mcp-for-qgis/)
+[![MCP Registry](https://img.shields.io/badge/MCP%20Registry-published-green)](https://registry.modelcontextprotocol.io/v0.1/servers?search=mcp-for-qgis)
 
 **Let AI agents do real GIS work in QGIS, and get it right.**
 
