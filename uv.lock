@@ -12,10 +12,10 @@ resolution-markers = [
 
 [manifest]
 members = [
-    "orogen",
-    "orogen-protocol",
-    "orogen-qgis",
-    "orogen-workspace",
+    "mcp-for-qgis",
+    "mcp-for-qgis-protocol",
+    "mcp-for-qgis-host",
+    "mcp-for-qgis-workspace",
 ]
 
 [[package]]
@@ -1068,13 +1068,13 @@ wheels = [
 ]
 
 [[package]]
-name = "orogen"
+name = "mcp-for-qgis"
 version = "0.1.0.dev0"
-source = { editable = "packages/orogen" }
+source = { editable = "packages/mcp-for-qgis" }
 dependencies = [
     { name = "anyio" },
     { name = "mcp" },
-    { name = "orogen-protocol" },
+    { name = "mcp-for-qgis-protocol" },
     { name = "starlette", version = "1.7.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "starlette", version = "1.10.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "tomli", marker = "python_full_version < '3.11'" },
@@ -1086,30 +1086,30 @@ dependencies = [
 requires-dist = [
     { name = "anyio", specifier = ">=4.9" },
     { name = "mcp", specifier = ">=2.3,<3" },
-    { name = "orogen-protocol", editable = "packages/orogen-protocol" },
+    { name = "mcp-for-qgis-protocol", editable = "packages/mcp-for-qgis-protocol" },
     { name = "starlette", specifier = ">=0.27" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2.0" },
     { name = "uvicorn", specifier = ">=0.31.1" },
 ]
 
 [[package]]
-name = "orogen-protocol"
+name = "mcp-for-qgis-protocol"
 version = "0.1.0.dev0"
-source = { editable = "packages/orogen-protocol" }
+source = { editable = "packages/mcp-for-qgis-protocol" }
 
 [[package]]
-name = "orogen-qgis"
+name = "mcp-for-qgis-host"
 version = "0.1.0.dev0"
-source = { editable = "packages/orogen-qgis" }
+source = { editable = "packages/mcp-for-qgis-host" }
 dependencies = [
-    { name = "orogen-protocol" },
+    { name = "mcp-for-qgis-protocol" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "orogen-protocol", editable = "packages/orogen-protocol" }]
+requires-dist = [{ name = "mcp-for-qgis-protocol", editable = "packages/mcp-for-qgis-protocol" }]
 
 [[package]]
-name = "orogen-workspace"
+name = "mcp-for-qgis-workspace"
 version = "0.0.0"
 source = { virtual = "." }
 
@@ -1117,9 +1117,9 @@ source = { virtual = "." }
 dev = [
     { name = "anyio" },
     { name = "mypy" },
-    { name = "orogen" },
-    { name = "orogen-protocol" },
-    { name = "orogen-qgis" },
+    { name = "mcp-for-qgis" },
+    { name = "mcp-for-qgis-protocol" },
+    { name = "mcp-for-qgis-host" },
     { name = "packaging" },
     { name = "pre-commit", version = "4.6.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pre-commit", version = "4.7.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -1135,9 +1135,9 @@ dev = [
 dev = [
     { name = "anyio", specifier = ">=4.9" },
     { name = "mypy", specifier = ">=1.18" },
-    { name = "orogen", editable = "packages/orogen" },
-    { name = "orogen-protocol", editable = "packages/orogen-protocol" },
-    { name = "orogen-qgis", editable = "packages/orogen-qgis" },
+    { name = "mcp-for-qgis", editable = "packages/mcp-for-qgis" },
+    { name = "mcp-for-qgis-protocol", editable = "packages/mcp-for-qgis-protocol" },
+    { name = "mcp-for-qgis-host", editable = "packages/mcp-for-qgis-host" },
     { name = "packaging", specifier = ">=24" },
     { name = "pre-commit", specifier = ">=4.0" },
     { name = "pytest", specifier = ">=8.3" },

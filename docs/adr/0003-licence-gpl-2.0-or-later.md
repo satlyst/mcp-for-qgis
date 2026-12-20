@@ -10,7 +10,7 @@
   use a GPLv2-or-later-compatible licence.
 - Apache-2.0 is compatible with GPLv3 but **not** with GPLv2. Code that imports PyQGIS is
   generally treated as a derivative work of QGIS.
-- Orogen's core and toolsets run *inside* QGIS (live mode) and import PyQGIS everywhere.
+- MCP for QGIS's core and toolsets run *inside* QGIS (live mode) and import PyQGIS everywhere.
 - No outside contributions have been accepted yet, so the licence can change freely now.
   After contributions arrive, changing it needs every contributor's agreement.
 
@@ -35,10 +35,10 @@ License the whole project under **GPL-2.0-or-later**, the same as QGIS:
 - **Split licensing (Apache server + GPL plugin):** the server's headless backend imports
   PyQGIS as well, so the split buys little and confuses contributors.
 - **GPL-3.0-or-later:** also fine legally, but GPL-2.0-or-later matches QGIS exactly, so code can
-  move between Orogen and QGIS core in both directions.
+  move between MCP for QGIS and QGIS core in both directions.
 
 ## Consequences
 
 - One licence to explain; matches the QGIS ecosystem.
-- Commercial users can use Orogen freely. Distributing modified versions requires sharing source.
+- Commercial users can use MCP for QGIS freely. Distributing modified versions requires sharing source.
 - The README and docs state the licence clearly.

@@ -8,7 +8,7 @@
 An agent operating QGIS can delete layers, overwrite source datasets, write files anywhere,
 run arbitrary Python, and contact network services. Most existing QGIS MCP plugins expose an
 "execute code" tool with no gate. Epic's Unreal 5.8 MCP has no access markings, no approval
-step, no undo around tool calls, and no authentication. Users of Orogen will often work on
+step, no undo around tool calls, and no authentication. Users of MCP for QGIS will often work on
 valuable, irreplaceable data (survey data, client deliverables).
 
 Threats include: an agent making mistakes; prompt injection carried in data (attribute values,
@@ -25,7 +25,7 @@ server; path traversal.
    - `ask` (**default in live mode**): destructive calls show a QGIS approval dialog describing
      exactly what will change;
    - `allow` (**default headless**): allowed, still within the sandbox and policy.
-3. **Policy file** (`orogen.toml` in the project folder and/or user config): protected layers,
+3. **Policy file** (`mcp-for-qgis.toml` in the project folder and/or user config): protected layers,
    allowed path roots, blocked/allowed tools (substring or `/regex/` patterns), network allowance.
 4. **Undo.** Destructive operations on layers run inside edit buffers and edit commands. Each
    tool call (live: each agent turn) is one undo step, and failures roll back. An **AI changes

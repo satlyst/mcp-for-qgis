@@ -1,4 +1,4 @@
-Orogen Server: proprietary software
+MCP for QGIS Server: proprietary software
 
 Copyright (c) 2026 Satlyst. All rights reserved.
 

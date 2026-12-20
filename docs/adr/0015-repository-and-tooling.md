@@ -15,7 +15,7 @@
   - `mypy --strict` on all three packages (PyQGIS calls are untyped; everything else is typed);
   - the import-boundary check, SPDX check and dependency-licence check (ADR-0011);
   - `pytest` with markers: unit tests run anywhere, `@pytest.mark.qgis` tests need PyQGIS;
-  - coverage ≥ 85 % for `orogen_protocol` and `orogen` in the no-QGIS job. The QGIS matrix
+  - coverage ≥ 85 % for `mcp_for_qgis_protocol` and `mcp-for-qgis` in the no-QGIS job. The QGIS matrix
     reports coverage for all packages.
 - **CI (GitHub Actions):** a no-QGIS job on Python 3.10 and 3.12; a QGIS integration matrix in
   `qgis/qgis` containers (3.40, 3.44, latest); a sign-off job on pull requests.

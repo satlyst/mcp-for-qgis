@@ -1,6 +1,6 @@
 # Workspace root. Not a package: each distribution lives under packages/.
 [project]
-name = "orogen-workspace"
+name = "mcp-for-qgis-workspace"
 version = "0.0.0"
 requires-python = ">=3.10"
 dependencies = []
@@ -12,15 +12,15 @@ package = false
 members = ["packages/*"]
 
 [tool.uv.sources]
-orogen-protocol = { workspace = true }
-orogen-qgis = { workspace = true }
-orogen = { workspace = true }
+mcp-for-qgis-protocol = { workspace = true }
+mcp-for-qgis-host = { workspace = true }
+mcp-for-qgis = { workspace = true }
 
 [dependency-groups]
 dev = [
-    "orogen-protocol",
-    "orogen-qgis",
-    "orogen",
+    "mcp-for-qgis-protocol",
+    "mcp-for-qgis-host",
+    "mcp-for-qgis",
     "pytest>=8.3",
     "pytest-cov>=6.0",
     "pytest-timeout>=2.3",
@@ -35,7 +35,7 @@ dev = [
 [tool.ruff]
 target-version = "py310"
 line-length = 100
-src = ["packages/orogen-protocol/src", "packages/orogen-qgis/src", "packages/orogen/src", "scripts"]
+src = ["packages/mcp-for-qgis-protocol/src", "packages/mcp-for-qgis-host/src", "packages/mcp-for-qgis/src", "scripts"]
 
 [tool.ruff.lint]
 select = [
@@ -62,10 +62,10 @@ max-statements = 60
 "scripts/**" = ["D", "S603", "S607", "T201"]
 # QGIS Processing algorithm overrides (name, displayName, define, compute...): each algorithm's
 # HELP text is its documentation.
-"packages/orogen-qgis/src/orogen_qgis/hydro/{provider,precip}.py" = ["D101", "D102"]
+"packages/mcp-for-qgis-host/src/mcp_for_qgis_host/hydro/{provider,precip}.py" = ["D101", "D102"]
 # The database engine builds catalog SQL on purpose: identifiers go through quote_ident, literals
 # through _lit, and user SQL is the user's statement (run read-only or in one transaction).
-"packages/orogen-qgis/src/orogen_qgis/db.py" = ["S608"]
+"packages/mcp-for-qgis-host/src/mcp_for_qgis_host/db.py" = ["S608"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -78,7 +78,7 @@ docstring-code-format = true
 python_version = "3.10"
 strict = true
 warn_unreachable = true
-mypy_path = ["packages/orogen-protocol/src", "packages/orogen-qgis/src", "packages/orogen/src"]
+mypy_path = ["packages/mcp-for-qgis-protocol/src", "packages/mcp-for-qgis-host/src", "packages/mcp-for-qgis/src"]
 explicit_package_bases = true
 
 [[tool.mypy.overrides]]
@@ -89,11 +89,11 @@ follow_imports = "skip"
 
 [[tool.mypy.overrides]]
 # Hydrology is NumPy array code; NumPy is skipped above, so its functions look untyped.
-module = ["orogen_qgis.hydro.*"]
+module = ["mcp_for_qgis_host.hydro.*"]
 disallow_untyped_calls = false
 
 [[tool.mypy.overrides]]
-module = ["orogen_qgis.*"]
+module = ["mcp_for_qgis_host.*"]
 disallow_any_unimported = false
 warn_return_any = false
 
@@ -101,18 +101,18 @@ warn_return_any = false
 [tool.pytest.ini_options]
 minversion = "8.0"
 addopts = "-ra --strict-markers --strict-config"
-testpaths = ["packages/orogen-protocol/tests", "packages/orogen-qgis/tests", "packages/orogen/tests"]
+testpaths = ["packages/mcp-for-qgis-protocol/tests", "packages/mcp-for-qgis-host/tests", "packages/mcp-for-qgis/tests"]
 timeout = 120
 markers = [
     "qgis: needs a working PyQGIS install (integration test)",
-    "network: talks to public web services (run with OROGEN_NETWORK_TESTS=1)",
+    "network: talks to public web services (run with MCP_FOR_QGIS_NETWORK_TESTS=1)",
 ]
-filterwarnings = ["error::DeprecationWarning:orogen.*", "error::DeprecationWarning:orogen_protocol.*"]
+filterwarnings = ["error::DeprecationWarning:mcp_for_qgis.*", "error::DeprecationWarning:mcp_for_qgis_protocol.*"]
 
 # ---------------------------------------------------------------- coverage
 [tool.coverage.run]
 branch = true
-source = ["orogen_protocol", "orogen", "orogen_qgis"]
+source = ["mcp_for_qgis_protocol", "mcp_for_qgis", "mcp_for_qgis_host"]
 
 [tool.coverage.report]
 show_missing = true

@@ -5,7 +5,7 @@
 
 ## Context
 
-Orogen is intended as a long-lived open-source project with outside contributors. Decisions
+MCP for QGIS is intended as a long-lived open-source project with outside contributors. Decisions
 made early (licence, process layout, dependency rules, safety model) shape everything later,
 and contributors need to know *why* things are the way they are.
 

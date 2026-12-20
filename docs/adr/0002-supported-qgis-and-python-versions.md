@@ -37,7 +37,7 @@
 
 ## Consequences
 
-- Version-specific code paths are rare and isolated in `orogen.runtime.compat`.
+- Version-specific code paths are rare and isolated in `mcp_for_qgis.runtime.compat`.
 - Python 3.11+ syntax is not allowed (e.g. no `except*`, no `typing.Self`); ruff's
   `target-version = "py310"` enforces this.
 - Dropping a QGIS version is a minor-version change, announced in the changelog.

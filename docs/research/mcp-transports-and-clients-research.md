@@ -15,7 +15,7 @@ the SDK source and the clients' own documentation; nothing is from memory.
 | Resources | Project info, layer metadata, algorithm help, skills (`skill://name`) |
 | Prompts | One per skill |
 | list_changed | Clients learn when the tool list changes |
-| Client setup | `orogen install --client claude-code\|cursor\|vscode\|codex\|gemini` |
+| Client setup | `mcp-for-qgis install --client claude-code\|cursor\|vscode\|codex\|gemini` |
 | End to end | MCP Inspector and a real Claude Code session |
 
 ## 2. SDK findings (mcp 2.3.0 source)
@@ -24,7 +24,7 @@ the SDK source and the clients' own documentation; nothing is from memory.
   which already does stateful sessions, the GET stream, `session_idle_timeout` (404 for an
   expired id) and `max_sessions` (503 beyond the cap), plus a 4 MiB body limit.
 - `TransportSecuritySettings` checks `Host` (421) and `Origin` (403); a missing `Origin` passes
-  (non-browser clients). Its allow-list supports `name:*` port wildcards; Orogen pins the
+  (non-browser clients). Its allow-list supports `name:*` port wildcards; MCP for QGIS pins the
   actual port for `Host`.
 - The SDK's auth is OAuth (issuer, token verifier, metadata routes). A static per-launch token
   needs a small ASGI middleware; the SDK has none.
@@ -36,12 +36,12 @@ the SDK source and the clients' own documentation; nothing is from memory.
   `Connection.send_tool_list_changed()` writes to the standalone channel (stdout on stdio, the
   GET stream on HTTP). On 2026-07-28 connections the SDK drops them from that channel; they
   reach the client only through a `subscriptions/listen` stream fed by a `SubscriptionBus`
-  (`ListenHandler`). Orogen does both.
+  (`ListenHandler`). MCP for QGIS does both.
 - Resource-not-found answers `-32602` (invalid params), per SEP-2164, as the SDK's own
   `MCPServer` does.
 - uvicorn shuts down gracefully on SIGTERM and then **re-raises the signal**; with the default
   SIGTERM action the process dies before cleanup code after `serve()` runs (measured: exit
-  -15, connection file left). Orogen turns SIGTERM into an exception for the serve call.
+  -15, connection file left). MCP for QGIS turns SIGTERM into an exception for the serve call.
 
 ## 3. Output-schema conformance (measured)
 
@@ -60,7 +60,7 @@ that carries the full result text, instead of a client exception.
 | Cursor | `.cursor/mcp.json` | `~/.cursor/mcp.json` | `${env:VAR}` interpolation; remote entries are `url` + `headers` |
 | VS Code | `.vscode/mcp.json`, `servers` | `code --add-mcp '<json>'` | `type` required; the user file's path is not documented, so the CLI is used. Files may hold comments (JSONC): not rewritten. |
 | Codex CLI | `.codex/config.toml` (trusted projects only) | `~/.codex/config.toml` | `startup_timeout_sec` defaults to **10 s** and `tool_timeout_sec` to 60 s. QGIS needs longer, so 120 s and 660 s are set. HTTP: `url` + `bearer_token_env_var`. |
-| Gemini CLI | `.gemini/settings.json` | `~/.gemini/settings.json` | `httpUrl` is deprecated for `url` + `type: "http"`. Gemini **blanks variables whose names contain TOKEN, KEY, AUTH**, etc., hence the token variable `OROGEN_HTTP_BEARER`. |
+| Gemini CLI | `.gemini/settings.json` | `~/.gemini/settings.json` | `httpUrl` is deprecated for `url` + `type: "http"`. Gemini **blanks variables whose names contain TOKEN, KEY, AUTH**, etc., hence the token variable `MCP_FOR_QGIS_HTTP_BEARER`. |
 
 Codex's 10 s start-up limit also led to answering the MCP handshake at once and starting QGIS
 in the background (tool calls and `tools/list` wait for it).
@@ -68,7 +68,7 @@ in the background (tool calls and `tools/list` wait for it).
 ## 5. Validation runs
 
 - **HTTP smoke, real QGIS:**
-  - Missing or wrong token: 401 with `WWW-Authenticate: Bearer realm="orogen"`.
+  - Missing or wrong token: 401 with `WWW-Authenticate: Bearer realm="mcp-for-qgis"`.
   - Foreign `Origin`: 403. Foreign `Host`: 421. A local origin (`http://localhost:6274`) is accepted.
   - The listing returned 16 tools, 6 of them with output schemas.
   - Resources, prompts and skills all answered.
@@ -85,9 +85,9 @@ in the background (tool calls and `tools/list` wait for it).
   - Over stdio: `tools/list`, `tools/call` (`project_info`, schema-validated by the TypeScript client), `resources/read`, `resources/templates/list` and `prompts/get` all worked.
   - Over HTTP with `--header "Authorization: Bearer ..."`: `tools/list` and `tools/call` worked.
   - Without a token it gets the 401.
-- **Claude Code 2.1.341, headless (`claude -p --strict-mcp-config`):** both configs were written by `orogen install`.
+- **Claude Code 2.1.341, headless (`claude -p --strict-mcp-config`):** both configs were written by `mcp-for-qgis install`.
   - Stdio: it listed the 3 skills, added a GeoJSON layer (2 features, degrees) and reported the `geographic_crs` warning. 4 turns.
-  - HTTP with `"Authorization": "Bearer ${OROGEN_HTTP_BEARER}"`: it added the layer and `project_info` gave layer_count 1. 4 turns.
+  - HTTP with `"Authorization": "Bearer ${MCP_FOR_QGIS_HTTP_BEARER}"`: it added the layer and `project_info` gave layer_count 1. 4 turns.
 - **Codex TOML:** written over an existing file with a sub-table, then parsed with Python 3.12 `tomllib`. Other tables were kept; Windows paths and spaces were quoted correctly.
 
 ## 6. Limits

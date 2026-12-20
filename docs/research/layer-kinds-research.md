@@ -8,7 +8,7 @@
 - A synthetic 2DM mesh with ASCII DAT results that include a dry face.
 - Memory layers in EPSG:4326 and EPSG:32644.
 
-Tests are in `packages/orogen-qgis/tests/test_layer_kinds.py`. They write their own LAS and
+Tests are in `packages/mcp-for-qgis-host/tests/test_layer_kinds.py`. They write their own LAS and
 mesh files, so every count and value is known exactly.
 
 ## What goes wrong without anyone noticing

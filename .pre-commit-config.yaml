@@ -28,7 +28,7 @@ repos:
         types: [python]
       - id: mypy
         name: mypy (strict)
-        entry: uv run mypy packages/orogen-protocol/src packages/orogen/src packages/orogen-qgis/src
+        entry: uv run mypy packages/mcp-for-qgis-protocol/src packages/mcp-for-qgis/src packages/mcp-for-qgis-host/src
         language: system
         types: [python]
         pass_filenames: false

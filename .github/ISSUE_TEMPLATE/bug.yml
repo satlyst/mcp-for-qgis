@@ -30,7 +30,7 @@ body:
   - type: textarea
     id: doctor
     attributes:
-      label: "`orogen doctor` output"
+      label: "`mcp-for-qgis doctor` output"
       render: text
     validations:
       required: true

@@ -23,7 +23,7 @@ L-52, L-57). Workers have their own QGIS process, so they do not see the agent's
 2. **Run on a worker.** The worker pool (server side) starts headless hosts on demand
    (default 2, `--workers`) and stops them after 5 idle minutes. A worker sets the plan's CRS
    and ellipsoid, then runs `processing.run` on the plan.
-3. **Atomic outputs.** Workers write into a hidden `.orogen-<token>/` folder next to each
+3. **Atomic outputs.** Workers write into a hidden `.mcp-for-qgis-<token>/` folder next to each
    destination. On success the server moves the files into place. A planned output that
    appeared meanwhile blocks the move; stale sidecars do not. Then the server adds the layers
    to the interactive project. Failures and cancellations delete the staging folder.
@@ -40,7 +40,7 @@ L-52, L-57). Workers have their own QGIS process, so they do not see the agent's
 ## Consequences
 
 - Each worker costs about 150–300 MB of memory while alive.
-- Temporary outputs live in `<tmp>/processing_orogen_<id>/` and are deleted when the server
+- Temporary outputs live in `<tmp>/processing_mcp_for_qgis_<id>/` and are deleted when the server
   stops, like QGIS temporary outputs. `project.save` already warns about them.
 - Progress from workers reaches MCP clients as `notifications/progress`.
 - Not yet: batches with per-item status and resume, job persistence across server restarts.

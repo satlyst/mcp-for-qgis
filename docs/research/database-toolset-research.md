@@ -51,7 +51,7 @@ Where silent errors come from:
 - `capabilities()`.
 
 The providers with this API in this build are `postgres`, `ogr` (GeoPackage), `spatialite`,
-`mssql` and `hana`. Oracle is not compiled into this build: an Orogen tool must report a
+`mssql` and `hana`. Oracle is not compiled into this build: an MCP for QGIS tool must report a
 missing provider rather than fail obscurely.
 
 **Measured behaviour**
@@ -65,7 +65,7 @@ missing provider rather than fail obscurely.
     (0x20000000) and the SRID must be removed first.
   - `tables('')` also lists `information_schema` and `pg_catalog`; those must be filtered.
   - Views get a guessed "primary key" made of every column. A view without a key does not
-    open as a layer at all ("no reason given"). Orogen therefore picks an `id`-like integer
+    open as a layer at all ("no reason given"). MCP for QGIS therefore picks an `id`-like integer
     column, checks in the database that it is unique and non-NULL, and says so; otherwise it
     asks for `key`.
   - `QgsVectorLayerExporter.exportLayer(..., 'postgres', ...)` creates the table with a
@@ -135,7 +135,7 @@ tool descriptions and the validation note.
 
 ### SQL text handling
 
-A pure-Python splitter and classifier lives in `orogen_qgis.sqltext`. It handles:
+A pure-Python splitter and classifier lives in `mcp_for_qgis_host.sqltext`. It handles:
 
 - `'...'` with `''` escapes, `E'...'` with backslash escapes, and `"..."` identifiers;
 - `$tag$...$tag$` dollar quoting;
@@ -158,9 +158,9 @@ The headless host uses the user's QGIS Desktop profile by default, as `qgis_proc
 Saved connections, auth configurations and `pg_service` set up in QGIS Desktop are
 therefore available to the agent, and connections saved by the agent appear in QGIS Desktop.
 
-`OROGEN_QGIS_PROFILE` chooses the profile:
+`MCP_FOR_QGIS_QGIS_PROFILE` chooses the profile:
 - `default`;
-- `isolated`: a private profile under `~/.local/share/orogen/qgis`;
+- `isolated`: a private profile under `~/.local/share/mcp-for-qgis/qgis`;
 - an absolute folder.
 
 It works through `QGIS_CUSTOM_CONFIG_PATH`. Tests always use a temporary folder.
@@ -181,7 +181,7 @@ It works through `QGIS_CUSTOM_CONFIG_PATH`. Tests always use a temporary folder.
   - an auth config saved with no plain text in the settings file.
 - **GeoPackage and SpatiaLite:** the same, through files.
 - **Real data:** Mandakini catchment outputs imported into PostGIS, catchment area queried in
-  SQL against Orogen's 1,642.17 km², and exported back to a GeoPackage.
+  SQL against MCP for QGIS's 1,642.17 km², and exported back to a GeoPackage.
 
 ## 5. References
 

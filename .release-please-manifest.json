@@ -1,5 +1,5 @@
 {
-  "packages/orogen-protocol": "0.0.0",
-  "packages/orogen-qgis": "0.0.0",
-  "packages/orogen": "0.0.0"
+  "packages/mcp-for-qgis-protocol": "0.0.0",
+  "packages/mcp-for-qgis-host": "0.0.0",
+  "packages/mcp-for-qgis": "0.0.0"
 }

@@ -77,7 +77,7 @@ Effort: about 95 MCP tool calls, **7 of them `execute_code`** (1 failed on my mi
 - 126 tools listed up front. Tool schemas loaded on demand by the client kept this manageable here, but a client without deferred loading would carry the whole list.
 - `sample_raster_values` returned verbose per-point objects (121 points ≈ 12 KB). A compact array or grid format would cut this by about 5×.
 
-## Implications for Orogen (requirements)
+## Implications for MCP for QGIS (requirements)
 
 | # | Requirement | From |
 |---|---|---|
@@ -92,4 +92,4 @@ Effort: about 95 MCP tool calls, **7 of them `execute_code`** (1 failed on my mi
 | R9 | **Job handles by default** for long work; no blind fixed timeout | F12 |
 | R10 | Cover the common needs with safe tools, so `execute_code` becomes rare; when it is used, require approval in live mode and log it | Safety |
 | R11 | Compact result encodings for bulk samples | Context cost |
-| R12 | Add Task 01 (with these reference values) to the Orogen eval suite; qgis-mcp v0.16.0 scores: completion 8/8, correctness ✔ only with agent self-checks, 7 code executions | All |
+| R12 | Add Task 01 (with these reference values) to the MCP for QGIS eval suite; qgis-mcp v0.16.0 scores: completion 8/8, correctness ✔ only with agent self-checks, 7 code executions | All |

@@ -60,7 +60,7 @@ differ in whether they can show an approval dialog (§3).
      layers up to 200 000 features. A larger change is logged as not revertable, with the
      reason.
 4. **Policy** is TOML, read when the server starts:
-   - The user file is `$XDG_CONFIG_HOME/orogen/policy.toml`. The project file is `./orogen.toml`,
+   - The user file is `$XDG_CONFIG_HOME/mcp-for-qgis/policy.toml`. The project file is `./mcp-for-qgis.toml`,
      or the file named with `--policy`.
    - Sections: `[permissions] mode, python, network`, `[paths] allowed`, `[tools] blocked`,
      `[layers] protected`.
@@ -82,7 +82,7 @@ differ in whether they can show an approval dialog (§3).
        sessions).
      - A client that cannot ask gets `approval_required`. An agent's chat message is never
        taken as approval.
-   - **The host** gets the policy in `OROGEN_HOST_POLICY` and enforces paths and protected
+   - **The host** gets the policy in `MCP_FOR_QGIS_HOST_POLICY` and enforces paths and protected
      layers:
      - Every write goes through `guard_write`. A path outside the allowed roots (plus the
        temp folder) is refused, and so is a protected layer's source.
@@ -113,7 +113,7 @@ differ in whether they can show an approval dialog (§3).
 - **Negative:**
   - The journal lives in host memory and is lost when the host restarts. A host crash
     mid-save can leave a partial write, which is reported, not repaired.
-  - Database layers edited outside Orogen between a call and its revert are detected for
+  - Database layers edited outside MCP for QGIS between a call and its revert are detected for
     attribute and geometry changes only.
   - Python is guarded, not isolated.
 - **Follow-up:**
@@ -127,7 +127,7 @@ differ in whether they can show an approval dialog (§3).
   While guarded code runs, the Python entry points of `QFile`, `QSaveFile`, `QDir`,
   `QProcess`, `QDesktopServices`, image `save`, `QNetworkAccessManager`,
   `QgsBlockingNetworkRequest` and sockets are wrapped and follow the same rules as the hook
-  (`orogen_qgis.qtguard`). They are restored afterwards, and other threads and QGIS's own C++
+  (`mcp_for_qgis_host.qtguard`). They are restored afterwards, and other threads and QGIS's own C++
   code are not affected. Still not seen: files written by GDAL and by QGIS classes
   (`QgsVectorFileWriter`, `QgsFileDownloader`). It stays a guard rail, not a boundary.
 - **Files written by background jobs.** `processing.plan` remembers the output files it

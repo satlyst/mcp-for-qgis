@@ -16,11 +16,13 @@ PROPRIETARY = (
     "# Copyright (c) 2026 Satlyst. All rights reserved.\n"
 )
 HEADERS = {
-    "packages/orogen-protocol": "# SPDX-License-Identifier: MIT\n# Copyright (c) 2026 Satlyst\n",
-    "packages/orogen-qgis": (
+    "packages/mcp-for-qgis-protocol": (
+        "# SPDX-License-Identifier: MIT\n# Copyright (c) 2026 Satlyst\n"
+    ),
+    "packages/mcp-for-qgis-host": (
         "# SPDX-License-Identifier: GPL-2.0-or-later\n# Copyright (c) 2026 Satlyst\n"
     ),
-    "packages/orogen": PROPRIETARY,
+    "packages/mcp-for-qgis": PROPRIETARY,
     "scripts": PROPRIETARY,
 }
 

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
 # Copyright (c) 2026 Satlyst. All rights reserved.
-"""Fail if the proprietary ``orogen`` server depends (transitively) on copyleft packages.
+"""Fail if the proprietary ``mcp-for-qgis`` server depends (transitively) on copyleft packages.
 
-Walks the installed dependency closure of the ``orogen`` distribution and classifies each
+Walks the installed dependency closure of the ``mcp-for-qgis`` distribution and classifies each
 package's licence from its metadata (License-Expression, License, classifiers). Copyleft
 (GPL, AGPL, LGPL, SSPL, EUPL) and unknown licences fail the check unless explicitly reviewed
 in ``REVIEWED`` below.
@@ -14,8 +14,8 @@ import re
 import sys
 from importlib import metadata
 
-ROOT_DIST = "orogen"
-INTERNAL = {"orogen", "orogen-protocol"}
+ROOT_DIST = "mcp-for-qgis"
+INTERNAL = {"mcp-for-qgis", "mcp-for-qgis-protocol"}
 
 PERMISSIVE = re.compile(
     r"\b(MIT|BSD|Apache|ISC|PSF|Python Software Foundation|MPL|Mozilla|Unlicense|0BSD|Zlib"

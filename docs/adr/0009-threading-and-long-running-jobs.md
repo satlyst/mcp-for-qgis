@@ -17,7 +17,7 @@
 ## Decision
 
 1. **Main-thread execution.** All tool code runs on the Qt main thread through an
-   `Executor` interface in `orogen.core`:
+   `Executor` interface in `mcp_for_qgis.core`:
    - headless: the MCP transport runs an asyncio loop in a worker thread and posts calls to the
      Qt main thread (queued signal), getting results back as futures;
    - live: the bridge server lives on the Qt event loop, so calls already arrive on the main
@@ -59,7 +59,7 @@
 
 An audit found that in QGIS Desktop every tool call ran to its end on the GUI thread, so the
 window froze for as long as the call took. Decision 3 was not implemented for calls that run
-in the user's QGIS. It is now, in `orogen_qgis.waiting`:
+in the user's QGIS. It is now, in `mcp_for_qgis_host.waiting`:
 
 1. **Tool code stays on the GUI thread.** Only work that QGIS or Python can do elsewhere
    leaves it. The tool then waits in a nested event loop (`waiting.Wait`), so the window
@@ -82,7 +82,7 @@ in the user's QGIS. It is now, in `orogen_qgis.waiting`:
      alive until the work has stopped; the work is cancelled; the call fails with
      `layer_removed`.
    - *The user closes or replaces the project:* the call fails with `project_closed`.
-   - *The user cancels* (Cancel in the Orogen panel, or QGIS's task manager), *the client
+   - *The user cancels* (Cancel in the MCP for QGIS panel, or QGIS's task manager), *the client
      cancels* (`tools.cancel`) *or disconnects:* the work is stopped; the call fails with
      `cancelled`.
    - *The change journal* (ADR-0026) stops recording during a wait and takes the project as

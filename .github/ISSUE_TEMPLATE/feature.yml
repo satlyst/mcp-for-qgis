@@ -1,5 +1,5 @@
 name: Feature request
-description: A capability Orogen should have.
+description: A capability MCP for QGIS should have.
 labels: [enhancement, triage]
 body:
   - type: textarea
