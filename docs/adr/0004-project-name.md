@@ -5,7 +5,7 @@
 
 ## Context
 
-The working name was `qgis_mcp`. Checked 2026-12-10:
+The project started under a generic working name. Checked 2026-12-10:
 
 - The QGIS plugin repository already lists "QGIS MCP", "QGIS Agent MCP", "WAI QGIS MCP",
   "QGIS Salah MCP", "QGIS Agent", "QGIS AI Agent", "QGIS Copilot", "GeoAgent", "AgenticGIS"
