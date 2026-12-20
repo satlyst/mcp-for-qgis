@@ -23,10 +23,31 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  publish:
-    # PyPI (trusted publishing) and then the MCP Registry (GitHub OIDC). See ADR-0032.
+  publish-protocol:
+    # PyPI allows one pending trusted publisher per workflow + environment, so each package
+    # has its own job and environment.
     needs: release-please
-    if: needs.release-please.outputs.protocol == 'true' || needs.release-please.outputs.server == 'true'
+    if: needs.release-please.outputs.protocol == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi-protocol
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build --wheel --package mcp-for-qgis-protocol -o dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          skip-existing: true
+
+  publish-server:
+    # PyPI (trusted publishing) and then the MCP Registry (GitHub OIDC). See ADR-0032.
+    needs: [release-please, publish-protocol]
+    if: >-
+      always() && needs.release-please.outputs.server == 'true'
+      && needs.publish-protocol.result != 'failure' && needs.publish-protocol.result != 'cancelled'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -37,22 +58,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      - name: Build wheels
-        run: |
-          if [ "${{ needs.release-please.outputs.protocol }}" = "true" ]; then
-            uv build --wheel --package mcp-for-qgis-protocol -o dist
-          fi
-          if [ "${{ needs.release-please.outputs.server }}" = "true" ]; then
-            uv build --wheel --package mcp-for-qgis -o dist
-          fi
-          ls -l dist
+      - run: uv build --wheel --package mcp-for-qgis -o dist
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
           skip-existing: true
       - name: Wait until PyPI serves the server version
-        if: needs.release-please.outputs.server == 'true'
         run: |
           version=$(python3 -c "import json; print(json.load(open('server.json'))['version'])")
           for _ in $(seq 1 30); do
@@ -62,7 +74,6 @@ jobs:
           echo "mcp-for-qgis $version did not appear on PyPI" >&2
           exit 1
       - name: Publish to the MCP Registry
-        if: needs.release-please.outputs.server == 'true'
         run: |
           curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" | tar xz mcp-publisher
           ./mcp-publisher login github-oidc
