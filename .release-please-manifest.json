@@ -1,5 +1,5 @@
 {
-  "packages/mcp-for-qgis-protocol": "0.0.0",
-  "packages/mcp-for-qgis-host": "0.0.0",
-  "packages/mcp-for-qgis": "0.0.0"
+  "packages/mcp-for-qgis-protocol": "0.1.0",
+  "packages/mcp-for-qgis-host": "0.1.0",
+  "packages/mcp-for-qgis": "0.1.0"
 }
