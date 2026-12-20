@@ -1,6 +1,6 @@
 # MCP for QGIS: design document
 
-> **MCP for QGIS** is a commercial [Model Context Protocol](https://modelcontextprotocol.io/) (MCP)
+> **MCP for QGIS** is an open-source [Model Context Protocol](https://modelcontextprotocol.io/) (MCP)
 > server with open-source QGIS parts that lets AI agents drive [QGIS](https://qgis.org/): load data, run analysis, style
 > layers, produce maps, and carry out whole GIS workflows, in a headless (batch/server) runtime
 > or live inside QGIS Desktop.
@@ -10,7 +10,7 @@
 | Status | Draft v0.2 (Phase 1 done; first vertical slice built) |
 | Last updated | 2026-12-10 |
 | Decisions | [`docs/adr/`](adr/) |
-| Licence | Open core: proprietary server, GPL-2.0-or-later QGIS host, MIT protocol ([ADR-0011](adr/0011-licensing-open-core.md)) |
+| Licence | Open source: GPL-2.0-or-later server and QGIS host, MIT protocol ([ADR-0031](adr/0031-open-source-gpl.md)) |
 | Evidence | [Benchmark 01](research/benchmark-01-nkarasiak-qgis-mcp.md), [stress benchmark (67 findings)](research/qgis-mcp-limitations-log.md) |
 
 ---
@@ -44,8 +44,8 @@ interface. MCP is the standard way to give an agent that interface.
    warnings with a severity and a completeness flag ([ADR-0013](adr/0013-results-contract.md)).
    This goal comes straight from the stress benchmark, where silent wrong answers were the
    dominant failure.
-9. **Commercially sellable.** The value-carrying server is proprietary, and the boundary to GPL
-   code is enforced in CI ([ADR-0011](adr/0011-licensing-open-core.md)). Everything is built
+9. **Open source.** Everything is GPL-2.0-or-later, except the MIT protocol package
+   ([ADR-0031](adr/0031-open-source-gpl.md)). Everything is built
    from scratch ([ADR-0014](adr/0014-clean-room-build.md)).
 
 ## 3. Non-goals (for now)
@@ -97,7 +97,7 @@ Host Protocol ([ADR-0012](adr/0012-process-architecture-v2.md)):
  MCP client (Claude Code, …)
       │ stdio (default)  |  Streamable HTTP + bearer token (M2)
       ▼
-┌───────────── mcp-for-qgis server process (proprietary, no QGIS) ───────────────┐
+┌───────────── mcp-for-qgis server process (GPL, no QGIS) ───────────────────────┐
 │  mcp_server   MCP adapter (official `mcp` SDK, low-level API): meta-tools,     │
 │               progressive/eager listing, results with warnings first           │
 │  app/catalog  catalogue, name resolution, tool search                          │
@@ -120,7 +120,7 @@ Host Protocol ([ADR-0012](adr/0012-process-architecture-v2.md)):
 |---|---|---|---|
 | `mcp-for-qgis-protocol` (`mcp_for_qgis_protocol`) | MIT | Host protocol (JSON-RPC, framing, dispatcher) and tool SDK (`@tool`, `Toolset`, schema generation, validation, `ToolRegistry`, `ToolResult`) | **stdlib only** |
 | `mcp-for-qgis-host` (`mcp_for_qgis_host`) | GPL-2.0-or-later | Toolsets on PyQGIS, headless host, Desktop plugin | stdlib + `qgis`/`processing`/`osgeo` + `mcp_for_qgis_protocol` |
-| `mcp-for-qgis` | Proprietary | MCP server, catalogue, host management, validation, jobs, data access, skills, CLI (`mcp-for-qgis serve`, `mcp-for-qgis doctor`) | anything permissive; **never** `qgis`, Qt, `osgeo` or `mcp_for_qgis_host` |
+| `mcp-for-qgis` | GPL-2.0-or-later | MCP server, catalogue, host management, validation, jobs, data access, skills, CLI (`mcp-for-qgis serve`, `mcp-for-qgis doctor`) | anything permissive; **never** `qgis`, Qt, `osgeo` or `mcp_for_qgis_host` |
 
 The rules are enforced in CI by `scripts/ci/check_boundaries.py`, and the server's dependency
 licences by `scripts/ci/check_licenses.py`. The QGIS plugin will vendor `mcp_for_qgis_protocol`, so it
@@ -255,7 +255,7 @@ packages/
                                                       toolsets/{project,layers}    tests/   (GPL)
                           qgis_plugin/                Desktop plugin (Phase 9)
   mcp-for-qgis/           src/mcp_for_qgis/           cli, app, catalog, hosts, mcp_server, results,
-                                                      discovery                    tests/   (proprietary)
+                                                      discovery                    tests/   (GPL)
 docs/               design doc, ADRs, research (benchmarks)
 scripts/ci/         check_boundaries, check_spdx, check_licenses, check_commit_msg
 scripts/dev/        setup.sh, setup.ps1 (Windows), install-qgis-ubuntu.sh, install-qgis-windows.ps1
@@ -272,7 +272,7 @@ See [ADR-0016](adr/0016-build-order-v2.md) (it supersedes ADR-0010).
 | **M1** | v0.1.0 alpha | Trustworthy headless core. Done: repository and CI, tool SDK + host protocol, headless host, MCP server with tool search, results contract. To do: CRS / data I/O / layer toolsets, generated Processing toolset, rendering as images, validation post-conditions, job engine v1 (worker hosts, job handles, progress, cancel), deep doctor |
 | **M2** | v0.2.0 | Data access layer (STAC, signed URLs, cloud GDAL defaults, WFS paging, OGC capabilities), live QGIS plugin, approvals, undo / AI-changes log, Streamable HTTP |
 | **M3** | v0.3.0 | Capability packs (point clouds, classification + accuracy, time series / phenology, SAR, siting / viewshed, network allocation), styling and layouts, domain skills, provenance and replay |
-| **M4** | v1.0.0 | API freeze, docs, commercial packaging (EULA, licence keys, distribution), plugin listing, cross-platform support, security review |
+| **M4** | v1.0.0 | API freeze, docs, packaging and distribution, plugin listing, cross-platform support, security review |
 
 ## 8. Testing strategy
 
@@ -294,6 +294,4 @@ See [ADR-0016](adr/0016-build-order-v2.md) (it supersedes ADR-0010).
   e.g. via a bundled virtualenv bootstrapper. To be decided after M2 user feedback.
 - QGIS 4 / Qt6 API differences that affect us beyond `qgis.PyQt` (enum scoping): to be tracked in CI.
 - Telemetry: none planned; any future telemetry must be opt-in.
-- Commercial model (per seat, per organisation, or usage based) and the licence-key mechanism:
-  to be decided before M4. Needs legal review together with the EULA and CLA (ADR-0011).
 - Worker-pool sizing and memory limits per host (ADR-0012): measured during job engine v1.

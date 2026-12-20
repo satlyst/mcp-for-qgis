@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """Attach to the user's QGIS Desktop (live mode, ADR-0027).
 
 The MCP for QGIS plugin inside QGIS serves the host protocol on a loopback port and announces it in

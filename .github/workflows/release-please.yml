@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Opens/updates a release PR with CHANGELOG entries and version bumps from Conventional
-      # Commits. Nothing is published anywhere: the server is proprietary (ADR-0011).
+      # Commits. Nothing is published to a package index yet.
       - uses: googleapis/release-please-action@v4
         with:
           config-file: release-please-config.json

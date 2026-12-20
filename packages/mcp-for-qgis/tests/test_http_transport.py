@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """Streamable HTTP: loopback bind, bearer token, Host/Origin checks, sessions, GET stream."""
 
 from __future__ import annotations

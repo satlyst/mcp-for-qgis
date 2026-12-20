@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """Skills: workflow guides an agent reads before a GIS job (design §5.8).
 
 A skill is a folder holding ``SKILL.md``: front matter between ``---`` lines, then Markdown::

@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """Turn host tool results into MCP ``CallToolResult``s.
 
 Warnings are put **first** in the text the model reads, so they cannot be skimmed past: the

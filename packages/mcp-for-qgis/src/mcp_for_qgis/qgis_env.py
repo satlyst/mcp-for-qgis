@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 r"""The process environment a QGIS Python needs, on platforms where it is not the default.
 
 On Linux and macOS the QGIS Python imports ``qgis.core`` as it is. On Windows (the standalone

@@ -15,7 +15,7 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0008](0008-safety-model.md) | Safety model | Accepted |
 | [0009](0009-threading-and-long-running-jobs.md) | Threading and long-running jobs | Accepted, amended by 0012 |
 | [0010](0010-build-order.md) | Build order: headless first | Superseded by 0016 |
-| [0011](0011-licensing-open-core.md) | Licensing: open core (proprietary server, GPL host, MIT protocol) | Accepted (legal review pending) |
+| [0011](0011-licensing-open-core.md) | Licensing: open core (proprietary server, GPL host, MIT protocol) | Superseded by 0031 |
 | [0012](0012-process-architecture-v2.md) | Process architecture v2: QGIS always runs in host processes | Accepted |
 | [0013](0013-results-contract.md) | Results contract: units, warnings, completeness | Accepted |
 | [0014](0014-clean-room-build.md) | Build from scratch (clean-room policy) | Accepted |
@@ -35,5 +35,6 @@ An ADR is immutable once accepted. To change a decision, add a new ADR that supe
 | [0028](0028-processing-models.md) | Processing models: a checked spec in, a Model Designer file out | Accepted |
 | [0029](0029-typed-references.md) | Typed references | Accepted |
 | [0030](0030-windows-support.md) | Windows support | Accepted |
+| [0031](0031-open-source-gpl.md) | Open source: GPL-2.0-or-later server and host, MIT protocol | Accepted |
 
 Template: copy [`template.md`](template.md).

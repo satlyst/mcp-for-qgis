@@ -2,10 +2,11 @@
 
 ## Before you start
 
-- MCP for QGIS is **commercial software with open-source parts** ([ADR-0011](docs/adr/0011-licensing-open-core.md)).
-  Contributors from outside Satlyst must sign the Satlyst Contributor Licence Agreement (CLA, to be
-  drafted by counsel) before a contribution can be merged. Satlyst staff and contractors are
-  covered by their agreements.
+- MCP for QGIS is **open-source software**: GPL-2.0-or-later, with the protocol package under MIT
+  ([ADR-0031](docs/adr/0031-open-source-gpl.md)). Your contribution is licensed under the licence
+  of the package it changes. Sign off every commit (`git commit -s`) to state, under the
+  [Developer Certificate of Origin](https://developercertificate.org/), that you have the right
+  to contribute it.
 - **Write everything from scratch.** Do not copy code from other MCP servers (most are GPL) or
   from Epic's Unreal Engine sources (EULA). Reading them for ideas is fine; copying is not.
 

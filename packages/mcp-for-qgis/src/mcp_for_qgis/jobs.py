@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """The job engine: long Processing runs in separate, killable QGIS worker processes.
 
 Why (ADR-0009, ADR-0012, stress benchmark L-03/L-41/L-45/L-52/L-57): a long run on the

@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """Live mode from the server side: MCP for QGIS attached to a QGIS Desktop running the plugin.
 
 The QGIS side is the GPL test harness (``packages/mcp-for-qgis-host/tests/desktop_harness.py``), run

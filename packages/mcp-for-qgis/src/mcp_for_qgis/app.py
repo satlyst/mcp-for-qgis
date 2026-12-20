@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """The MCP for QGIS application core: host management, catalogue and validated tool dispatch.
 
 Transport-agnostic: the MCP adapter (:mod:`mcp_for_qgis.mcp_server`) and tests both drive it.

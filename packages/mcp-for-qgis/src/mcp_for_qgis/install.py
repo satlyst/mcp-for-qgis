@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """``mcp-for-qgis install``: add MCP for QGIS to an MCP client's configuration.
 
 Formats were checked against each client's documentation on 2026-12-10

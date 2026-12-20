@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 r"""Windows development setup: make the virtualenv start with QGIS's environment.
 
 On Linux the system Python imports ``qgis`` as it is, so ``uv run pytest`` and ``uv run

@@ -1,10 +1,10 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """Client side of the MCP for QGIS Host Protocol: start a host process and talk to it.
 
 The server never imports QGIS. It runs QGIS in a separate host process (headless worker or
-QGIS Desktop plugin) and exchanges JSON-RPC messages with it. This keeps the licence boundary
-clean (ADR-0011) and means a QGIS crash or out-of-memory kill cannot take the MCP session down
+QGIS Desktop plugin) and exchanges JSON-RPC messages with it. This keeps the server free
+of QGIS imports and means a QGIS crash or out-of-memory kill cannot take the MCP session down
 (ADR-0012).
 """
 

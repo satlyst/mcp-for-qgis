@@ -4,7 +4,7 @@
 
 The plugin folder ``mcp_for_qgis_desktop`` gets ``lib/mcp_for_qgis_host`` and
 ``lib/mcp_for_qgis_protocol`` (the GPL host code and the MIT protocol) and their licences. The
-proprietary server is never part of the plugin: it runs as a separate program (ADR-0011, ADR-0012).
+server is never part of the plugin: it runs as a separate program (ADR-0012).
 """
 
 from __future__ import annotations

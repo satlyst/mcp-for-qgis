@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """The permission gate: every tool call passes here before it reaches QGIS (ADR-0026).
 
 In order: blocked tools, read-only mode, the network switch, then in ``ask`` mode the user's

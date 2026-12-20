@@ -4,8 +4,8 @@
 
 This package is the shared contract between the MCP for QGIS server and any MCP for QGIS host (the
 headless QGIS worker or the QGIS Desktop plugin). It is pure standard library so that it can
-be vendored into the QGIS plugin, and MIT-licensed so that both the GPL host and the
-proprietary server can use it (see ADR-0011).
+be vendored into the QGIS plugin, and MIT-licensed so that other tools can implement the
+protocol too (see ADR-0031).
 
 Contents:
 

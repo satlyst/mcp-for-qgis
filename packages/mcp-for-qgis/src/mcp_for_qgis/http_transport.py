@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """Streamable HTTP transport (ADR-0025, safety rules from ADR-0008 §9).
 
 * **Loopback only.** The address must be a loopback address (127.0.0.0/8, ::1, localhost); it is

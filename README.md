@@ -258,14 +258,14 @@ See [ADR-0027](docs/adr/0027-desktop-live-mode.md).
 
 | Path | What | Licence |
 |---|---|---|
-| `packages/mcp-for-qgis/` | MCP server: catalogue, tool search, results, host management, CLI | Proprietary |
+| `packages/mcp-for-qgis/` | MCP server: catalogue, tool search, results, host management, CLI | GPL-2.0-or-later |
 | `packages/mcp-for-qgis-host/` | QGIS host: tools on PyQGIS, headless worker, QGIS Desktop plugin (`qgis_plugin/`) | GPL-2.0-or-later |
 | `packages/mcp-for-qgis-protocol/` | Host protocol + tool SDK (schemas, validation, registry); stdlib only | MIT |
-| `docs/` | Design, ADRs, research | Proprietary |
+| `docs/` | Design, ADRs, research | GPL-2.0-or-later |
 
-Why three licences: [ADR-0011](docs/adr/0011-licensing-open-core.md). Architecture:
+MCP for QGIS is open source. Licences: [ADR-0031](docs/adr/0031-open-source-gpl.md). Architecture:
 [design document](docs/design.md) and [ADRs](docs/adr/).
 
 ## Licence
 
-Multi-licensed; see [LICENSE](LICENSE). Copyright (c) 2026 Satlyst.
+Open source: GPL-2.0-or-later, with the protocol package under MIT; see [LICENSE](LICENSE). Copyright (c) 2026 Satlyst.

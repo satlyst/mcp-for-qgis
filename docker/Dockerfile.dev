@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Reproducible development / CI image: official QGIS image + uv + the workspace.
 #   docker build -f docker/Dockerfile.dev --build-arg QGIS_TAG=3.44 -t mcp-for-qgis-dev .
 #   docker run --rm -it -v "$PWD":/work mcp-for-qgis-dev uv run pytest

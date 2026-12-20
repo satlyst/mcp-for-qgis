@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """MCP resources, prompts, completions and list-changed notifications (ADR-0025).
 
 * **Resources** read live QGIS state without a tool call: ``mcp-for-qgis://project``,

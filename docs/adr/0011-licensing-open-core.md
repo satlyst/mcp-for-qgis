@@ -1,6 +1,6 @@
 # ADR-0011: Licensing: open core (proprietary server, GPL QGIS host, MIT protocol)
 
-- **Status:** Accepted (pending legal review before the first external distribution)
+- **Status:** Superseded by [ADR-0031](0031-open-source-gpl.md)
 - **Date:** 2026-12-10
 - **Supersedes:** [ADR-0003](0003-licence-gpl-2.0-or-later.md)
 

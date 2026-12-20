@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """MCP adapter: exposes the MCP for QGIS catalogue through the official ``mcp`` SDK (low-level API).
 
 Two surfaces (ADR-0007):

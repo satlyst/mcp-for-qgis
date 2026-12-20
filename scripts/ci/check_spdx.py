@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """Check that every Python source file starts with the SPDX licence of its package.
 
 Usage: ``check_spdx.py [--fix]``. ``--fix`` inserts missing headers.
@@ -11,19 +11,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROPRIETARY = (
-    "# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary\n"
-    "# Copyright (c) 2026 Satlyst. All rights reserved.\n"
-)
+GPL = "# SPDX-License-Identifier: GPL-2.0-or-later\n# Copyright (c) 2026 Satlyst\n"
 HEADERS = {
     "packages/mcp-for-qgis-protocol": (
         "# SPDX-License-Identifier: MIT\n# Copyright (c) 2026 Satlyst\n"
     ),
-    "packages/mcp-for-qgis-host": (
-        "# SPDX-License-Identifier: GPL-2.0-or-later\n# Copyright (c) 2026 Satlyst\n"
-    ),
-    "packages/mcp-for-qgis": PROPRIETARY,
-    "scripts": PROPRIETARY,
+    "packages/mcp-for-qgis-host": GPL,
+    "packages/mcp-for-qgis": GPL,
+    "scripts": GPL,
 }
 
 

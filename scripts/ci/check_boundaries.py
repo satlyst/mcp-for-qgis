@@ -1,15 +1,15 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """Enforce the import rules that keep the licence boundary and the plugin dependency-free.
 
-Rules (ADR-0011, ADR-0012):
+Rules (ADR-0012, ADR-0031):
 
 * mcp_for_qgis_protocol (MIT): standard library only. It is vendored into the QGIS plugin.
 * mcp_for_qgis_host (GPL): standard library, QGIS (qgis, processing, osgeo), numpy (BSD; ships with
   every QGIS install and backs GDAL's array API), mcp_for_qgis_protocol and mcp_for_qgis_desktop
   (its own QGIS plugin shell, GPL, in qgis_plugin/). No third-party packages: it runs inside
   QGIS's own Python.
-* mcp-for-qgis (proprietary): anything permissively licensed, but never QGIS, Qt or
+* mcp-for-qgis (GPL): anything permissively licensed, but never QGIS, Qt or
   mcp_for_qgis_host. It must not even import them in tests: talking to QGIS happens over the
   host protocol only.
 

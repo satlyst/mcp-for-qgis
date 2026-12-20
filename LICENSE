@@ -1,13 +1,13 @@
-MCP for QGIS is distributed under more than one licence. Each package states its own
-licence in its pyproject.toml and in an SPDX header at the top of every source file.
+MCP for QGIS is open-source software. Each package states its own licence in its
+pyproject.toml and in an SPDX header at the top of every source file.
 
-  packages/mcp-for-qgis-protocol/   MIT                               LICENSES/MIT.txt
-  packages/mcp-for-qgis-host/       GPL-2.0-or-later                  LICENSES/GPL-2.0-or-later.txt
-  packages/mcp-for-qgis/            LicenseRef-Satlyst-Proprietary    LICENSES/LicenseRef-Satlyst-Proprietary.txt
-  docs/, scripts/, CI config  LicenseRef-Satlyst-Proprietary unless a file says otherwise
+  packages/mcp-for-qgis/            GPL-2.0-or-later    LICENSES/GPL-2.0-or-later.txt
+  packages/mcp-for-qgis-host/       GPL-2.0-or-later    LICENSES/GPL-2.0-or-later.txt
+  packages/mcp-for-qgis-protocol/   MIT                 LICENSES/MIT.txt
+  docs/, scripts/, tests, CI config GPL-2.0-or-later unless a file says otherwise
 
-Why: everything that imports QGIS (PyQGIS) is GPL, like QGIS itself. The MCP for QGIS server never
-imports QGIS and talks to it only over the documented MCP for QGIS Host Protocol, across a process
-boundary. See docs/adr/0011-licensing-open-core.md.
+Why: QGIS is GPL-2.0-or-later, and everything that imports QGIS (PyQGIS) must be too. The
+protocol package is MIT so that other tools can implement the MCP for QGIS Host Protocol.
+See docs/adr/0031-open-source-gpl.md.
 
 Copyright (c) 2026 Satlyst.

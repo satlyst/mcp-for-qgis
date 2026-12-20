@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 #
 # Install QGIS for Windows (the standalone OSGeo4W installer from download.osgeo.org), silently.
 # The Windows twin of install-qgis-ubuntu.sh; CI uses it too. Needs an elevated PowerShell.

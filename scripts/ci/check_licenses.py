@@ -1,6 +1,9 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
-"""Fail if the proprietary ``mcp-for-qgis`` server depends (transitively) on copyleft packages.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
+"""Fail if the ``mcp-for-qgis`` server depends (transitively) on copyleft packages.
+
+The server is GPL-2.0-or-later (ADR-0031). Its dependencies stay permissive, which keeps
+everything compatible with GPL version 2.
 
 Walks the installed dependency closure of the ``mcp-for-qgis`` distribution and classifies each
 package's licence from its metadata (License-Expression, License, classifiers). Copyleft

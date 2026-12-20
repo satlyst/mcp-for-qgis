@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """Check a commit message: Conventional Commits subject + DCO ``Signed-off-by`` trailer.
 
 Used as a pre-commit ``commit-msg`` hook (``check_commit_msg.py <file>``) and in CI on PR

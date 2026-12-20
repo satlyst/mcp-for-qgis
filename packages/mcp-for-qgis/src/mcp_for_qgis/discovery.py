@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: LicenseRef-Satlyst-Proprietary
-# Copyright (c) 2026 Satlyst. All rights reserved.
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Satlyst
 """Find a Python that can run the QGIS host (``import qgis.core`` + ``mcp_for_qgis_host``).
 
 The server itself never imports QGIS; it only probes candidate interpreters in subprocesses.
