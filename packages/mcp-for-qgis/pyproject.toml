@@ -1,6 +1,6 @@
 [project]
 name = "mcp-for-qgis"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "MCP for QGIS: MCP server that lets AI agents do real GIS work in QGIS."
 readme = "README.md"
 license = "GPL-2.0-or-later"
