@@ -772,13 +772,25 @@ def _mask_asset(item: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
+# Open-data S3 buckets that anyone can read over HTTPS, with their regions. Catalogues list
+# their assets as s3:// links, which would otherwise look as if they needed credentials.
+PUBLIC_S3_BUCKETS = {
+    "copernicus-dem-30m": "eu-central-1",
+    "copernicus-dem-90m": "eu-central-1",
+    "sentinel-cogs": "us-west-2",
+}
+
+
 def gdal_path(url: str, item: dict[str, Any], href: str) -> str:
     """The GDAL path of an asset href: signed (Planetary Computer), /vsis3/ or /vsicurl/."""
     import os
 
     if href.startswith("s3://"):
         if not os.environ.get("AWS_ACCESS_KEY_ID") and not os.environ.get("AWS_PROFILE"):
-            bucket = href.split("/")[2]
+            bucket, _, key = href[len("s3://") :].partition("/")
+            if bucket in PUBLIC_S3_BUCKETS:
+                region = PUBLIC_S3_BUCKETS[bucket]
+                return f"/vsicurl/https://{bucket}.s3.{region}.amazonaws.com/{key}"
             raise ToolError(
                 f"Item {item['id']} serves its data from the S3 bucket '{bucket}', which needs "
                 "credentials (requester-pays or private).",

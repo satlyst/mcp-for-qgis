@@ -998,3 +998,19 @@ def test_planetary_computer_live(registry: Any, project: Any, tmp_path: Path) ->
     )
     if not os.environ.get("AWS_ACCESS_KEY_ID"):
         assert es["error"]["code"] == "credentials_required"
+
+
+def test_public_s3_bucket_is_read_over_https(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp_for_qgis_host import stac
+
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    path = stac.gdal_path("https://example.test/v1", {"id": "T"}, "s3://copernicus-dem-30m/a/b.tif")
+    assert path == "/vsicurl/https://copernicus-dem-30m.s3.eu-central-1.amazonaws.com/a/b.tif"
+    with pytest.raises(stac.ToolError) as err:
+        stac.gdal_path("https://example.test/v1", {"id": "T"}, "s3://some-private-bucket/a.tif")
+    assert err.value.code == "credentials_required"
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "x")
+    assert stac.gdal_path(
+        "https://example.test/v1", {"id": "T"}, "s3://copernicus-dem-30m/a.tif"
+    ) == ("/vsis3/copernicus-dem-30m/a.tif")
