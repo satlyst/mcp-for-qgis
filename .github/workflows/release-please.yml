@@ -35,7 +35,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
       - run: uv build --wheel --package mcp-for-qgis-protocol -o dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -57,7 +57,7 @@ jobs:
       MCP_PUBLISHER_VERSION: v1.8.41
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
       - run: uv build --wheel --package mcp-for-qgis -o dist
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
