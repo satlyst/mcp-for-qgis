@@ -104,7 +104,7 @@ jobs:
         id: qgis
         run: scripts\dev\install-qgis-windows.ps1 -Series ${{ matrix.qgis }} -ResolveOnly
       - name: Cache the QGIS installer
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}\qgis-installer
           key: qgis-msi-${{ steps.qgis.outputs.msi }}
